@@ -1,0 +1,209 @@
+#![no_std]
+
+mod ntstatus;
+mod pe32plus;
+mod syscall;
+mod teb;
+
+pub const PERSONALITY_ID: u8 = 3;
+
+/// Neutral error codes exchanged at the boundary between `kernel/` and `subsystems/windows/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostError {
+    NotFound,
+    BadHandle,
+    OutOfMemory,
+    PermissionDenied,
+    BadAddress,
+    InvalidArgument,
+    NotSupported,
+}
+
+/// Neutral segment descriptor returned by the PE32+ loader to `kernel/`.
+#[derive(Debug, Clone, Copy)]
+pub struct BinarySegment<'a> {
+    pub vaddr: u64,
+    pub memsz: u64,
+    pub data: &'a [u8],
+    pub readable: bool,
+    pub writable: bool,
+    pub executable: bool,
+}
+
+/// Neutral loaded-image metadata returned to `kernel/`.
+#[derive(Debug)]
+pub struct BinaryImage<'a> {
+    pub entry_ip: u64,
+    pub preferred_base: u64,
+    pub image_base: u64,
+    pub export_dir: (u32, u32),
+    pub reloc_dir: (u32, u32),
+    pub import_dir: (u32, u32),
+    pub segment_count: usize,
+    segments: [Option<BinarySegment<'a>>; pe32plus::MAX_SECTIONS],
+}
+
+impl<'a> BinaryImage<'a> {
+    pub fn segments(&self) -> impl Iterator<Item = &BinarySegment<'a>> {
+        self.segments[..self.segment_count]
+            .iter()
+            .filter_map(|opt| opt.as_ref())
+    }
+}
+
+/// Neutral memory protection request passed from `subsystems/windows/` to `kernel/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapPerms {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+}
+
+/// Neutral datagram socket flavour requested by the personality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketKind {
+    Udp,
+    Icmp,
+    Tcp,
+}
+
+/// Neutral host operations provided by `kernel/` to the Windows personality dispatcher.
+pub trait SyscallHost {
+    fn socket_create(&self, kind: SocketKind) -> Result<u32, HostError>;
+    fn socket_bind(&self, handle: u32, port: u16) -> Result<(), HostError>;
+    fn socket_connect(&self, handle: u32, ip: [u8; 4], port: u16) -> Result<(), HostError>;
+    fn socket_send_to(
+        &self,
+        handle: u32,
+        ip: [u8; 4],
+        port: u16,
+        data: &[u8],
+    ) -> Result<usize, HostError>;
+    fn socket_recv_from(
+        &self,
+        handle: u32,
+        buf: &mut [u8],
+    ) -> Result<(usize, [u8; 4], u16), HostError>;
+    fn copy_from_user(&self, dst: &mut [u8], user_src: u64) -> Result<(), HostError>;
+    fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), HostError>;
+    fn open_file(&self, path: &str, create: bool, truncate: bool, writable: bool)
+        -> Result<u32, HostError>;
+    fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, HostError>;
+    fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, HostError>;
+    fn close_handle(&self, handle: u32) -> Result<(), HostError>;
+    fn reserve_memory(&self, hint: Option<u64>, len: usize, perms: MapPerms) -> Result<u64, HostError>;
+    fn commit_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
+    fn free_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
+    fn sleep_ns(&self, ns: u64);
+    fn monotonic_ms(&self) -> u64;
+    fn draw_rect(&self, x: u32, y: u32, w: u32, h: u32, rgb: u32) -> Result<(), HostError>;
+    fn exit_process(&self, status: i32) -> !;
+}
+
+/// Returns `true` if `image` starts with the PE/MZ magic handled by this personality.
+pub fn matches_magic(image: &[u8]) -> bool {
+    pe32plus::is_pe_magic(image)
+}
+
+/// Neutral memory read/write interface over a newly mapped user address space,
+/// used by the PE32+ loader to apply base relocations and patch the IAT.
+pub trait ImageMemory {
+    fn read_bytes(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), HostError>;
+    fn write_u64(&mut self, vaddr: u64, val: u64) -> Result<(), HostError>;
+
+    fn read_u64(&self, vaddr: u64) -> Result<u64, HostError> {
+        let mut raw = [0u8; 8];
+        self.read_bytes(vaddr, &mut raw)?;
+        Ok(u64::from_le_bytes(raw))
+    }
+}
+
+/// Parses and validates a PE32+ image into neutral load segments, optionally
+/// relocating the target virtual base to `load_base_override`.
+pub fn parse_binary_at<'a>(
+    image: &'a [u8],
+    load_base_override: Option<u64>,
+) -> Result<BinaryImage<'a>, HostError> {
+    pe32plus::parse_pe32plus(image, load_base_override)
+}
+
+/// Applies PE32+ base relocations (`DataDirectory[5]`) if the image was loaded
+/// at a different base than `preferred_base`.
+pub fn apply_relocations(
+    parsed: &BinaryImage<'_>,
+    mem: &mut dyn ImageMemory,
+) -> Result<usize, HostError> {
+    pe32plus::apply_base_relocations(parsed, mem)
+}
+
+/// Populates a 4 KiB Ring 3 RX page with Win64 `ntdll.dll` syscall stubs.
+pub fn build_ntdll_stub_page(page: &mut [u8]) -> Result<(), HostError> {
+    pe32plus::build_ntdll_stubs(page)
+}
+
+/// Resolves the PE32+ Import Address Table (`DataDirectory[1]`) against the
+/// Ring 3 `ntdll.dll` stub page mapped at `stub_page_vaddr`.
+pub fn resolve_imports(
+    parsed: &BinaryImage<'_>,
+    mem: &mut dyn ImageMemory,
+    stub_page_vaddr: u64,
+) -> Result<usize, HostError> {
+    pe32plus::resolve_iat_with_loader(parsed, mem, stub_page_vaddr, |_, _| {
+        Err(HostError::NotSupported)
+    })
+}
+
+/// Resolves the PE32+ IAT against both built-in system DLL stubs and real
+/// external PE32+ `.dll` images loaded on demand via `load_dll(dll_name, mem) -> (dll_base, export_dir)`.
+pub fn resolve_imports_with_dlls<F>(
+    parsed: &BinaryImage<'_>,
+    mem: &mut dyn ImageMemory,
+    stub_page_vaddr: u64,
+    load_dll: F,
+) -> Result<usize, HostError>
+where
+    F: FnMut(&str, &mut dyn ImageMemory) -> Result<(u64, (u32, u32)), HostError>,
+{
+    pe32plus::resolve_iat_with_loader(parsed, mem, stub_page_vaddr, load_dll)
+}
+
+/// Populates the user-mode PEB (including `RTL_USER_PROCESS_PARAMETERS.CommandLine`)
+/// and TEB 4 KiB pages for a newly created thread.
+pub fn init_runtime_blocks(
+    peb_page: &mut [u8],
+    teb_page: &mut [u8],
+    peb_vaddr: u64,
+    teb_vaddr: u64,
+    image_base: u64,
+    stack_base: u64,
+    stack_limit: u64,
+    pid: u64,
+    tid: u64,
+    command_line: &str,
+) -> Result<(), HostError> {
+    teb::init_teb_peb(
+        peb_page,
+        teb_page,
+        peb_vaddr,
+        teb_vaddr,
+        image_base,
+        stack_base,
+        stack_limit,
+        pid,
+        tid,
+        command_line,
+    )
+}
+
+/// Dispatches an NT x64 syscall (`RAX` = SSN, `R10, RDX, R8, R9` + `user_rsp + 0x28..`).
+pub fn dispatch_syscall(
+    ops: &dyn SyscallHost,
+    ssn: u64,
+    r10: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    user_rsp: u64,
+) -> u64 {
+    u64::from(syscall::dispatch64(ops, ssn, r10, rdx, r8, r9, user_rsp))
+}

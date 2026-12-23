@@ -1,0 +1,218 @@
+use core::mem::{offset_of, size_of};
+
+use crate::HostError;
+
+/// Minimal verified `PEB64` prefix (`wine/include/winternl.h` lines 948-968).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Peb64 {
+    pub inherited_address_space: u8,
+    pub read_image_file_exec_options: u8,
+    pub being_debugged: u8,
+    pub bit_field: u8,
+    pub _pad0: u32,
+    pub mutant: u64,
+    pub image_base_address: u64, // 0x0010
+    pub ldr_data: u64,           // 0x0018
+    pub process_parameters: u64, // 0x0020
+    pub sub_system_data: u64,    // 0x0028
+    pub process_heap: u64,       // 0x0030
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NtTib64 {
+    pub exception_list: u64, // 0x0000
+    pub stack_base: u64,     // 0x0008
+    pub stack_limit: u64,    // 0x0010
+    pub sub_system_tib: u64, // 0x0018
+    pub fiber_data: u64,     // 0x0020
+    pub arbitrary_user: u64, // 0x0028
+    pub self_ptr: u64,       // 0x0030 (`gs:[0x30]`)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ClientId64 {
+    pub unique_process: u64,
+    pub unique_thread: u64,
+}
+
+/// Minimal verified `TEB64` prefix (`wine/include/winternl.h` lines 1182-1195).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Teb64 {
+    pub tib: NtTib64,                     // 0x0000
+    pub environment_pointer: u64,         // 0x0038
+    pub client_id: ClientId64,            // 0x0040
+    pub active_rpc_handle: u64,           // 0x0050
+    pub thread_local_storage_ptr: u64,    // 0x0058
+    pub peb: u64,                         // 0x0060 (`gs:[0x60]`)
+    pub last_error_value: u32,            // 0x0068
+    pub count_of_owned_crit_sections: u32,// 0x006C
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UnicodeString64 {
+    pub length: u16,
+    pub maximum_length: u16,
+    pub _pad: u32,
+    pub buffer: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CurDir64 {
+    pub dos_path: UnicodeString64,
+    pub handle: u64,
+}
+
+/// Minimal verified `RTL_USER_PROCESS_PARAMETERS` (`wine/include/winternl.h` lines 167-182).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RtlUserProcessParameters64 {
+    pub allocation_size: u32,     // 0x00
+    pub size: u32,                // 0x04
+    pub flags: u32,               // 0x08
+    pub debug_flags: u32,         // 0x0C
+    pub console_handle: u64,      // 0x10
+    pub console_flags: u32,       // 0x18
+    pub _pad0: u32,               // 0x1C
+    pub h_std_input: u64,         // 0x20
+    pub h_std_output: u64,        // 0x28
+    pub h_std_error: u64,         // 0x30
+    pub current_directory: CurDir64, // 0x38..0x50
+    pub dll_path: UnicodeString64,   // 0x50..0x60
+    pub image_path_name: UnicodeString64, // 0x60..0x70
+    pub command_line: UnicodeString64,    // 0x70..0x80
+}
+
+const _: () = assert!(offset_of!(RtlUserProcessParameters64, h_std_output) == 0x28);
+const _: () = assert!(offset_of!(RtlUserProcessParameters64, command_line) == 0x70);
+
+const _: () = assert!(offset_of!(Peb64, image_base_address) == 0x10);
+const _: () = assert!(offset_of!(Peb64, ldr_data) == 0x18);
+const _: () = assert!(offset_of!(Peb64, process_parameters) == 0x20);
+const _: () = assert!(offset_of!(Peb64, process_heap) == 0x30);
+
+const _: () = assert!(offset_of!(NtTib64, stack_base) == 0x08);
+const _: () = assert!(offset_of!(NtTib64, stack_limit) == 0x10);
+const _: () = assert!(offset_of!(NtTib64, self_ptr) == 0x30);
+const _: () = assert!(offset_of!(Teb64, client_id) == 0x40);
+const _: () = assert!(offset_of!(Teb64, peb) == 0x60);
+const _: () = assert!(offset_of!(Teb64, last_error_value) == 0x68);
+
+pub fn init_teb_peb(
+    peb_page: &mut [u8],
+    teb_page: &mut [u8],
+    peb_vaddr: u64,
+    teb_vaddr: u64,
+    image_base: u64,
+    stack_base: u64,
+    stack_limit: u64,
+    pid: u64,
+    tid: u64,
+    command_line: &str,
+) -> Result<(), HostError> {
+    const PARAMS_OFFSET: usize = 0x200;
+    const CMDLINE_OFFSET: usize = 0x300;
+    const MAX_CMD_CHARS: usize = 255;
+
+    if peb_page.len() < 4096 || teb_page.len() < size_of::<Teb64>() {
+        return Err(HostError::InvalidArgument);
+    }
+
+    let cmd_chars = command_line.bytes().take(MAX_CMD_CHARS).count();
+    for (i, b) in command_line.bytes().take(MAX_CMD_CHARS).enumerate() {
+        let off = CMDLINE_OFFSET + i * 2;
+        peb_page[off] = b;
+        peb_page[off + 1] = 0;
+    }
+    let nul_off = CMDLINE_OFFSET + cmd_chars * 2;
+    peb_page[nul_off] = 0;
+    peb_page[nul_off + 1] = 0;
+
+    let params_vaddr = peb_vaddr + PARAMS_OFFSET as u64;
+    let cmdline_vaddr = peb_vaddr + CMDLINE_OFFSET as u64;
+    let zero_us = UnicodeString64 {
+        length: 0,
+        maximum_length: 0,
+        _pad: 0,
+        buffer: 0,
+    };
+
+    let params = RtlUserProcessParameters64 {
+        allocation_size: size_of::<RtlUserProcessParameters64>() as u32,
+        size: size_of::<RtlUserProcessParameters64>() as u32,
+        flags: 1,
+        debug_flags: 0,
+        console_handle: 0,
+        console_flags: 0,
+        _pad0: 0,
+        h_std_input: 0,
+        h_std_output: 0x4,
+        h_std_error: 0x8,
+        current_directory: CurDir64 {
+            dos_path: zero_us,
+            handle: 0,
+        },
+        dll_path: zero_us,
+        image_path_name: zero_us,
+        command_line: UnicodeString64 {
+            length: (cmd_chars * 2) as u16,
+            maximum_length: ((cmd_chars + 1) * 2) as u16,
+            _pad: 0,
+            buffer: cmdline_vaddr,
+        },
+    };
+
+    let peb = Peb64 {
+        inherited_address_space: 0,
+        read_image_file_exec_options: 0,
+        being_debugged: 0,
+        bit_field: 0,
+        _pad0: 0,
+        mutant: u64::MAX,
+        image_base_address: image_base,
+        ldr_data: 0,
+        process_parameters: params_vaddr,
+        sub_system_data: 0,
+        process_heap: 0x0001_0000,
+    };
+
+    let teb = Teb64 {
+        tib: NtTib64 {
+            exception_list: u64::MAX,
+            stack_base,
+            stack_limit,
+            sub_system_tib: 0,
+            fiber_data: 0,
+            arbitrary_user: 0,
+            self_ptr: teb_vaddr,
+        },
+        environment_pointer: 0,
+        client_id: ClientId64 {
+            unique_process: pid,
+            unique_thread: tid,
+        },
+        active_rpc_handle: 0,
+        thread_local_storage_ptr: 0,
+        peb: peb_vaddr,
+        last_error_value: 0,
+        count_of_owned_crit_sections: 0,
+    };
+
+    // SAFETY: `Peb64`, `RtlUserProcessParameters64`, and `Teb64` are `#[repr(C)]`
+    // plain data structs and both 4 KiB slices were bounds-checked above.
+    unsafe {
+        core::ptr::write_unaligned(peb_page.as_mut_ptr() as *mut Peb64, peb);
+        core::ptr::write_unaligned(
+            peb_page.as_mut_ptr().add(PARAMS_OFFSET) as *mut RtlUserProcessParameters64,
+            params,
+        );
+        core::ptr::write_unaligned(teb_page.as_mut_ptr() as *mut Teb64, teb);
+    }
+
+    Ok(())
+}

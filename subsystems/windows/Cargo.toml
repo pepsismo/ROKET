@@ -1,0 +1,8 @@
+[package]
+name = "roket-windows"
+version = "0.1.0"
+edition = "2024"
+description = "Windows x86_64 ABI personality (PE32+ loader, TEB/PEB, NT syscalls) for roket"
+
+[lib]
+path = "src/lib.rs"

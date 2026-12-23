@@ -1,0 +1,17 @@
+LIBRARY kernel32.dll
+EXPORTS
+    GetStdHandle
+    GetCommandLineW
+    WriteFile
+    ReadFile
+    CreateFileA
+    CloseHandle
+    GetLastError
+    SetLastError
+    GetProcessHeap
+    GetCurrentProcessId
+    HeapAlloc
+    HeapFree
+    Sleep
+    GetTickCount64
+    ExitProcess

@@ -1,0 +1,909 @@
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+
+use crate::arch::x86_64::context::{self, CpuContext, FxSaveArea, ThreadArchState, TrapFrame};
+use crate::arch::x86_64::{gdt, halt_loop, syscall};
+use crate::error::KernelError;
+use crate::mm::vma::AddressSpace;
+use crate::mm::{PhysAddr, paging};
+use crate::object::{ConsoleObject, HandleId, ObjectTable, Rights};
+use crate::sync::spinlock::SpinLock;
+
+const KERNEL_STACK_SIZE: usize = 64 * 1024; // 64 KiB per thread (safe for unoptimized debug builds)
+const DEFAULT_MAX_HANDLES: usize = 256;
+
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProcessId(pub u64);
+
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ThreadId(pub u64);
+
+/// Opaque ABI personality identifier stored per process.
+/// `0` is reserved for native kernel threads; external subsystems register
+/// their own non-zero IDs without leaking OS-specific enums into `kernel/`.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersonalityId(pub u8);
+
+impl PersonalityId {
+    pub const NATIVE_KERNEL: Self = Self(0);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ThreadState {
+    Ready,
+    Running,
+    Blocked,
+    Exited,
+}
+
+/// Neutral process container shared across all ABI personalities.
+pub struct Process {
+    pub pid: ProcessId,
+    pub personality: AtomicU8,
+    pub pml4_phys: AtomicU64,
+    pub address_space: SpinLock<AddressSpace>,
+    pub objects: SpinLock<ObjectTable>,
+    pub cwd: SpinLock<String>,
+    pub sig_mask: AtomicU64,
+    pub brk_start: AtomicU64,
+    pub brk_current: AtomicU64,
+    pub exit_code: AtomicI64,
+    pub exited: AtomicBool,
+    pub reaped: AtomicBool,
+}
+
+impl Process {
+    pub fn pml4(&self) -> PhysAddr {
+        PhysAddr(self.pml4_phys.load(Ordering::Acquire))
+    }
+
+    pub fn personality_id(&self) -> PersonalityId {
+        PersonalityId(self.personality.load(Ordering::Acquire))
+    }
+
+    pub fn new_kernel_process(pid: ProcessId) -> Self {
+        let mut objects = ObjectTable::new(DEFAULT_MAX_HANDLES);
+        let console: Arc<dyn crate::object::KernelObject> = Arc::new(ConsoleObject);
+        let _ = objects.insert_at(
+            HandleId(1),
+            Arc::clone(&console),
+            Rights::WRITE | Rights::DUP | Rights::CLOSE,
+        );
+        let _ = objects.insert_at(
+            HandleId(2),
+            console,
+            Rights::WRITE | Rights::DUP | Rights::CLOSE,
+        );
+
+        let pml4_phys = paging::active_pml4();
+        Self {
+            pid,
+            personality: AtomicU8::new(PersonalityId::NATIVE_KERNEL.0),
+            pml4_phys: AtomicU64::new(pml4_phys.as_u64()),
+            address_space: SpinLock::new(AddressSpace::from_pml4(pml4_phys)),
+            objects: SpinLock::new(objects),
+            cwd: SpinLock::new(String::from("/")),
+            sig_mask: AtomicU64::new(0),
+            brk_start: AtomicU64::new(0),
+            brk_current: AtomicU64::new(0),
+            exit_code: AtomicI64::new(0),
+            exited: AtomicBool::new(false),
+            reaped: AtomicBool::new(false),
+        }
+    }
+
+    pub fn new_user_process(
+        pid: ProcessId,
+        personality: PersonalityId,
+        pml4_phys: PhysAddr,
+        brk_start: u64,
+        objects: ObjectTable,
+    ) -> Self {
+        Self {
+            pid,
+            personality: AtomicU8::new(personality.0),
+            pml4_phys: AtomicU64::new(pml4_phys.as_u64()),
+            address_space: SpinLock::new(AddressSpace::from_pml4(pml4_phys)),
+            objects: SpinLock::new(objects),
+            cwd: SpinLock::new(String::from("/")),
+            sig_mask: AtomicU64::new(0),
+            brk_start: AtomicU64::new(brk_start),
+            brk_current: AtomicU64::new(brk_start),
+            exit_code: AtomicI64::new(0),
+            exited: AtomicBool::new(false),
+            reaped: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Neutral schedulable execution thread.
+pub struct Thread {
+    pub tid: ThreadId,
+    #[allow(dead_code)]
+    pub pid: ProcessId,
+    pub process: Arc<Process>,
+    pub state: ThreadState,
+    pub arch: ThreadArchState,
+    user_entry_ip: u64,
+    user_initial_rsp: u64,
+    fork_frame: Option<TrapFrame>,
+    _kernel_stack: Vec<u8>,
+}
+
+unsafe extern "C" {
+    fn kernel_thread_trampoline();
+    fn user_thread_trampoline();
+    fn fork_child_trampoline();
+}
+
+global_asm!(
+    r#"
+.global kernel_thread_trampoline
+kernel_thread_trampoline:
+    // `r12` holds the Rust entry function pointer (`fn()`).
+    mov rdi, r12
+    call kernel_thread_rust_entry
+
+.global user_thread_trampoline
+user_thread_trampoline:
+    call user_thread_rust_entry
+
+.global fork_child_trampoline
+fork_child_trampoline:
+    call fork_child_rust_entry
+"#
+);
+
+#[unsafe(no_mangle)]
+extern "C" fn kernel_thread_rust_entry(entry_addr: u64) -> ! {
+    // SAFETY: `entry_addr` was constructed from a valid `fn()` pointer in
+    // `spawn_kernel_thread`.
+    let entry: fn() = unsafe { core::mem::transmute(entry_addr as usize) };
+    entry();
+    exit_current_thread();
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn user_thread_rust_entry() -> ! {
+    let (entry_ip, user_rsp, kstack_top, user_gs) = {
+        let sched = SCHEDULER.lock_irqsave();
+        let t = &sched.threads[sched.current_idx];
+        (
+            t.user_entry_ip,
+            t.user_initial_rsp,
+            t.arch.kernel_stack_top,
+            t.arch.user_gs_base,
+        )
+    };
+
+    // SAFETY: The scheduler already loaded this thread's `CR3`, `FS_BASE`, and
+    // active personality before switching here; `entry_ip` and `user_rsp` were
+    // validated by the binary loader.
+    unsafe {
+        syscall::enter_user_mode(entry_ip, user_rsp, kstack_top, user_gs);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fork_child_rust_entry() -> ! {
+    let (frame, kstack_top, user_gs) = {
+        let mut sched = SCHEDULER.lock_irqsave();
+        let idx = sched.current_idx;
+        let t = &mut sched.threads[idx];
+        let frame = t.fork_frame.take().unwrap_or_default();
+        (frame, t.arch.kernel_stack_top, t.arch.user_gs_base)
+    };
+
+    // SAFETY: `frame` is a cloned Ring 3 syscall TrapFrame with `rax = 0`.
+    unsafe {
+        syscall::enter_user_from_trap_frame(frame, kstack_top, user_gs);
+    }
+}
+
+struct SwitchPlan {
+    old_ctx: *mut CpuContext,
+    new_ctx: *const CpuContext,
+    old_fpu: *mut FxSaveArea,
+    new_fpu: *const FxSaveArea,
+    old_pml4: PhysAddr,
+    new_pml4: PhysAddr,
+    new_rsp0: u64,
+    new_fs: u64,
+    new_gs: u64,
+    new_personality: PersonalityId,
+}
+
+struct Scheduler {
+    initialized: bool,
+    processes: Vec<Arc<Process>>,
+    threads: Vec<Box<Thread>>,
+    ready_queue: VecDeque<usize>,
+    current_idx: usize,
+}
+
+impl Scheduler {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            processes: Vec::new(),
+            threads: Vec::new(),
+            ready_queue: VecDeque::new(),
+            current_idx: 0,
+        }
+    }
+}
+
+static NEXT_PID: AtomicU64 = AtomicU64::new(0);
+static NEXT_TID: AtomicU64 = AtomicU64::new(0);
+static CONTEXT_SWITCHES: AtomicU64 = AtomicU64::new(0);
+static PREEMPT_ENABLED: AtomicBool = AtomicBool::new(false);
+static PREEMPT_COUNT: AtomicU64 = AtomicU64::new(0);
+static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
+
+#[inline]
+fn save_flags_and_cli() -> bool {
+    let rflags: u64;
+    // SAFETY: Reading RFLAGS and executing `cli` in CPL0 is valid.
+    unsafe {
+        asm!(
+            "pushfq",
+            "pop {}",
+            "cli",
+            out(reg) rflags,
+            options(nomem, preserves_flags),
+        );
+    }
+    (rflags & (1 << 9)) != 0
+}
+
+#[inline]
+fn restore_if(was_enabled: bool) {
+    if was_enabled {
+        // SAFETY: Restoring IF in CPL0 is valid.
+        unsafe {
+            asm!("sti", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+/// Initializes the scheduler with kernel process 0 and the bootstrap thread 0.
+pub fn init() -> Result<(ProcessId, ThreadId), KernelError> {
+    let mut sched = SCHEDULER.lock_irqsave();
+    if sched.initialized {
+        return Ok((ProcessId(0), ThreadId(0)));
+    }
+
+    let pid = ProcessId(NEXT_PID.fetch_add(1, Ordering::Relaxed));
+    let tid = ThreadId(NEXT_TID.fetch_add(1, Ordering::Relaxed));
+
+    let kernel_proc = Arc::new(Process::new_kernel_process(pid));
+    let boot_thread = Box::new(Thread {
+        tid,
+        pid,
+        process: Arc::clone(&kernel_proc),
+        state: ThreadState::Running,
+        arch: ThreadArchState::default(),
+        user_entry_ip: 0,
+        user_initial_rsp: 0,
+        fork_frame: None,
+        _kernel_stack: Vec::new(),
+    });
+
+    sched.processes.push(kernel_proc);
+    sched.threads.push(boot_thread);
+    sched.current_idx = 0;
+    sched.initialized = true;
+
+    Ok((pid, tid))
+}
+
+/// Spawns a new kernel thread under kernel process 0 and enqueues it as `Ready`.
+pub fn spawn_kernel_thread(entry: fn()) -> Result<ThreadId, KernelError> {
+    let mut sched = SCHEDULER.lock_irqsave();
+    if !sched.initialized {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    let tid = ThreadId(NEXT_TID.fetch_add(1, Ordering::Relaxed));
+    let kernel_proc = Arc::clone(&sched.processes[0]);
+    let mut stack = vec![0u8; KERNEL_STACK_SIZE];
+
+    let stack_end = (stack.as_mut_ptr() as usize) + stack.len();
+    let stack_top = (stack_end & !0xF) as u64;
+    let initial_rsp = stack_top - 8;
+
+    // SAFETY: `initial_rsp` lies within the freshly allocated 16 KiB `stack`.
+    unsafe {
+        core::ptr::write(
+            initial_rsp as *mut u64,
+            kernel_thread_trampoline as *const () as u64,
+        );
+    }
+
+    let mut arch = ThreadArchState::default();
+    arch.kernel_stack_top = stack_top;
+    arch.kernel_ctx.rsp = initial_rsp;
+    arch.kernel_ctx.r12 = entry as usize as u64;
+
+    let idx = sched.threads.len();
+    sched.threads.push(Box::new(Thread {
+        tid,
+        pid: ProcessId(0),
+        process: kernel_proc,
+        state: ThreadState::Ready,
+        arch,
+        user_entry_ip: 0,
+        user_initial_rsp: 0,
+        fork_frame: None,
+        _kernel_stack: stack,
+    }));
+    sched.ready_queue.push_back(idx);
+
+    Ok(tid)
+}
+
+/// Spawns a new isolated Ring 3 user process and enqueues its main thread as `Ready`.
+pub fn spawn_user_process(
+    personality: PersonalityId,
+    pml4_phys: PhysAddr,
+    entry_ip: u64,
+    user_rsp: u64,
+    user_gs_base: u64,
+    brk_start: u64,
+    objects: ObjectTable,
+) -> Result<ProcessId, KernelError> {
+    let mut sched = SCHEDULER.lock_irqsave();
+    if !sched.initialized {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    let pid = ProcessId(NEXT_PID.fetch_add(1, Ordering::Relaxed));
+    let tid = ThreadId(NEXT_TID.fetch_add(1, Ordering::Relaxed));
+    let proc_arc = Arc::new(Process::new_user_process(
+        pid,
+        personality,
+        pml4_phys,
+        brk_start,
+        objects,
+    ));
+
+    let mut stack = vec![0u8; KERNEL_STACK_SIZE];
+    let stack_end = (stack.as_mut_ptr() as usize) + stack.len();
+    let stack_top = (stack_end & !0xF) as u64;
+    let initial_rsp = stack_top - 8;
+
+    // SAFETY: `initial_rsp` lies within the freshly allocated 16 KiB `stack`.
+    unsafe {
+        core::ptr::write(
+            initial_rsp as *mut u64,
+            user_thread_trampoline as *const () as u64,
+        );
+    }
+
+    let mut arch = ThreadArchState::default();
+    arch.kernel_stack_top = stack_top;
+    arch.kernel_ctx.rsp = initial_rsp;
+    arch.user_gs_base = user_gs_base;
+
+    let idx = sched.threads.len();
+    sched.processes.push(Arc::clone(&proc_arc));
+    sched.threads.push(Box::new(Thread {
+        tid,
+        pid,
+        process: proc_arc,
+        state: ThreadState::Ready,
+        arch,
+        user_entry_ip: entry_ip,
+        user_initial_rsp: user_rsp,
+        fork_frame: None,
+        _kernel_stack: stack,
+    }));
+    sched.ready_queue.push_back(idx);
+
+    Ok(pid)
+}
+
+/// Forks the currently running user process, deep-cloning its user address space,
+/// object table, FPU/SSE state, TLS bases, and `TrapFrame` (with `rax = 0` in child).
+pub fn fork_current_process(parent_frame: &TrapFrame) -> Result<ProcessId, KernelError> {
+    fork_current_process_with_ret2(parent_frame, None, false)
+}
+
+/// Forks the currently running user process, optionally setting secondary return
+/// register `rdx` and clearing `RFLAGS.CF` in the child `TrapFrame`.
+pub fn fork_current_process_with_ret2(
+    parent_frame: &TrapFrame,
+    child_rdx: Option<u64>,
+    clear_carry: bool,
+) -> Result<ProcessId, KernelError> {
+    let (parent_proc, parent_fs, parent_gs) = {
+        let sched = SCHEDULER.lock_irqsave();
+        if !sched.initialized {
+            return Err(KernelError::InvalidArgument);
+        }
+        let t = &sched.threads[sched.current_idx];
+        (
+            Arc::clone(&t.process),
+            t.arch.user_fs_base,
+            t.arch.user_gs_base,
+        )
+    };
+
+    let parent_pml4 = parent_proc.pml4();
+    let child_pml4 = paging::clone_user_pml4(parent_pml4)?;
+    let child_space = parent_proc
+        .address_space
+        .lock_irqsave()
+        .clone_with_pml4(child_pml4);
+    let child_objects = parent_proc.objects.lock_irqsave().clone();
+    let brk_start = parent_proc.brk_start.load(Ordering::Acquire);
+    let brk_current = parent_proc.brk_current.load(Ordering::Acquire);
+    let personality = parent_proc.personality_id();
+
+    let mut child_fpu = FxSaveArea::new_clean();
+    // SAFETY: `child_fpu` is 16-byte aligned and SSE/FXSR is enabled.
+    unsafe {
+        context::fxsave(&mut child_fpu);
+    }
+
+    let mut child_frame = *parent_frame;
+    child_frame.rax = 0;
+    if let Some(rdx) = child_rdx {
+        child_frame.rdx = rdx;
+    }
+    if clear_carry {
+        child_frame.rflags &= !1;
+    }
+
+    let mut sched = SCHEDULER.lock_irqsave();
+    let pid = ProcessId(NEXT_PID.fetch_add(1, Ordering::Relaxed));
+    let tid = ThreadId(NEXT_TID.fetch_add(1, Ordering::Relaxed));
+
+    let child_cwd = parent_proc.cwd.lock_irqsave().clone();
+    let child_sig_mask = parent_proc.sig_mask.load(Ordering::Acquire);
+    let child_proc = Arc::new(Process {
+        pid,
+        personality: AtomicU8::new(personality.0),
+        pml4_phys: AtomicU64::new(child_pml4.as_u64()),
+        address_space: SpinLock::new(child_space),
+        objects: SpinLock::new(child_objects),
+        cwd: SpinLock::new(child_cwd),
+        sig_mask: AtomicU64::new(child_sig_mask),
+        brk_start: AtomicU64::new(brk_start),
+        brk_current: AtomicU64::new(brk_current),
+        exit_code: AtomicI64::new(0),
+        exited: AtomicBool::new(false),
+        reaped: AtomicBool::new(false),
+    });
+
+    let mut stack = vec![0u8; KERNEL_STACK_SIZE];
+    let stack_end = (stack.as_mut_ptr() as usize) + stack.len();
+    let stack_top = (stack_end & !0xF) as u64;
+    let initial_rsp = stack_top - 8;
+
+    // SAFETY: `initial_rsp` lies within the freshly allocated 16 KiB `stack`.
+    unsafe {
+        core::ptr::write(
+            initial_rsp as *mut u64,
+            fork_child_trampoline as *const () as u64,
+        );
+    }
+
+    let mut arch = ThreadArchState::default();
+    arch.kernel_stack_top = stack_top;
+    arch.kernel_ctx.rsp = initial_rsp;
+    arch.user_fs_base = parent_fs;
+    arch.user_gs_base = parent_gs;
+    arch.fpu = child_fpu;
+
+    let idx = sched.threads.len();
+    sched.processes.push(Arc::clone(&child_proc));
+    sched.threads.push(Box::new(Thread {
+        tid,
+        pid,
+        process: child_proc,
+        state: ThreadState::Ready,
+        arch,
+        user_entry_ip: 0,
+        user_initial_rsp: 0,
+        fork_frame: Some(child_frame),
+        _kernel_stack: stack,
+    }));
+    sched.ready_queue.push_back(idx);
+
+    Ok(pid)
+}
+
+/// Replaces the current process's image, address space, and ABI personality
+/// (supporting cross-personality `execve`, e.g. Linux -> Windows), and jumps
+/// directly into Ring 3 at `(entry_ip, user_rsp)`.
+pub fn exec_replace_current(
+    personality: PersonalityId,
+    new_pml4: PhysAddr,
+    entry_ip: u64,
+    user_rsp: u64,
+    user_gs_base: u64,
+    brk_start: u64,
+) -> ! {
+    let (old_pml4, kstack_top) = {
+        let mut sched = SCHEDULER.lock_irqsave();
+        let idx = sched.current_idx;
+        let t = &mut sched.threads[idx];
+        let old = t.process.pml4();
+        t.process
+            .personality
+            .store(personality.0, Ordering::Release);
+        t.process
+            .pml4_phys
+            .store(new_pml4.as_u64(), Ordering::Release);
+        *t.process.address_space.lock_irqsave() = AddressSpace::from_pml4(new_pml4);
+        t.process.brk_start.store(brk_start, Ordering::Release);
+        t.process.brk_current.store(brk_start, Ordering::Release);
+        t.arch.user_fs_base = 0;
+        t.arch.user_gs_base = user_gs_base;
+        t.arch.fpu = FxSaveArea::new_clean();
+        (old, t.arch.kernel_stack_top)
+    };
+
+    let clean_fpu = FxSaveArea::new_clean();
+    syscall::set_active_personality(personality.0);
+    context::write_fs_base(0);
+    // SAFETY: `clean_fpu` is 16-byte aligned, `new_pml4` clones all higher-half
+    // kernel mappings, and `(entry_ip, user_rsp)` are validated Ring 3 addresses.
+    unsafe {
+        context::fxrstor(&clean_fpu);
+        paging::switch_address_space(new_pml4);
+    }
+    // Reclaim the replaced address space now that `CR3` points to `new_pml4`.
+    if old_pml4 != new_pml4 {
+        let _ = paging::destroy_user_pml4(old_pml4);
+    }
+    // SAFETY: `new_pml4` is active and `(entry_ip, user_rsp)` are valid Ring 3 targets.
+    unsafe {
+        syscall::enter_user_mode(entry_ip, user_rsp, kstack_top, user_gs_base);
+    }
+}
+
+/// Returns the `Arc<Process>` of the currently running thread.
+pub fn current_process() -> Option<Arc<Process>> {
+    let sched = SCHEDULER.lock_irqsave();
+    if !sched.initialized {
+        return None;
+    }
+    Some(Arc::clone(&sched.threads[sched.current_idx].process))
+}
+
+/// Returns the `ThreadId` of the currently running thread.
+pub fn current_tid() -> ThreadId {
+    let sched = SCHEDULER.lock_irqsave();
+    if !sched.initialized {
+        return ThreadId(0);
+    }
+    sched.threads[sched.current_idx].tid
+}
+
+/// Returns the current thread's 16-byte-aligned kernel stack top.
+pub fn current_kernel_stack_top() -> u64 {
+    let sched = SCHEDULER.lock_irqsave();
+    if !sched.initialized {
+        return 0;
+    }
+    sched.threads[sched.current_idx].arch.kernel_stack_top
+}
+
+/// Updates the current thread's saved `user_fs_base` and writes `IA32_FS_BASE`.
+pub fn set_current_fs_base(addr: u64) {
+    {
+        let mut sched = SCHEDULER.lock_irqsave();
+        if sched.initialized {
+            let idx = sched.current_idx;
+            sched.threads[idx].arch.user_fs_base = addr;
+        }
+    }
+    context::write_fs_base(addr);
+}
+
+/// Returns the current thread's saved `user_fs_base`.
+pub fn current_fs_base() -> u64 {
+    let sched = SCHEDULER.lock_irqsave();
+    if !sched.initialized {
+        return 0;
+    }
+    sched.threads[sched.current_idx].arch.user_fs_base
+}
+
+/// Reaps an exited process, reclaiming its user PML4, leaf frames, handle table,
+/// and thread kernel stacks. Returns `Some((exit_code, freed_frames))` once.
+pub fn reap_process(pid: ProcessId) -> Option<(i64, usize)> {
+    let (proc_arc, pml4_to_free) = {
+        let mut sched = SCHEDULER.lock_irqsave();
+        let proc_arc = Arc::clone(sched.processes.iter().find(|p| p.pid == pid)?);
+        if !proc_arc.exited.load(Ordering::Acquire) {
+            return None;
+        }
+        if proc_arc.reaped.swap(true, Ordering::AcqRel) {
+            return Some((proc_arc.exit_code.load(Ordering::Acquire), 0));
+        }
+        // Release exited threads' kernel stacks belonging to this process.
+        for t in sched.threads.iter_mut() {
+            if t.pid == pid && t.state == ThreadState::Exited {
+                t._kernel_stack = Vec::new();
+            }
+        }
+        let pml4 = proc_arc.pml4();
+        let kernel_pml4 = sched.processes[0].pml4();
+        let to_free = if pml4 != kernel_pml4 {
+            proc_arc.pml4_phys.store(0, Ordering::Release);
+            Some(pml4)
+        } else {
+            None
+        };
+        (proc_arc, to_free)
+    };
+
+    // Drop handles and VMA metadata outside scheduler lock.
+    *proc_arc.objects.lock_irqsave() = ObjectTable::new(0);
+    let freed = match pml4_to_free {
+        Some(pml4) => paging::destroy_user_pml4(pml4).unwrap_or(0),
+        None => 0,
+    };
+    Some((proc_arc.exit_code.load(Ordering::Acquire), freed))
+}
+
+/// Checks if `pid` has exited, returning `Some(exit_code)` once terminated.
+#[allow(dead_code)]
+pub fn poll_process_exit(pid: ProcessId) -> Option<i64> {
+    let sched = SCHEDULER.lock_irqsave();
+    let proc = sched.processes.iter().find(|p| p.pid == pid)?;
+    if proc.exited.load(Ordering::Acquire) {
+        Some(proc.exit_code.load(Ordering::Acquire))
+    } else {
+        None
+    }
+}
+
+/// Total number of context switches performed since scheduler initialization.
+pub fn context_switch_count() -> u64 {
+    CONTEXT_SWITCHES.load(Ordering::Relaxed)
+}
+
+/// Enables or disables preemptive scheduling from Ring 3 LAPIC timer IRQs.
+pub fn set_preemption(enabled: bool) {
+    PREEMPT_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Returns the number of preemptive Ring 3 timer switches performed.
+pub fn preempt_count() -> u64 {
+    PREEMPT_COUNT.load(Ordering::Relaxed)
+}
+
+/// Called from the LAPIC timer IRQ handler when a Ring 3 user thread was
+/// interrupted (so no kernel spinlocks are held).
+pub fn on_timer_tick_from_user() {
+    if !PREEMPT_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    PREEMPT_COUNT.fetch_add(1, Ordering::Relaxed);
+    yield_now();
+}
+
+/// Applies architectural state for `plan` and performs the low-level context switch.
+///
+/// # Safety
+/// Must be called with interrupts masked (`cli`) and `SCHEDULER` lock released.
+unsafe fn execute_switch(plan: SwitchPlan) {
+    CONTEXT_SWITCHES.fetch_add(1, Ordering::Relaxed);
+
+    // SAFETY: Both `old_fpu` and `new_fpu` reside inside 16-byte-aligned
+    // `Box<Thread>` allocations and SSE/FXSR is enabled at boot.
+    unsafe {
+        context::fxsave(plan.old_fpu);
+        context::fxrstor(plan.new_fpu);
+    }
+
+    if plan.new_rsp0 != 0 {
+        gdt::set_kernel_stack(plan.new_rsp0);
+        syscall::set_kernel_rsp(plan.new_rsp0);
+    }
+    syscall::set_active_personality(plan.new_personality.0);
+    context::write_fs_base(plan.new_fs);
+    context::write_user_gs_base(plan.new_gs);
+
+    if plan.old_pml4 != plan.new_pml4 {
+        // SAFETY: `plan.new_pml4` clones all higher-half kernel mappings.
+        unsafe {
+            paging::switch_address_space(plan.new_pml4);
+        }
+    }
+    // SAFETY: Both `old_ctx` and `new_ctx` reside in stable `Box<Thread>` heap allocations.
+    unsafe {
+        context::switch_context(plan.old_ctx, plan.new_ctx);
+    }
+}
+
+/// Cooperatively yields the CPU to the next `Ready` thread in round-robin order.
+pub fn yield_now() {
+    let irq_was_enabled = save_flags_and_cli();
+
+    let plan: Option<SwitchPlan> = {
+        let mut sched = SCHEDULER.lock();
+        if !sched.initialized {
+            None
+        } else if let Some(next_idx) = sched.ready_queue.pop_front() {
+            let old_idx = sched.current_idx;
+            if old_idx == next_idx {
+                None
+            } else {
+                if sched.threads[old_idx].state == ThreadState::Running {
+                    sched.threads[old_idx].state = ThreadState::Ready;
+                    sched.ready_queue.push_back(old_idx);
+                }
+                sched.threads[next_idx].state = ThreadState::Running;
+                sched.current_idx = next_idx;
+
+                let old_pml4 = sched.threads[old_idx].process.pml4();
+                let new_pml4 = sched.threads[next_idx].process.pml4();
+                let new_personality = sched.threads[next_idx].process.personality_id();
+                let old_ctx: *mut CpuContext = &mut sched.threads[old_idx].arch.kernel_ctx;
+                let old_fpu: *mut FxSaveArea = &mut sched.threads[old_idx].arch.fpu;
+                let new_arch = &sched.threads[next_idx].arch;
+                let new_ctx: *const CpuContext = &new_arch.kernel_ctx;
+                let new_fpu: *const FxSaveArea = &new_arch.fpu;
+
+                Some(SwitchPlan {
+                    old_ctx,
+                    new_ctx,
+                    old_fpu,
+                    new_fpu,
+                    old_pml4,
+                    new_pml4,
+                    new_rsp0: new_arch.kernel_stack_top,
+                    new_fs: new_arch.user_fs_base,
+                    new_gs: new_arch.user_gs_base,
+                    new_personality,
+                })
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(plan) = plan {
+        // SAFETY: Interrupts are disabled and `SCHEDULER` lock is released.
+        unsafe {
+            execute_switch(plan);
+        }
+    }
+
+    restore_if(irq_was_enabled);
+}
+
+/// Marks the current process as exited with `status` and terminates its thread.
+pub fn exit_current_process(status: i32) -> ! {
+    if let Some(proc) = current_process() {
+        proc.exit_code.store(i64::from(status), Ordering::Release);
+        proc.exited.store(true, Ordering::Release);
+    }
+    exit_current_thread();
+}
+
+/// Terminates the current thread and switches to the next ready thread.
+pub fn exit_current_thread() -> ! {
+    let _ = save_flags_and_cli();
+
+    let plan: Option<SwitchPlan> = {
+        let mut sched = SCHEDULER.lock();
+        let old_idx = sched.current_idx;
+        sched.threads[old_idx].state = ThreadState::Exited;
+
+        if let Some(next_idx) = sched.ready_queue.pop_front() {
+            sched.threads[next_idx].state = ThreadState::Running;
+            sched.current_idx = next_idx;
+
+            let old_pml4 = sched.threads[old_idx].process.pml4();
+            let new_pml4 = sched.threads[next_idx].process.pml4();
+            let new_personality = sched.threads[next_idx].process.personality_id();
+            let old_ctx: *mut CpuContext = &mut sched.threads[old_idx].arch.kernel_ctx;
+            let old_fpu: *mut FxSaveArea = &mut sched.threads[old_idx].arch.fpu;
+            let new_arch = &sched.threads[next_idx].arch;
+            let new_ctx: *const CpuContext = &new_arch.kernel_ctx;
+            let new_fpu: *const FxSaveArea = &new_arch.fpu;
+
+            Some(SwitchPlan {
+                old_ctx,
+                new_ctx,
+                old_fpu,
+                new_fpu,
+                old_pml4,
+                new_pml4,
+                new_rsp0: new_arch.kernel_stack_top,
+                new_fs: new_arch.user_fs_base,
+                new_gs: new_arch.user_gs_base,
+                new_personality,
+            })
+        } else {
+            None
+        }
+    };
+
+    if let Some(plan) = plan {
+        // SAFETY: Interrupts are disabled and `SCHEDULER` lock is released.
+        unsafe {
+            execute_switch(plan);
+        }
+    }
+
+    halt_loop();
+}
+
+/// Sleeps the calling thread for at least `ns` nanoseconds using calibrated
+/// 100 Hz LAPIC timer ticks (`10_000_000 ns` per tick), yielding to peer threads.
+pub fn sleep_ns(ns: u64) {
+    if ns == 0 {
+        yield_now();
+        return;
+    }
+    let irq_was_enabled = save_flags_and_cli();
+    let ticks_needed = ns.div_ceil(10_000_000);
+    let target = crate::arch::x86_64::idt::timer_ticks().saturating_add(ticks_needed);
+    while crate::arch::x86_64::idt::timer_ticks() < target {
+        yield_now();
+        if crate::arch::x86_64::idt::timer_ticks() >= target {
+            break;
+        }
+        // Temporarily unmask interrupts for one `hlt` so the LAPIC timer ISR fires.
+        // SAFETY: Running in CPL0 on a valid kernel stack with GS pointing to kernel PerCpu.
+        unsafe {
+            asm!("sti", "hlt", "cli", options(nomem, nostack));
+        }
+    }
+    restore_if(irq_was_enabled);
+}
+
+/// Returns `true` if a live (non-reaped, non-exited) process with `pid` exists.
+pub fn process_exists(pid: ProcessId) -> bool {
+    let sched = SCHEDULER.lock_irqsave();
+    sched
+        .processes
+        .iter()
+        .any(|p| p.pid == pid && !p.exited.load(Ordering::Acquire))
+}
+
+/// Marks a target process as exited (used by `kill(SIGKILL/SIGTERM)`).
+pub fn kill_process(pid: ProcessId, status: i32) -> Result<(), KernelError> {
+    if pid.0 == 0 {
+        return Err(KernelError::PermissionDenied);
+    }
+    let mut sched = SCHEDULER.lock_irqsave();
+    let Some(proc_arc) = sched
+        .processes
+        .iter()
+        .find(|p| p.pid == pid && !p.exited.load(Ordering::Acquire))
+        .cloned()
+    else {
+        return Err(KernelError::NotFound);
+    };
+    proc_arc
+        .exit_code
+        .store(i64::from(status), Ordering::Release);
+    proc_arc.exited.store(true, Ordering::Release);
+    for t in sched.threads.iter_mut() {
+        if t.pid == pid && t.state != ThreadState::Running {
+            t.state = ThreadState::Exited;
+        }
+    }
+    let sched_ref = &mut *sched;
+    let threads = &sched_ref.threads;
+    sched_ref.ready_queue.retain(|&idx| threads[idx].pid != pid);
+    Ok(())
+}

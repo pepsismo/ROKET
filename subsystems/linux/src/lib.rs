@@ -1,0 +1,375 @@
+#![no_std]
+
+mod elf64;
+mod errno;
+mod syscall;
+
+pub const PERSONALITY_ID: u8 = 2;
+
+const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
+const AT_ENTRY: u64 = 9;
+const PAGE_SIZE: u64 = 4096;
+
+/// Neutral error codes exchanged at the boundary between `kernel/` and `subsystems/linux/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostError {
+    NotFound,
+    NoChild,
+    BadHandle,
+    WouldBlock,
+    OutOfMemory,
+    PermissionDenied,
+    BadAddress,
+    InvalidArgument,
+    BrokenPipe,
+    NotConnected,
+    NotSupported,
+}
+
+/// Neutral segment descriptor returned by the binary loader to `kernel/`.
+#[derive(Debug, Clone, Copy)]
+pub struct BinarySegment<'a> {
+    pub vaddr: u64,
+    pub memsz: u64,
+    pub data: &'a [u8],
+    pub readable: bool,
+    pub writable: bool,
+    pub executable: bool,
+}
+
+/// Neutral loaded-image metadata returned to `kernel/`.
+#[derive(Debug)]
+pub struct BinaryImage<'a> {
+    pub entry_ip: u64,
+    pub load_bias: u64,
+    pub phdr_vaddr: u64,
+    pub phentsize: u16,
+    pub phnum: u16,
+    pub interp_path: Option<&'a str>,
+    pub rela_vaddr: u64,
+    pub rela_size: u64,
+    pub max_vaddr: u64,
+    pub segment_count: usize,
+    segments: [Option<BinarySegment<'a>>; elf64::MAX_LOAD_SEGMENTS],
+}
+
+impl<'a> BinaryImage<'a> {
+    pub fn segments(&self) -> impl Iterator<Item = &BinarySegment<'a>> {
+        self.segments[..self.segment_count]
+            .iter()
+            .filter_map(|opt| opt.as_ref())
+    }
+}
+
+/// Neutral memory protection request passed from `subsystems/linux/` to `kernel/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapPerms {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+}
+
+/// Neutral handle metadata returned by `kernel/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleKind {
+    File,
+    Directory,
+    Console,
+    Pipe,
+    Socket,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleStat {
+    pub kind: HandleKind,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekWhence {
+    Start(u64),
+    Current(i64),
+    End(i64),
+}
+
+/// Neutral file open flags passed from `subsystems/linux/` to `kernel/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenFlags {
+    pub read: bool,
+    pub write: bool,
+    pub create: bool,
+    pub truncate: bool,
+    pub directory: bool,
+}
+
+/// Neutral datagram socket flavour requested by the personality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketKind {
+    Udp,
+    Icmp,
+    Tcp,
+}
+
+/// Neutral host operations provided by `kernel/` to the personality dispatcher.
+pub trait SyscallHost {
+    fn socket_create(&self, kind: SocketKind) -> Result<u32, HostError>;
+    fn socket_bind(&self, handle: u32, port: u16) -> Result<(), HostError>;
+    fn socket_connect(&self, handle: u32, ip: [u8; 4], port: u16) -> Result<(), HostError>;
+    fn socket_send_to(
+        &self,
+        handle: u32,
+        ip: [u8; 4],
+        port: u16,
+        data: &[u8],
+    ) -> Result<usize, HostError>;
+    fn socket_recv_from(
+        &self,
+        handle: u32,
+        buf: &mut [u8],
+    ) -> Result<(usize, [u8; 4], u16), HostError>;
+    fn socket_local_addr(&self, handle: u32) -> Result<([u8; 4], u16), HostError>;
+    fn socket_peer_addr(&self, handle: u32) -> Result<([u8; 4], u16), HostError>;
+    fn socket_shutdown(&self, handle: u32, how: u8) -> Result<(), HostError>;
+    fn copy_from_user(&self, dst: &mut [u8], user_src: u64) -> Result<(), HostError>;
+    fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), HostError>;
+    fn open_file(&self, path: &str, flags: OpenFlags) -> Result<u32, HostError>;
+    fn create_dir(&self, path: &str) -> Result<(), HostError>;
+    fn remove_path(&self, path: &str) -> Result<(), HostError>;
+    fn get_cwd(&self, buf: &mut [u8]) -> Result<usize, HostError>;
+    fn set_cwd(&self, path: &str) -> Result<(), HostError>;
+    fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, HostError>;
+    fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, HostError>;
+    fn seek_handle(&self, handle: u32, whence: SeekWhence) -> Result<u64, HostError>;
+    fn stat_handle(&self, handle: u32) -> Result<HandleStat, HostError>;
+    fn poll_handle(&self, handle: u32) -> Result<(bool, bool), HostError>;
+    fn dup_handle_to(&self, old: u32, new: u32) -> Result<(), HostError>;
+    fn next_dir_entry(&self, handle: u32, name_buf: &mut [u8]) -> Result<Option<(usize, bool)>, HostError>;
+    fn create_pipe(&self) -> Result<(u32, u32), HostError>;
+    fn close_handle(&self, handle: u32) -> Result<(), HostError>;
+    fn map_anonymous(
+        &self,
+        hint: Option<u64>,
+        len: usize,
+        perms: MapPerms,
+        fixed: bool,
+    ) -> Result<u64, HostError>;
+    fn protect_memory(&self, addr: u64, len: usize, perms: MapPerms) -> Result<(), HostError>;
+    fn unmap_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
+    fn brk(&self, new_brk: u64) -> u64;
+    fn fork_process(&self) -> Result<u64, HostError>;
+    fn exec_path(&self, path: &str, argv: &[&str]) -> Result<(), HostError>;
+    fn wait_process(&self, pid: u64) -> Result<(u64, i32), HostError>;
+    fn set_tls_base(&self, addr: u64) -> Result<(), HostError>;
+    fn get_tls_base(&self) -> u64;
+    fn monotonic_ns(&self) -> u64;
+    fn sleep_ns(&self, ns: u64);
+    fn get_sig_mask(&self) -> u64;
+    fn set_sig_mask(&self, mask: u64);
+    fn kill_process(&self, pid: u64, sig: u32) -> Result<(), HostError>;
+    fn fill_random(&self, dst: &mut [u8]);
+    fn current_pid(&self) -> u64;
+    fn current_tid(&self) -> u64;
+    fn display_info(&self) -> Option<(u32, u32)>;
+    fn exit_process(&self, status: i32) -> !;
+}
+
+/// Returns `true` if `image` starts with the binary magic handled by this personality.
+pub fn matches_magic(image: &[u8]) -> bool {
+    elf64::is_elf_magic(image)
+}
+
+/// Auxiliary vector metadata passed to `build_initial_stack_with_aux`.
+#[derive(Debug, Clone, Copy)]
+pub struct AuxvInfo {
+    pub phdr_vaddr: u64,
+    pub phentsize: u64,
+    pub phnum: u64,
+    pub interp_base: u64,
+    pub entry_ip: u64,
+}
+
+/// Parses and validates a binary image into neutral load segments.
+pub fn parse_binary<'a>(image: &'a [u8]) -> Result<BinaryImage<'a>, HostError> {
+    elf64::parse_elf64(image, None)
+}
+
+/// Parses an `ET_DYN` interpreter or shared object at an explicit `load_bias`.
+pub fn parse_binary_at<'a>(image: &'a [u8], load_bias: u64) -> Result<BinaryImage<'a>, HostError> {
+    elf64::parse_elf64(image, Some(load_bias))
+}
+
+/// Applies `R_X86_64_RELATIVE` relocations for `ET_DYN` (PIE) binaries.
+pub fn apply_pie_relocations(
+    parsed: &BinaryImage<'_>,
+    read_bytes: impl FnMut(u64, &mut [u8]) -> Result<(), HostError>,
+    write_u64: impl FnMut(u64, u64) -> Result<(), HostError>,
+) -> Result<usize, HostError> {
+    elf64::apply_pie_relocations(parsed, read_bytes, write_u64)
+}
+
+/// Builds the initial SysV AMD64 user stack (`argc`, `argv[..]`, `NULL`, `envp[..]`, `NULL`, `auxv`)
+/// inside the top page `stack_page` (whose end virtual address is `stack_top_vaddr`),
+/// returning the 16-byte-aligned initial `RSP`.
+pub fn build_initial_stack(
+    stack_page: &mut [u8],
+    stack_top_vaddr: u64,
+    entry_ip: u64,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<u64, HostError> {
+    build_initial_stack_with_aux(
+        stack_page,
+        stack_top_vaddr,
+        AuxvInfo {
+            phdr_vaddr: 0,
+            phentsize: 56,
+            phnum: 0,
+            interp_base: 0,
+            entry_ip,
+        },
+        argv,
+        envp,
+    )
+}
+
+pub fn build_initial_stack_with_aux(
+    stack_page: &mut [u8],
+    stack_top_vaddr: u64,
+    aux: AuxvInfo,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<u64, HostError> {
+    const MAX_ITEMS: usize = 16;
+
+    let page_len = stack_page.len();
+    if page_len < 512 || (stack_top_vaddr & 0xF) != 0 {
+        return Err(HostError::InvalidArgument);
+    }
+
+    let argc = argv.len().min(MAX_ITEMS);
+    let envc = envp.len().min(MAX_ITEMS);
+
+    let mut cursor = page_len;
+    let mut argv_ptrs = [0u64; MAX_ITEMS];
+    let mut envp_ptrs = [0u64; MAX_ITEMS];
+
+    // Write envp strings from top of stack downward.
+    for i in (0..envc).rev() {
+        let s = envp[i];
+        let need = s.len().checked_add(1).ok_or(HostError::InvalidArgument)?;
+        if need > cursor {
+            return Err(HostError::OutOfMemory);
+        }
+        cursor -= need;
+        stack_page[cursor..cursor + s.len()].copy_from_slice(s);
+        stack_page[cursor + s.len()] = 0;
+        envp_ptrs[i] = stack_top_vaddr - (page_len - cursor) as u64;
+    }
+
+    // Write argv strings from cursor downward.
+    for i in (0..argc).rev() {
+        let s = argv[i];
+        let need = s.len().checked_add(1).ok_or(HostError::InvalidArgument)?;
+        if need > cursor {
+            return Err(HostError::OutOfMemory);
+        }
+        cursor -= need;
+        stack_page[cursor..cursor + s.len()].copy_from_slice(s);
+        stack_page[cursor + s.len()] = 0;
+        argv_ptrs[i] = stack_top_vaddr - (page_len - cursor) as u64;
+    }
+
+    // Align downward to 16 bytes before laying out the pointer/auxv frame.
+    cursor &= !0xF;
+
+    // Total qwords: 1 (argc) + argc + 1 (NULL) + envc + 1 (NULL) + 14 (7 auxv pairs)
+    let total_words = 1 + argc + 1 + envc + 1 + 14;
+    // Pad by 1 qword if odd so final RSP is 16-byte aligned.
+    let aligned_words = (total_words + 1) & !1;
+    let frame_bytes = aligned_words * 8;
+    if frame_bytes > cursor {
+        return Err(HostError::OutOfMemory);
+    }
+    let rsp_off = cursor - frame_bytes;
+    let initial_rsp = stack_top_vaddr - (page_len - rsp_off) as u64;
+
+    let mut w_idx = 0usize;
+    let mut push_word = |val: u64| {
+        let off = rsp_off + w_idx * 8;
+        stack_page[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        w_idx += 1;
+    };
+
+    push_word(argc as u64);
+    for i in 0..argc {
+        push_word(argv_ptrs[i]);
+    }
+    push_word(0);
+    for i in 0..envc {
+        push_word(envp_ptrs[i]);
+    }
+    push_word(0);
+    push_word(AT_PHDR);
+    push_word(aux.phdr_vaddr);
+    push_word(AT_PHENT);
+    push_word(aux.phentsize);
+    push_word(AT_PHNUM);
+    push_word(aux.phnum);
+    push_word(AT_PAGESZ);
+    push_word(PAGE_SIZE);
+    push_word(AT_BASE);
+    push_word(aux.interp_base);
+    push_word(AT_ENTRY);
+    push_word(aux.entry_ip);
+    push_word(AT_NULL);
+    push_word(0);
+
+    Ok(initial_rsp)
+}
+
+/// Dispatches a Ring 3 syscall into this personality using the neutral `SyscallHost`.
+pub fn dispatch_syscall(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
+    syscall::dispatch(ops, nr, args)
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+
+    #[test]
+    fn builds_aligned_initial_stack_with_auxv() {
+        let mut page = [0u8; 4096];
+        let top = 0x0000_7FFF_F000_4000u64;
+        let rsp = build_initial_stack(
+            &mut page,
+            top,
+            0x401000,
+            &[b"hello.elf", b"--flag"],
+            &[b"PATH=/bin"],
+        )
+        .unwrap();
+        assert_eq!(rsp & 0xF, 0);
+        let off = (rsp - (top - 4096)) as usize;
+        let argc = u64::from_le_bytes(page[off..off + 8].try_into().unwrap());
+        assert_eq!(argc, 2);
+        // Layout: argc(0), argv0(8), argv1(16), NULL(24), env0(32), NULL(40),
+        // AT_PHDR(48..64), AT_PHENT(64..80), AT_PHNUM(80..96), AT_PAGESZ(96..112),
+        // AT_BASE(112..128), AT_ENTRY(128..144), AT_NULL(144..160)
+        let at_phdr = u64::from_le_bytes(page[off + 48..off + 56].try_into().unwrap());
+        assert_eq!(at_phdr, AT_PHDR);
+        let at_pagesz = u64::from_le_bytes(page[off + 96..off + 104].try_into().unwrap());
+        let pagesz_val = u64::from_le_bytes(page[off + 104..off + 112].try_into().unwrap());
+        assert_eq!(at_pagesz, AT_PAGESZ);
+        assert_eq!(pagesz_val, 4096);
+        let at_entry = u64::from_le_bytes(page[off + 128..off + 136].try_into().unwrap());
+        let entry_val = u64::from_le_bytes(page[off + 136..off + 144].try_into().unwrap());
+        assert_eq!(at_entry, AT_ENTRY);
+        assert_eq!(entry_val, 0x401000);
+    }
+}

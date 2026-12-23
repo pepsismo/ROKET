@@ -1,0 +1,1017 @@
+use core::mem::{offset_of, size_of};
+use core::ptr;
+
+use crate::{BinaryImage, BinarySegment, HostError, ImageMemory};
+
+pub const MAX_SECTIONS: usize = 16;
+
+const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D; // "MZ"
+const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550; // "PE\0\0"
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+const IMAGE_FILE_DLL: u16 = 0x2000;
+const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
+
+const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
+const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
+const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
+
+const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
+const IMAGE_REL_BASED_DIR64: u16 = 10;
+const IMAGE_ORDINAL_FLAG64: u64 = 1u64 << 63;
+
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+const USER_MAX_ADDR: u64 = 0x0000_7FFF_FFFF_FFFF;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageBaseRelocation {
+    pub virtual_address: u32,
+    pub size_of_block: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageImportDescriptor {
+    pub original_first_thunk: u32,
+    pub time_date_stamp: u32,
+    pub forwarder_chain: u32,
+    pub name: u32,
+    pub first_thunk: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageExportDirectory {
+    pub characteristics: u32,
+    pub time_date_stamp: u32,
+    pub major_version: u16,
+    pub minor_version: u16,
+    pub name: u32,
+    pub base: u32,
+    pub number_of_functions: u32,
+    pub number_of_names: u32,
+    pub address_of_functions: u32,
+    pub address_of_names: u32,
+    pub address_of_name_ordinals: u32,
+}
+
+const _: () = assert!(size_of::<ImageExportDirectory>() == 40);
+const _: () = assert!(offset_of!(ImageExportDirectory, base) == 16);
+const _: () = assert!(offset_of!(ImageExportDirectory, address_of_name_ordinals) == 36);
+
+const _: () = assert!(size_of::<ImageBaseRelocation>() == 8);
+const _: () = assert!(offset_of!(ImageBaseRelocation, size_of_block) == 4);
+const _: () = assert!(size_of::<ImageImportDescriptor>() == 20);
+const _: () = assert!(offset_of!(ImageImportDescriptor, name) == 12);
+const _: () = assert!(offset_of!(ImageImportDescriptor, first_thunk) == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageDosHeader {
+    pub e_magic: u16,
+    pub _pad: [u8; 58],
+    pub e_lfanew: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageFileHeader {
+    pub machine: u16,
+    pub number_of_sections: u16,
+    pub time_date_stamp: u32,
+    pub pointer_to_symbol_table: u32,
+    pub number_of_symbols: u32,
+    pub size_of_optional_header: u16,
+    pub characteristics: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageDataDirectory {
+    pub virtual_address: u32,
+    pub size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageOptionalHeader64 {
+    pub magic: u16,
+    pub major_linker_version: u8,
+    pub minor_linker_version: u8,
+    pub size_of_code: u32,
+    pub size_of_initialized_data: u32,
+    pub size_of_uninitialized_data: u32,
+    pub address_of_entry_point: u32,
+    pub base_of_code: u32,
+    pub image_base: u64,
+    pub section_alignment: u32,
+    pub file_alignment: u32,
+    pub major_os_version: u16,
+    pub minor_os_version: u16,
+    pub major_image_version: u16,
+    pub minor_image_version: u16,
+    pub major_subsystem_version: u16,
+    pub minor_subsystem_version: u16,
+    pub win32_version_value: u32,
+    pub size_of_image: u32,
+    pub size_of_headers: u32,
+    pub check_sum: u32,
+    pub subsystem: u16,
+    pub dll_characteristics: u16,
+    pub size_of_stack_reserve: u64,
+    pub size_of_stack_commit: u64,
+    pub size_of_heap_reserve: u64,
+    pub size_of_heap_commit: u64,
+    pub loader_flags: u32,
+    pub number_of_rva_and_sizes: u32,
+    pub data_directory: [ImageDataDirectory; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageSectionHeader {
+    pub name: [u8; 8],
+    pub virtual_size: u32,
+    pub virtual_address: u32,
+    pub size_of_raw_data: u32,
+    pub pointer_to_raw_data: u32,
+    pub pointer_to_relocations: u32,
+    pub pointer_to_linenumbers: u32,
+    pub number_of_relocations: u16,
+    pub number_of_linenumbers: u16,
+    pub characteristics: u32,
+}
+
+const _: () = assert!(size_of::<ImageDosHeader>() == 64);
+const _: () = assert!(offset_of!(ImageDosHeader, e_lfanew) == 0x3C);
+const _: () = assert!(size_of::<ImageFileHeader>() == 20);
+const _: () = assert!(offset_of!(ImageFileHeader, size_of_optional_header) == 16);
+const _: () = assert!(size_of::<ImageOptionalHeader64>() == 240);
+const _: () = assert!(offset_of!(ImageOptionalHeader64, address_of_entry_point) == 0x10);
+const _: () = assert!(offset_of!(ImageOptionalHeader64, image_base) == 0x18);
+const _: () = assert!(offset_of!(ImageOptionalHeader64, section_alignment) == 0x20);
+const _: () = assert!(offset_of!(ImageOptionalHeader64, size_of_image) == 0x38);
+const _: () = assert!(offset_of!(ImageOptionalHeader64, size_of_headers) == 0x3C);
+const _: () = assert!(size_of::<ImageSectionHeader>() == 40);
+const _: () = assert!(offset_of!(ImageSectionHeader, virtual_address) == 0x0C);
+const _: () = assert!(offset_of!(ImageSectionHeader, characteristics) == 0x24);
+
+fn read_struct_unaligned<T: Copy>(bytes: &[u8], offset: usize) -> Option<T> {
+    let end = offset.checked_add(size_of::<T>())?;
+    if end > bytes.len() {
+        return None;
+    }
+    // SAFETY: `[offset, offset + size_of::<T>())` is within `bytes.len()`.
+    Some(unsafe { ptr::read_unaligned(bytes.as_ptr().add(offset) as *const T) })
+}
+
+pub fn is_pe_magic(image: &[u8]) -> bool {
+    let Some(dos) = read_struct_unaligned::<ImageDosHeader>(image, 0) else {
+        return false;
+    };
+    if dos.e_magic != IMAGE_DOS_SIGNATURE {
+        return false;
+    }
+    let lfanew = dos.e_lfanew as usize;
+    read_struct_unaligned::<u32>(image, lfanew) == Some(IMAGE_NT_SIGNATURE)
+}
+
+pub fn parse_pe32plus<'a>(
+    image: &'a [u8],
+    load_base_override: Option<u64>,
+) -> Result<BinaryImage<'a>, HostError> {
+    let dos: ImageDosHeader = read_struct_unaligned(image, 0).ok_or(HostError::InvalidArgument)?;
+    if dos.e_magic != IMAGE_DOS_SIGNATURE {
+        return Err(HostError::InvalidArgument);
+    }
+
+    let nt_off = dos.e_lfanew as usize;
+    let sig: u32 = read_struct_unaligned(image, nt_off).ok_or(HostError::InvalidArgument)?;
+    if sig != IMAGE_NT_SIGNATURE {
+        return Err(HostError::InvalidArgument);
+    }
+
+    let file_hdr_off = nt_off.checked_add(4).ok_or(HostError::InvalidArgument)?;
+    let file_hdr: ImageFileHeader =
+        read_struct_unaligned(image, file_hdr_off).ok_or(HostError::InvalidArgument)?;
+    if file_hdr.machine != IMAGE_FILE_MACHINE_AMD64 {
+        return Err(HostError::NotSupported);
+    }
+
+    let opt_off = file_hdr_off
+        .checked_add(size_of::<ImageFileHeader>())
+        .ok_or(HostError::InvalidArgument)?;
+    if usize::from(file_hdr.size_of_optional_header) < size_of::<ImageOptionalHeader64>() {
+        return Err(HostError::InvalidArgument);
+    }
+
+    let opt: ImageOptionalHeader64 =
+        read_struct_unaligned(image, opt_off).ok_or(HostError::InvalidArgument)?;
+    if opt.magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+        return Err(HostError::NotSupported);
+    }
+    if opt.section_alignment < 0x1000 || !opt.section_alignment.is_power_of_two() {
+        return Err(HostError::InvalidArgument);
+    }
+
+    let preferred_base = opt.image_base;
+    let image_base = load_base_override.unwrap_or(preferred_base);
+    if image_base == 0 || (image_base & 0xFFF) != 0 {
+        return Err(HostError::BadAddress);
+    }
+    let image_end = image_base
+        .checked_add(u64::from(opt.size_of_image))
+        .ok_or(HostError::BadAddress)?;
+    if image_end > USER_MAX_ADDR {
+        return Err(HostError::BadAddress);
+    }
+
+    let entry_ip = image_base
+        .checked_add(u64::from(opt.address_of_entry_point))
+        .ok_or(HostError::BadAddress)?;
+    if entry_ip >= image_end {
+        return Err(HostError::BadAddress);
+    }
+
+    let export_dd = opt.data_directory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    let reloc_dd = opt.data_directory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    let import_dd = opt.data_directory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+
+    let mut segments: [Option<BinarySegment<'a>>; MAX_SECTIONS] = [None; MAX_SECTIONS];
+    let mut segment_count = 0usize;
+
+    // Segment 0: PE headers mapped read-only at `image_base`.
+    let hdr_len = (opt.size_of_headers as usize).min(image.len());
+    if hdr_len > 0 {
+        segments[segment_count] = Some(BinarySegment {
+            vaddr: image_base,
+            memsz: hdr_len as u64,
+            data: &image[..hdr_len],
+            readable: true,
+            writable: false,
+            executable: false,
+        });
+        segment_count += 1;
+    }
+
+    let sec_table_off = opt_off
+        .checked_add(usize::from(file_hdr.size_of_optional_header))
+        .ok_or(HostError::InvalidArgument)?;
+    let num_sections = usize::from(file_hdr.number_of_sections);
+    let mut entry_in_exec = false;
+
+    for i in 0..num_sections {
+        let sec_off = sec_table_off
+            .checked_add(i * size_of::<ImageSectionHeader>())
+            .ok_or(HostError::InvalidArgument)?;
+        let sec: ImageSectionHeader =
+            read_struct_unaligned(image, sec_off).ok_or(HostError::InvalidArgument)?;
+
+        let memsz = u64::from(sec.virtual_size.max(sec.size_of_raw_data));
+        if memsz == 0 {
+            continue;
+        }
+
+        let writable = (sec.characteristics & IMAGE_SCN_MEM_WRITE) != 0;
+        let executable = (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+        let readable = (sec.characteristics & IMAGE_SCN_MEM_READ) != 0;
+
+        if writable && executable {
+            return Err(HostError::PermissionDenied);
+        }
+
+        let vaddr = image_base
+            .checked_add(u64::from(sec.virtual_address))
+            .ok_or(HostError::BadAddress)?;
+        let vend = vaddr.checked_add(memsz).ok_or(HostError::BadAddress)?;
+        if vend > USER_MAX_ADDR {
+            return Err(HostError::BadAddress);
+        }
+
+        let raw_start = sec.pointer_to_raw_data as usize;
+        let raw_len = (sec.size_of_raw_data as usize).min(memsz as usize);
+        let data = if raw_len == 0 {
+            &image[0..0]
+        } else {
+            let raw_end = raw_start
+                .checked_add(raw_len)
+                .ok_or(HostError::InvalidArgument)?;
+            if raw_end > image.len() {
+                return Err(HostError::InvalidArgument);
+            }
+            &image[raw_start..raw_end]
+        };
+
+        if executable && entry_ip >= vaddr && entry_ip < vend {
+            entry_in_exec = true;
+        }
+
+        if segment_count >= MAX_SECTIONS {
+            return Err(HostError::OutOfMemory);
+        }
+        segments[segment_count] = Some(BinarySegment {
+            vaddr,
+            memsz,
+            data,
+            readable,
+            writable,
+            executable,
+        });
+        segment_count += 1;
+    }
+
+    let is_dll_no_entry =
+        (file_hdr.characteristics & IMAGE_FILE_DLL) != 0 && opt.address_of_entry_point == 0;
+    if !entry_in_exec && !is_dll_no_entry {
+        return Err(HostError::InvalidArgument);
+    }
+
+    Ok(BinaryImage {
+        entry_ip,
+        preferred_base,
+        image_base,
+        export_dir: (export_dd.virtual_address, export_dd.size),
+        reloc_dir: (reloc_dd.virtual_address, reloc_dd.size),
+        import_dir: (import_dd.virtual_address, import_dd.size),
+        segment_count,
+        segments,
+    })
+}
+
+const NTDLL_EXPORTS: [(&str, u32, u64); 7] = [
+    ("NtReadFile", 0x0006, 0x00),
+    ("NtWriteFile", 0x0008, 0x10),
+    ("NtClose", 0x000F, 0x20),
+    ("NtAllocateVirtualMemory", 0x0018, 0x30),
+    ("NtTerminateProcess", 0x002C, 0x40),
+    ("NtOpenFile", 0x0033, 0x50),
+    ("NtCreateFile", 0x0055, 0x60),
+];
+
+/// `ws2_32.dll` exports: `(name, SSN, stub offset)`.
+const WS2_EXPORTS: [(&str, u32, u64); 10] = [
+    ("WSAStartup", 0x1020, 0x400),
+    ("WSACleanup", 0x1021, 0x410),
+    ("socket", 0x1010, 0x420),
+    ("bind", 0x1011, 0x430),
+    ("sendto", 0x1012, 0x440),
+    ("recvfrom", 0x1013, 0x450),
+    ("closesocket", 0x1014, 0x460),
+    ("connect", 0x1015, 0x470),
+    ("send", 0x1016, 0x480),
+    ("recv", 0x1017, 0x490),
+];
+
+/// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 6] = [
+    ("HeapAlloc", 0x1030, 0x550),
+    ("HeapFree", 0x1031, 0x560),
+    ("Sleep", 0x1032, 0x570),
+    ("GetTickCount64", 0x1033, 0x580),
+    ("CreateFileA", 0x1034, 0x590),
+    ("ReadFile", 0x1035, 0x5A0),
+];
+
+const KERNEL32_EXPORTS: [(&str, u64); 15] = [
+    ("GetStdHandle", 0x100),
+    ("GetCommandLineW", 0x140),
+    ("ExitProcess", 0x180),
+    ("CloseHandle", 0x1C0),
+    ("WriteFile", 0x200),
+    ("GetLastError", 0x500),
+    ("SetLastError", 0x510),
+    ("GetProcessHeap", 0x520),
+    ("GetCurrentProcessId", 0x538),
+    ("HeapAlloc", 0x550),
+    ("HeapFree", 0x560),
+    ("Sleep", 0x570),
+    ("GetTickCount64", 0x580),
+    ("CreateFileA", 0x590),
+    ("ReadFile", 0x5A0),
+];
+
+const USER32_EXPORTS: [(&str, u64); 3] = [
+    ("GetDC", 0x300),
+    ("ReleaseDC", 0x310),
+    ("FillRect", 0x320),
+];
+
+const GDI32_EXPORTS: [(&str, u64); 2] = [
+    ("CreateSolidBrush", 0x340),
+    ("DeleteObject", 0x360),
+];
+
+/// Emits Win64 Ring 3 syscall stubs for `ntdll.dll` (`0x00..0x60`) and minimal
+/// Win32 wrappers for `kernel32.dll` (`0x100..0x260`) into a 4 KiB RX page.
+pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
+    if page.len() < 4096 {
+        return Err(HostError::InvalidArgument);
+    }
+    for &(_name, ssn, offset) in NTDLL_EXPORTS
+        .iter()
+        .chain(WS2_EXPORTS.iter())
+        .chain(KERNEL32_SYSCALL_EXPORTS.iter())
+    {
+        let off = offset as usize;
+        let ssn_bytes = ssn.to_le_bytes();
+        // 49 89 CA       mov r10, rcx
+        // B8 XX XX XX XX mov eax, ssn
+        // 0F 05          syscall
+        // C3             ret
+        let stub: [u8; 11] = [
+            0x49,
+            0x89,
+            0xCA,
+            0xB8,
+            ssn_bytes[0],
+            ssn_bytes[1],
+            ssn_bytes[2],
+            ssn_bytes[3],
+            0x0F,
+            0x05,
+            0xC3,
+        ];
+        page[off..off + stub.len()].copy_from_slice(&stub);
+    }
+
+    // kernel32!GetStdHandle @ 0x100
+    #[rustfmt::skip]
+    let k32_get_std_handle_full: [u8; 30] = [
+        0x83, 0xF9, 0xF5,                         // cmp ecx, -11
+        0x75, 0x06,                               // jne +6
+        0xB8, 0x04, 0x00, 0x00, 0x00,             // mov eax, 4
+        0xC3,                                     // ret
+        0x83, 0xF9, 0xF4,                         // cmp ecx, -12
+        0x75, 0x06,                               // jne +6
+        0xB8, 0x08, 0x00, 0x00, 0x00,             // mov eax, 8
+        0xC3,                                     // ret
+        0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, // mov rax, -1
+        0xC3,                                     // ret
+    ];
+    page[0x100..0x100 + k32_get_std_handle_full.len()].copy_from_slice(&k32_get_std_handle_full);
+
+    // kernel32!GetCommandLineW @ 0x140
+    #[rustfmt::skip]
+    let k32_get_cmdline_w: [u8; 18] = [
+        0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, // mov rax, gs:[0x60] (PEB)
+        0x48, 0x8B, 0x40, 0x20,                               // mov rax, [rax+0x20] (ProcessParameters)
+        0x48, 0x8B, 0x40, 0x78,                               // mov rax, [rax+0x78] (CommandLine.Buffer)
+        0xC3,                                                 // ret
+    ];
+    page[0x140..0x140 + k32_get_cmdline_w.len()].copy_from_slice(&k32_get_cmdline_w);
+
+    // kernel32!ExitProcess @ 0x180
+    #[rustfmt::skip]
+    let k32_exit_process: [u8; 18] = [
+        0x89, 0xCA,                               // mov edx, ecx
+        0x49, 0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF, // mov r10, -1
+        0xB8, 0x2C, 0x00, 0x00, 0x00,             // mov eax, 0x2C (NtTerminateProcess)
+        0x0F, 0x05,                               // syscall
+        0x0F, 0x0B,                               // ud2
+    ];
+    page[0x180..0x180 + k32_exit_process.len()].copy_from_slice(&k32_exit_process);
+
+    // kernel32!CloseHandle @ 0x1C0
+    #[rustfmt::skip]
+    let k32_close_handle: [u8; 19] = [
+        0x49, 0x89, 0xCA,             // mov r10, rcx
+        0xB8, 0x0F, 0x00, 0x00, 0x00, // mov eax, 0x0F (NtClose)
+        0x0F, 0x05,                   // syscall
+        0x85, 0xC0,                   // test eax, eax
+        0x0F, 0x94, 0xC0,             // sete al
+        0x0F, 0xB6, 0xC0,             // movzx eax, al
+        0xC3,                         // ret
+    ];
+    page[0x1C0..0x1C0 + k32_close_handle.len()].copy_from_slice(&k32_close_handle);
+
+    // kernel32!WriteFile @ 0x200
+    #[rustfmt::skip]
+    let k32_write_file: [u8; 87] = [
+        0x48, 0x83, 0xEC, 0x68,             // sub rsp, 0x68
+        0x4C, 0x89, 0x4C, 0x24, 0x48,       // mov [rsp+0x48], r9 (lpWritten)
+        0x48, 0x89, 0x54, 0x24, 0x30,       // mov [rsp+0x30], rdx (Buffer)
+        0x44, 0x89, 0xC0,                   // mov eax, r8d
+        0x48, 0x89, 0x44, 0x24, 0x38,       // mov [rsp+0x38], rax (Length)
+        0x48, 0x8D, 0x44, 0x24, 0x50,       // lea rax, [rsp+0x50] (&iosb)
+        0x48, 0x89, 0x44, 0x24, 0x28,       // mov [rsp+0x28], rax
+        0x49, 0x89, 0xCA,                   // mov r10, rcx (hFile)
+        0x31, 0xD2,                         // xor edx, edx
+        0x45, 0x31, 0xC0,                   // xor r8d, r8d
+        0x45, 0x31, 0xC9,                   // xor r9d, r9d
+        0xB8, 0x08, 0x00, 0x00, 0x00,       // mov eax, 0x08 (NtWriteFile)
+        0x0F, 0x05,                         // syscall
+        0x85, 0xC0,                         // test eax, eax
+        0x75, 0x1A,                         // jnz .Lfail (+26)
+        0x48, 0x8B, 0x4C, 0x24, 0x48,       // mov rcx, [rsp+0x48]
+        0x48, 0x85, 0xC9,                   // test rcx, rcx
+        0x74, 0x06,                         // jz .Lok (+6)
+        0x8B, 0x44, 0x24, 0x58,             // mov eax, [rsp+0x58]
+        0x89, 0x01,                         // mov [rcx], eax
+        0xB8, 0x01, 0x00, 0x00, 0x00,       // .Lok: mov eax, 1
+        0x48, 0x83, 0xC4, 0x68,             // add rsp, 0x68
+        0xC3,                               // ret
+        0x31, 0xC0,                         // .Lfail: xor eax, eax
+        0x48, 0x83, 0xC4, 0x68,             // add rsp, 0x68
+        0xC3,                               // ret
+    ];
+    page[0x200..0x200 + k32_write_file.len()].copy_from_slice(&k32_write_file);
+
+    // user32!GetDC @ 0x300 -> returns screen HDC 0x00010001
+    #[rustfmt::skip]
+    let u32_get_dc: [u8; 6] = [
+        0xB8, 0x01, 0x00, 0x01, 0x00, // mov eax, 0x00010001
+        0xC3,                         // ret
+    ];
+    page[0x300..0x300 + u32_get_dc.len()].copy_from_slice(&u32_get_dc);
+
+    // user32!ReleaseDC @ 0x310 -> returns 1
+    #[rustfmt::skip]
+    let u32_release_dc: [u8; 6] = [
+        0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0xC3,                         // ret
+    ];
+    page[0x310..0x310 + u32_release_dc.len()].copy_from_slice(&u32_release_dc);
+
+    // user32!FillRect(HDC rcx, const RECT* rdx, HBRUSH r8) @ 0x320 -> win32k syscall 0x1001
+    #[rustfmt::skip]
+    let u32_fill_rect: [u8; 11] = [
+        0x49, 0x89, 0xCA,             // mov r10, rcx
+        0xB8, 0x01, 0x10, 0x00, 0x00, // mov eax, 0x1001
+        0x0F, 0x05,                   // syscall
+        0xC3,                         // ret
+    ];
+    page[0x320..0x320 + u32_fill_rect.len()].copy_from_slice(&u32_fill_rect);
+
+    // gdi32!CreateSolidBrush(COLORREF ecx) @ 0x340 -> returns tagged brush (0x80000000 | (ecx & 0xFFFFFF))
+    #[rustfmt::skip]
+    let gdi_create_brush: [u8; 13] = [
+        0x89, 0xC8,                         // mov eax, ecx
+        0x25, 0xFF, 0xFF, 0xFF, 0x00,       // and eax, 0x00FFFFFF
+        0x0D, 0x00, 0x00, 0x00, 0x80,       // or eax, 0x80000000
+        0xC3,                               // ret
+    ];
+    page[0x340..0x340 + gdi_create_brush.len()].copy_from_slice(&gdi_create_brush);
+
+    // gdi32!DeleteObject(HGDIOBJ rcx) @ 0x360 -> returns 1
+    #[rustfmt::skip]
+    let gdi_delete_obj: [u8; 6] = [
+        0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0xC3,                         // ret
+    ];
+    page[0x360..0x360 + gdi_delete_obj.len()].copy_from_slice(&gdi_delete_obj);
+
+    // kernel32!GetLastError @ 0x500 -> mov eax, gs:[0x68]; ret
+    #[rustfmt::skip]
+    let k32_get_last_err: [u8; 9] = [
+        0x65, 0x8B, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00,
+        0xC3,
+    ];
+    page[0x500..0x500 + k32_get_last_err.len()].copy_from_slice(&k32_get_last_err);
+
+    // kernel32!SetLastError(DWORD ecx) @ 0x510 -> mov gs:[0x68], ecx; ret
+    #[rustfmt::skip]
+    let k32_set_last_err: [u8; 9] = [
+        0x65, 0x89, 0x0C, 0x25, 0x68, 0x00, 0x00, 0x00,
+        0xC3,
+    ];
+    page[0x510..0x510 + k32_set_last_err.len()].copy_from_slice(&k32_set_last_err);
+
+    // kernel32!GetProcessHeap @ 0x520 -> mov rax, gs:[0x60]; mov rax, [rax+0x30]; ret
+    #[rustfmt::skip]
+    let k32_get_heap: [u8; 14] = [
+        0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00,
+        0x48, 0x8B, 0x40, 0x30,
+        0xC3,
+    ];
+    page[0x520..0x520 + k32_get_heap.len()].copy_from_slice(&k32_get_heap);
+
+    // kernel32!GetCurrentProcessId @ 0x538 -> mov eax, gs:[0x40]; ret
+    #[rustfmt::skip]
+    let k32_get_pid: [u8; 9] = [
+        0x65, 0x8B, 0x04, 0x25, 0x40, 0x00, 0x00, 0x00,
+        0xC3,
+    ];
+    page[0x538..0x538 + k32_get_pid.len()].copy_from_slice(&k32_get_pid);
+
+    Ok(())
+}
+
+pub fn apply_base_relocations(
+    parsed: &BinaryImage<'_>,
+    mem: &mut dyn ImageMemory,
+) -> Result<usize, HostError> {
+    let delta = parsed.image_base.wrapping_sub(parsed.preferred_base);
+    let (reloc_rva, reloc_size) = parsed.reloc_dir;
+    if delta == 0 || reloc_rva == 0 || reloc_size == 0 {
+        return Ok(0);
+    }
+
+    let mut applied = 0usize;
+    let mut offset = 0u32;
+
+    while offset + 8 <= reloc_size {
+        let block_addr = parsed
+            .image_base
+            .checked_add(u64::from(reloc_rva))
+            .and_then(|a| a.checked_add(u64::from(offset)))
+            .ok_or(HostError::BadAddress)?;
+
+        let mut hdr_raw = [0u8; 8];
+        mem.read_bytes(block_addr, &mut hdr_raw)?;
+        let page_rva = u32::from_le_bytes([hdr_raw[0], hdr_raw[1], hdr_raw[2], hdr_raw[3]]);
+        let block_size = u32::from_le_bytes([hdr_raw[4], hdr_raw[5], hdr_raw[6], hdr_raw[7]]);
+
+        if block_size < 8 || offset.checked_add(block_size).is_none_or(|e| e > reloc_size) {
+            return Err(HostError::InvalidArgument);
+        }
+
+        let entry_count = ((block_size - 8) / 2) as usize;
+        for i in 0..entry_count {
+            let entry_addr = block_addr + 8 + (i * 2) as u64;
+            let mut eraw = [0u8; 2];
+            mem.read_bytes(entry_addr, &mut eraw)?;
+            let entry = u16::from_le_bytes(eraw);
+            let rel_type = entry >> 12;
+            let rel_off = u64::from(entry & 0x0FFF);
+
+            match rel_type {
+                IMAGE_REL_BASED_ABSOLUTE => {}
+                IMAGE_REL_BASED_DIR64 => {
+                    let target = parsed
+                        .image_base
+                        .checked_add(u64::from(page_rva))
+                        .and_then(|a| a.checked_add(rel_off))
+                        .ok_or(HostError::BadAddress)?;
+                    let cur = mem.read_u64(target)?;
+                    mem.write_u64(target, cur.wrapping_add(delta))?;
+                    applied += 1;
+                }
+                _ => return Err(HostError::NotSupported),
+            }
+        }
+
+        offset += block_size;
+    }
+
+    Ok(applied)
+}
+
+fn read_c_string(mem: &dyn ImageMemory, vaddr: u64, out: &mut [u8]) -> Result<usize, HostError> {
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut b = [0u8; 1];
+        mem.read_bytes(vaddr.checked_add(i as u64).ok_or(HostError::BadAddress)?, &mut b)?;
+        if b[0] == 0 {
+            return Ok(i);
+        }
+        *slot = b[0];
+    }
+    Err(HostError::InvalidArgument)
+}
+
+fn read_u32_mem(mem: &dyn ImageMemory, vaddr: u64) -> Result<u32, HostError> {
+    let mut raw = [0u8; 4];
+    mem.read_bytes(vaddr, &mut raw)?;
+    Ok(u32::from_le_bytes(raw))
+}
+
+fn read_u16_mem(mem: &dyn ImageMemory, vaddr: u64) -> Result<u16, HostError> {
+    let mut raw = [0u8; 2];
+    mem.read_bytes(vaddr, &mut raw)?;
+    Ok(u16::from_le_bytes(raw))
+}
+
+pub fn resolve_dll_export_by_ordinal(
+    mem: &dyn ImageMemory,
+    dll_base: u64,
+    export_dir: (u32, u32),
+    ordinal: u16,
+) -> Result<u64, HostError> {
+    let (exp_rva, exp_size) = export_dir;
+    if exp_rva == 0 || (exp_size as usize) < size_of::<ImageExportDirectory>() {
+        return Err(HostError::NotSupported);
+    }
+    let mut raw = [0u8; 40];
+    mem.read_bytes(dll_base + u64::from(exp_rva), &mut raw)?;
+    let base_ord = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    let num_funcs = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
+    let funcs_rva = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
+    let ord_u32 = u32::from(ordinal);
+    if ord_u32 < base_ord {
+        return Err(HostError::NotSupported);
+    }
+    let func_idx = ord_u32 - base_ord;
+    if func_idx >= num_funcs {
+        return Err(HostError::NotSupported);
+    }
+    let fn_rva = read_u32_mem(mem, dll_base + u64::from(funcs_rva) + u64::from(func_idx) * 4)?;
+    if fn_rva == 0 {
+        return Err(HostError::NotSupported);
+    }
+    Ok(dll_base + u64::from(fn_rva))
+}
+
+pub fn resolve_dll_export_by_name(
+    mem: &dyn ImageMemory,
+    dll_base: u64,
+    export_dir: (u32, u32),
+    target_name: &str,
+) -> Result<u64, HostError> {
+    let (exp_rva, exp_size) = export_dir;
+    if exp_rva == 0 || (exp_size as usize) < size_of::<ImageExportDirectory>() {
+        return Err(HostError::NotSupported);
+    }
+    let mut raw = [0u8; 40];
+    mem.read_bytes(dll_base + u64::from(exp_rva), &mut raw)?;
+    let num_funcs = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
+    let num_names = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]);
+    let funcs_rva = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
+    let names_rva = u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]]);
+    let ords_rva = u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]);
+
+    let mut name_buf = [0u8; 64];
+    for i in 0..num_names.min(4096) {
+        let name_rva = read_u32_mem(mem, dll_base + u64::from(names_rva) + u64::from(i) * 4)?;
+        let nlen = read_c_string(mem, dll_base + u64::from(name_rva), &mut name_buf)?;
+        if let Ok(s) = core::str::from_utf8(&name_buf[..nlen]) {
+            if s == target_name {
+                let func_idx = u32::from(read_u16_mem(
+                    mem,
+                    dll_base + u64::from(ords_rva) + u64::from(i) * 2,
+                )?);
+                if func_idx >= num_funcs {
+                    return Err(HostError::InvalidArgument);
+                }
+                let fn_rva = read_u32_mem(
+                    mem,
+                    dll_base + u64::from(funcs_rva) + u64::from(func_idx) * 4,
+                )?;
+                if fn_rva == 0 {
+                    return Err(HostError::NotSupported);
+                }
+                return Ok(dll_base + u64::from(fn_rva));
+            }
+        }
+    }
+    Err(HostError::NotSupported)
+}
+
+pub fn resolve_iat_with_loader<F>(
+    parsed: &BinaryImage<'_>,
+    mem: &mut dyn ImageMemory,
+    stub_page_vaddr: u64,
+    mut load_external_dll: F,
+) -> Result<usize, HostError>
+where
+    F: FnMut(&str, &mut dyn ImageMemory) -> Result<(u64, (u32, u32)), HostError>,
+{
+    let (import_rva, import_size) = parsed.import_dir;
+    if import_rva == 0 || import_size == 0 {
+        return Ok(0);
+    }
+
+    let mut resolved = 0usize;
+    let desc_size = size_of::<ImageImportDescriptor>() as u32;
+    let mut off = 0u32;
+
+    while off + desc_size <= import_size {
+        let desc_addr = parsed
+            .image_base
+            .checked_add(u64::from(import_rva))
+            .and_then(|a| a.checked_add(u64::from(off)))
+            .ok_or(HostError::BadAddress)?;
+
+        let mut raw = [0u8; 20];
+        mem.read_bytes(desc_addr, &mut raw)?;
+        let orig_first_thunk = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let name_rva = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        let first_thunk = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+
+        if name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+
+        let mut dll_buf = [0u8; 64];
+        let dll_len = read_c_string(mem, parsed.image_base + u64::from(name_rva), &mut dll_buf)?;
+        let dll_name = core::str::from_utf8(&dll_buf[..dll_len]).map_err(|_| HostError::InvalidArgument)?;
+        let is_ntdll = dll_name.eq_ignore_ascii_case("ntdll.dll");
+        let is_kernel32 = dll_name.eq_ignore_ascii_case("kernel32.dll");
+        let is_user32 = dll_name.eq_ignore_ascii_case("user32.dll");
+        let is_gdi32 = dll_name.eq_ignore_ascii_case("gdi32.dll");
+        let is_ws2 = dll_name.eq_ignore_ascii_case("ws2_32.dll");
+        let ext_dll = if !is_ntdll && !is_kernel32 && !is_user32 && !is_gdi32 && !is_ws2 {
+            Some(load_external_dll(dll_name, mem)?)
+        } else {
+            None
+        };
+
+        let lookup_rva = if orig_first_thunk != 0 {
+            orig_first_thunk
+        } else {
+            first_thunk
+        };
+
+        let mut idx = 0u64;
+        loop {
+            let lookup_addr = parsed.image_base + u64::from(lookup_rva) + idx * 8;
+            let iat_addr = parsed.image_base + u64::from(first_thunk) + idx * 8;
+            let thunk = mem.read_u64(lookup_addr)?;
+            if thunk == 0 {
+                break;
+            }
+            if (thunk & IMAGE_ORDINAL_FLAG64) != 0 {
+                let ord = (thunk & 0xFFFF) as u16;
+                let stub_addr = if let Some((dll_base, exp_dir)) = ext_dll {
+                    resolve_dll_export_by_ordinal(mem, dll_base, exp_dir, ord)?
+                } else {
+                    let ord_off = if is_ws2 {
+                        match ord {
+                            2 => Some(0x430),   // bind
+                            3 => Some(0x460),   // closesocket
+                            4 => Some(0x470),   // connect
+                            16 => Some(0x490),  // recv
+                            17 => Some(0x450),  // recvfrom
+                            19 => Some(0x480),  // send
+                            20 => Some(0x440),  // sendto
+                            23 => Some(0x420),  // socket
+                            115 => Some(0x400), // WSAStartup
+                            116 => Some(0x410), // WSACleanup
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    ord_off
+                        .map(|off| stub_page_vaddr + off)
+                        .ok_or(HostError::NotSupported)?
+                };
+                mem.write_u64(iat_addr, stub_addr)?;
+                resolved += 1;
+                idx += 1;
+                continue;
+            }
+
+            let name_addr = parsed.image_base + (thunk & 0x7FFF_FFFF) + 2;
+            let mut fn_buf = [0u8; 64];
+            let fn_len = read_c_string(mem, name_addr, &mut fn_buf)?;
+            let fn_name = core::str::from_utf8(&fn_buf[..fn_len]).map_err(|_| HostError::InvalidArgument)?;
+
+            let mut matched_stub: Option<u64> = None;
+            if is_ntdll {
+                for &(export_name, _ssn, stub_off) in &NTDLL_EXPORTS {
+                    if export_name == fn_name {
+                        matched_stub = Some(stub_page_vaddr + stub_off);
+                        break;
+                    }
+                }
+            } else if is_kernel32 {
+                for &(export_name, stub_off) in &KERNEL32_EXPORTS {
+                    if export_name == fn_name {
+                        matched_stub = Some(stub_page_vaddr + stub_off);
+                        break;
+                    }
+                }
+            } else if is_user32 {
+                for &(export_name, stub_off) in &USER32_EXPORTS {
+                    if export_name == fn_name {
+                        matched_stub = Some(stub_page_vaddr + stub_off);
+                        break;
+                    }
+                }
+            } else if is_gdi32 {
+                for &(export_name, stub_off) in &GDI32_EXPORTS {
+                    if export_name == fn_name {
+                        matched_stub = Some(stub_page_vaddr + stub_off);
+                        break;
+                    }
+                }
+            } else if is_ws2 {
+                for &(export_name, _ssn, stub_off) in &WS2_EXPORTS {
+                    if export_name == fn_name {
+                        matched_stub = Some(stub_page_vaddr + stub_off);
+                        break;
+                    }
+                }
+            } else if let Some((dll_base, exp_dir)) = ext_dll {
+                matched_stub = Some(resolve_dll_export_by_name(mem, dll_base, exp_dir, fn_name)?);
+            }
+
+            let stub_addr = matched_stub.ok_or(HostError::NotSupported)?;
+            mem.write_u64(iat_addr, stub_addr)?;
+            resolved += 1;
+            idx += 1;
+        }
+
+        off += desc_size;
+    }
+
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct VecMem {
+        base: u64,
+        data: [u8; 4096],
+    }
+
+    impl ImageMemory for VecMem {
+        fn read_bytes(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), HostError> {
+            let off = (vaddr - self.base) as usize;
+            dst.copy_from_slice(&self.data[off..off + dst.len()]);
+            Ok(())
+        }
+        fn write_u64(&mut self, vaddr: u64, val: u64) -> Result<(), HostError> {
+            let off = (vaddr - self.base) as usize;
+            self.data[off..off + 8].copy_from_slice(&val.to_le_bytes());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rejects_non_pe_magic() {
+        assert!(!is_pe_magic(b"\x7FELF\x02\x01"));
+        assert_eq!(
+            parse_pe32plus(b"not-a-pe", None).unwrap_err(),
+            HostError::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn applies_dir64_relocation() {
+        let mut mem = VecMem {
+            base: 0x2_0000_0000,
+            data: [0u8; 4096],
+        };
+        // Target qword at RVA 0x100 holds preferred pointer 0x1_4000_1234
+        mem.data[0x100..0x108].copy_from_slice(&0x1_4000_1234u64.to_le_bytes());
+        // Reloc block at RVA 0x200: page_rva = 0x0, size = 12, entries = [DIR64|0x100, ABSOLUTE|0]
+        mem.data[0x200..0x204].copy_from_slice(&0u32.to_le_bytes());
+        mem.data[0x204..0x208].copy_from_slice(&12u32.to_le_bytes());
+        mem.data[0x208..0x20A].copy_from_slice(&((10u16 << 12) | 0x100).to_le_bytes());
+        mem.data[0x20A..0x20C].copy_from_slice(&0u16.to_le_bytes());
+
+        let parsed = BinaryImage {
+            entry_ip: 0x2_0000_1000,
+            preferred_base: 0x1_4000_0000,
+            image_base: 0x2_0000_0000,
+            export_dir: (0, 0),
+            reloc_dir: (0x200, 12),
+            import_dir: (0, 0),
+            segment_count: 0,
+            segments: [None; MAX_SECTIONS],
+        };
+
+        let count = apply_base_relocations(&parsed, &mut mem).unwrap();
+        assert_eq!(count, 1);
+        let patched = u64::from_le_bytes(mem.data[0x100..0x108].try_into().unwrap());
+        assert_eq!(patched, 0x2_0000_1234);
+    }
+
+    #[test]
+    fn resolves_dll_export_by_name_and_ordinal() {
+        let mut mem = VecMem {
+            base: 0x3_0000_0000,
+            data: [0u8; 4096],
+        };
+        // Export directory at RVA 0x100 (40 bytes)
+        let exp = ImageExportDirectory {
+            characteristics: 0,
+            time_date_stamp: 0,
+            major_version: 0,
+            minor_version: 0,
+            name: 0x300,
+            base: 1,
+            number_of_functions: 2,
+            number_of_names: 1,
+            address_of_functions: 0x200,
+            address_of_names: 0x220,
+            address_of_name_ordinals: 0x240,
+        };
+        // SAFETY: Test buffer has 4096 bytes and offset 0x100 fits `ImageExportDirectory` (40 bytes).
+        unsafe {
+            ptr::write_unaligned(
+                mem.data.as_mut_ptr().add(0x100) as *mut ImageExportDirectory,
+                exp,
+            );
+        }
+        // Functions RVA table: [0] -> 0x1050, [1] -> 0x1080
+        mem.data[0x200..0x204].copy_from_slice(&0x1050u32.to_le_bytes());
+        mem.data[0x204..0x208].copy_from_slice(&0x1080u32.to_le_bytes());
+        // Name RVA table: [0] -> 0x320 ("roket_dll_mix\0") -> ordinal index 1
+        mem.data[0x220..0x224].copy_from_slice(&0x320u32.to_le_bytes());
+        mem.data[0x240..0x242].copy_from_slice(&1u16.to_le_bytes());
+        mem.data[0x320..0x32E].copy_from_slice(b"roket_dll_mix\0");
+
+        let by_name =
+            resolve_dll_export_by_name(&mem, 0x3_0000_0000, (0x100, 40), "roket_dll_mix").unwrap();
+        assert_eq!(by_name, 0x3_0000_1080);
+
+        let by_ord = resolve_dll_export_by_ordinal(&mem, 0x3_0000_0000, (0x100, 40), 1).unwrap();
+        assert_eq!(by_ord, 0x3_0000_1050);
+    }
+}

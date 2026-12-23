@@ -1,0 +1,2683 @@
+#![no_std]
+#![no_main]
+#![feature(alloc_error_handler)]
+
+extern crate alloc;
+
+mod arch;
+mod drivers;
+mod error;
+mod fs;
+mod mm;
+mod net;
+mod object;
+mod qemu;
+mod sync;
+mod task;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::alloc::Layout;
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use limine::{
+    BaseRevision, RequestsEndMarker, RequestsStartMarker, memmap,
+    request::{BootloaderInfoRequest, HhdmRequest, MemmapRequest},
+};
+
+#[used]
+#[unsafe(link_section = ".limine_requests_start")]
+static _LIMINE_REQUESTS_START: RequestsStartMarker = RequestsStartMarker::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static BASE_REVISION: BaseRevision = BaseRevision::with_revision(3);
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static BOOTLOADER_INFO_REQUEST: BootloaderInfoRequest = BootloaderInfoRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MEMMAP_REQUEST: MemmapRequest = MemmapRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests_end")]
+static _LIMINE_REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start() -> ! {
+    drivers::serial::init();
+    serial_println!("[BOOT] roket kernel v{} (x86_64)", env!("CARGO_PKG_VERSION"));
+
+    if !BASE_REVISION.is_supported() {
+        serial_println!(
+            "[BOOT] FAIL: Limine base revision 3 unsupported (actual={:?})",
+            BASE_REVISION.actual_revision()
+        );
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+
+    if let Some(info) = BOOTLOADER_INFO_REQUEST.response() {
+        serial_println!("[BOOT] bootloader: {} {}", info.name(), info.version());
+    } else {
+        serial_println!("[BOOT] bootloader: <unavailable>");
+    }
+
+    let hhdm_offset = match HHDM_REQUEST.response() {
+        Some(hhdm) => {
+            serial_println!("[BOOT] HHDM offset: {:#018x}", hhdm.offset);
+            hhdm.offset
+        }
+        None => {
+            serial_println!("[BOOT] FAIL: missing Limine HHDM response");
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    };
+
+    if let Err(err) = mm::init_hhdm(hhdm_offset) {
+        serial_println!("[BOOT] FAIL: init_hhdm failed: {:?}", err);
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+
+    let memmap_entries = match MEMMAP_REQUEST.response() {
+        Some(memmap_resp) => {
+            let entries = memmap_resp.entries();
+            let mut usable_bytes: u64 = 0;
+            let mut usable_regions: usize = 0;
+            for entry in entries {
+                if entry.type_ == memmap::MEMMAP_USABLE {
+                    usable_bytes = usable_bytes.saturating_add(entry.length);
+                    usable_regions = usable_regions.saturating_add(1);
+                }
+            }
+            serial_println!(
+                "[BOOT] memmap: {} entries, {} usable regions ({} MiB usable)",
+                entries.len(),
+                usable_regions,
+                usable_bytes / (1024 * 1024)
+            );
+            entries
+        }
+        None => {
+            serial_println!("[BOOT] FAIL: missing Limine memory map response");
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    };
+
+    arch::x86_64::gdt::init();
+    serial_println!("[BOOT] GDT/TSS initialized (IST1=#DF, IST2=#NMI)");
+
+    arch::x86_64::idt::init();
+    serial_println!("[BOOT] IDT initialized (exceptions 0..31)");
+
+    let bp_before = arch::x86_64::idt::breakpoint_count();
+    arch::x86_64::idt::trigger_breakpoint();
+    let bp_after = arch::x86_64::idt::breakpoint_count();
+    if bp_after == bp_before + 1 {
+        serial_println!("[TEST:idt-bp] PASS (count={})", bp_after);
+    } else {
+        serial_println!(
+            "[TEST:idt-bp] FAIL (before={}, after={})",
+            bp_before,
+            bp_after
+        );
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+
+    match mm::frame::init(memmap_entries) {
+        Ok(stats) => {
+            serial_println!(
+                "[BOOT] frame allocator: {} free / {} usable frames (bitmap={} KiB)",
+                stats.free_frames,
+                stats.total_usable_frames,
+                stats.bitmap_bytes.div_ceil(1024)
+            );
+        }
+        Err(err) => {
+            serial_println!("[BOOT] FAIL: frame allocator init failed: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    }
+
+    if let Err(msg) = test_frame_allocator() {
+        serial_println!("[TEST:mm-frame] FAIL: {}", msg);
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+    serial_println!("[TEST:mm-frame] PASS");
+
+    if let Err(msg) = test_paging() {
+        serial_println!("[TEST:mm-paging] FAIL: {}", msg);
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+    serial_println!("[TEST:mm-paging] PASS");
+
+    match mm::heap::init() {
+        Ok(stats) => {
+            serial_println!(
+                "[BOOT] kernel heap: {:#018x} ({} KiB mapped, W^X)",
+                mm::heap::HEAP_START,
+                stats.total_bytes / 1024
+            );
+        }
+        Err(err) => {
+            serial_println!("[BOOT] FAIL: kernel heap init failed: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    }
+
+    if let Err(msg) = test_kernel_heap() {
+        serial_println!("[TEST:mm-heap] FAIL: {}", msg);
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+    serial_println!("[TEST:mm-heap] PASS");
+
+    match arch::x86_64::apic::init() {
+        Ok(info) => {
+            serial_println!(
+                "[BOOT] LAPIC initialized: id={} phys={:#010x} timer_10ms={}",
+                info.lapic_id,
+                info.phys_base.as_u64(),
+                info.ticks_per_10ms
+            );
+        }
+        Err(err) => {
+            serial_println!("[BOOT] FAIL: LAPIC init failed: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    }
+
+    arch::x86_64::enable_interrupts();
+    let target_ticks = 5u64;
+    let mut wakes = 0u32;
+    while arch::x86_64::idt::timer_ticks() < target_ticks && wakes < 100 {
+        arch::x86_64::halt_once();
+        wakes += 1;
+    }
+    arch::x86_64::disable_interrupts();
+
+    let ticks = arch::x86_64::idt::timer_ticks();
+    let spurious = arch::x86_64::idt::spurious_count();
+    if ticks >= target_ticks {
+        serial_println!(
+            "[TEST:irq-timer] PASS (ticks={}, spurious={})",
+            ticks,
+            spurious
+        );
+    } else {
+        serial_println!(
+            "[TEST:irq-timer] FAIL (ticks={}, target={})",
+            ticks,
+            target_ticks
+        );
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+
+    if let Err(msg) = test_vma_address_space() {
+        serial_println!("[TEST:vma] FAIL: {}", msg);
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+    serial_println!("[TEST:vma] PASS");
+
+    if let Err(msg) = test_object_table() {
+        serial_println!("[TEST:objects] FAIL: {}", msg);
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+    serial_println!("[TEST:objects] PASS");
+
+    arch::x86_64::enable_sse();
+    match task::init() {
+        Ok((pid, tid)) => {
+            serial_println!("[BOOT] scheduler initialized (pid={}, tid={})", pid.0, tid.0);
+        }
+        Err(err) => {
+            serial_println!("[BOOT] FAIL: scheduler init failed: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    }
+
+    if let Err(msg) = test_scheduler() {
+        serial_println!("[TEST:sched] FAIL: {}", msg);
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+    serial_println!("[TEST:sched] PASS");
+
+    arch::x86_64::syscall::init();
+    serial_println!("[BOOT] SSE2 + SYSCALL/SYSRET initialized (STAR/LSTAR/FMASK)");
+
+    if let Err(msg) = test_ring3_syscall() {
+        serial_println!("[TEST:ring3-syscall] FAIL: {}", msg);
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+    serial_println!(
+        "[TEST:ring3-syscall] PASS (exit={})",
+        RING3_EXIT_CODE.load(Ordering::Acquire)
+    );
+
+    match drivers::virtio_blk::init() {
+        Ok(info) => {
+            serial_println!(
+                "[BOOT] VirtIO-blk initialized: pci_dev={} capacity={} sectors ({} MiB)",
+                info.pci_device,
+                info.sector_count,
+                (info.sector_count * drivers::virtio_blk::SECTOR_SIZE as u64) / (1024 * 1024)
+            );
+            let test_lba = info.sector_count.saturating_sub(1);
+            let mut wsec = [0u8; drivers::virtio_blk::SECTOR_SIZE];
+            wsec[0..8].copy_from_slice(b"ROKET-RW");
+            wsec[504..512].copy_from_slice(b"DISK-OK!");
+            let mut rsec = [0u8; drivers::virtio_blk::SECTOR_SIZE];
+            if drivers::virtio_blk::write_sectors(test_lba, &wsec).is_ok()
+                && drivers::virtio_blk::read_sectors(test_lba, &mut rsec).is_ok()
+                && rsec == wsec
+            {
+                serial_println!("[TEST:virtio-blk-rw] PASS (lba={})", test_lba);
+            } else {
+                serial_println!("[TEST:virtio-blk-rw] FAIL");
+                qemu::exit(qemu::QemuExitCode::Failure);
+                arch::halt_loop();
+            }
+        }
+        Err(err) => {
+            serial_println!("[BOOT] FAIL: VirtIO-blk init failed: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    }
+
+    match fs::fat32::mount_root() {
+        Ok(vol) => {
+            serial_println!(
+                "[BOOT] FAT32 mounted: lba={} spc={} root_cluster={}",
+                vol.part_lba,
+                vol.sectors_per_cluster,
+                vol.root_cluster
+            );
+        }
+        Err(err) => {
+            serial_println!("[BOOT] FAIL: FAT32 mount failed: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    }
+
+    match drivers::virtio_gpu::init() {
+        Ok(gpu) => {
+            serial_println!(
+                "[BOOT] VirtIO-gpu initialized: pci_dev={} display={}x{} fb={}x{}",
+                gpu.pci_device,
+                gpu.display_width,
+                gpu.display_height,
+                gpu.fb_width,
+                gpu.fb_height
+            );
+            serial_println!("[TEST:virtio-gpu] PASS (2d-scanout+flush)");
+        }
+        Err(error::KernelError::NotFound) => {
+            serial_println!(
+                "[BOOT] VirtIO-gpu: device not present (install 'qemu-hw-display-virtio-gpu-pci')"
+            );
+        }
+        Err(err) => {
+            serial_println!("[TEST:virtio-gpu] FAIL: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    }
+
+    match drivers::virtio_net::init() {
+        Ok(nic) => {
+            serial_println!(
+                "[BOOT] VirtIO-net initialized: pci_dev={} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ip=10.0.2.15",
+                nic.pci_device,
+                nic.mac[0],
+                nic.mac[1],
+                nic.mac[2],
+                nic.mac[3],
+                nic.mac[4],
+                nic.mac[5]
+            );
+            match net::arp_resolve(net::GATEWAY_IP) {
+                Ok(gw_mac) => {
+                    serial_println!(
+                        "[TEST:net-arp] PASS (10.0.2.2 -> {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+                        gw_mac[0],
+                        gw_mac[1],
+                        gw_mac[2],
+                        gw_mac[3],
+                        gw_mac[4],
+                        gw_mac[5]
+                    );
+                }
+                Err(err) => {
+                    serial_println!("[TEST:net-arp] FAIL: {:?}", err);
+                    qemu::exit(qemu::QemuExitCode::Failure);
+                    arch::halt_loop();
+                }
+            }
+            match net::ping(net::GATEWAY_IP, 1) {
+                Ok(reply_len) => {
+                    serial_println!(
+                        "[TEST:net-ping] PASS (10.0.2.2 seq=1 bytes={})",
+                        reply_len
+                    );
+                }
+                Err(err) => {
+                    serial_println!("[TEST:net-ping] FAIL: {:?}", err);
+                    qemu::exit(qemu::QemuExitCode::Failure);
+                    arch::halt_loop();
+                }
+            }
+            match net::dns_probe(net::DNS_IP) {
+                Ok(n) => serial_println!("[TEST:net-udp-dns] PASS (10.0.2.3:53 reply bytes={})", n),
+                Err(error::KernelError::WouldBlock) => {
+                    serial_println!("[TEST:net-udp-dns] SKIP (no upstream resolver reachable)");
+                }
+                Err(err) => {
+                    serial_println!("[TEST:net-udp-dns] FAIL: {:?}", err);
+                    qemu::exit(qemu::QemuExitCode::Failure);
+                    arch::halt_loop();
+                }
+            }
+            match net::tcp_http_probe(net::GUESTFWD_HTTP_IP, 80) {
+                Ok(n) => serial_println!(
+                    "[TEST:net-tcp-http] PASS (10.0.2.100:80 HTTP/1.0 bytes={})",
+                    n
+                ),
+                Err(err) => {
+                    serial_println!("[TEST:net-tcp-http] FAIL: {:?}", err);
+                    qemu::exit(qemu::QemuExitCode::Failure);
+                    arch::halt_loop();
+                }
+            }
+        }
+        Err(error::KernelError::NotFound) => {
+            serial_println!("[BOOT] VirtIO-net: device not present");
+        }
+        Err(err) => {
+            serial_println!("[TEST:virtio-net] FAIL: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    }
+
+    match fs::fat32::read_file("/boot/limine/limine.conf") {
+        Ok(cfg) if !cfg.is_empty() => {
+            serial_println!(
+                "[TEST:vfs-fat32] PASS (read /boot/limine/limine.conf, {} bytes)",
+                cfg.len()
+            );
+        }
+        Ok(_) => {
+            serial_println!("[TEST:vfs-fat32] FAIL: empty limine.conf");
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+        Err(err) => {
+            serial_println!("[TEST:vfs-fat32] FAIL: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    }
+
+    // Load Linux ELF64, Windows PE32+, and macOS Mach-O 64-bit executables directly
+    // from VirtIO-blk FAT32 disk and execute all five concurrently on the neutral scheduler.
+    let disk_binaries = [
+        "/boot/hello.elf",
+        "/boot/c_app.elf",
+        "/boot/hello_win.exe",
+        "/boot/win32_app.exe",
+        "/boot/hello_mac.macho",
+    ];
+    let switches_before = task::context_switch_count();
+    let mut spawned: Vec<(task::ProcessId, &str)> = Vec::new();
+    for path in disk_binaries {
+        let image_bytes = match fs::fat32::read_file(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                serial_println!("[TEST:exec] FAIL reading {} from disk: {:?}", path, err);
+                qemu::exit(qemu::QemuExitCode::Failure);
+                arch::halt_loop();
+            }
+        };
+        serial_println!(
+            "[BOOT] loaded from VirtIO-blk FAT32: {} ({} bytes)",
+            path,
+            image_bytes.len()
+        );
+        match spawn_user_binary_module(&image_bytes, &[path]) {
+            Ok(pid) => spawned.push((pid, path)),
+            Err(msg) => {
+                serial_println!("[TEST:exec] FAIL {}: {}", path, msg);
+                qemu::exit(qemu::QemuExitCode::Failure);
+                arch::halt_loop();
+            }
+        }
+    }
+
+    // Enable LAPIC timer preemption for Ring 3 threads while running all 3
+    // processes (Linux ELF64 + Windows PE32+) concurrently.
+    task::set_preemption(true);
+    arch::x86_64::enable_interrupts();
+
+    let mut remaining = spawned.len();
+    let mut done_flags = alloc::vec![false; spawned.len()];
+    let mut total_reaped_frames: usize = 0;
+    for _ in 0..512 {
+        if remaining == 0 {
+            break;
+        }
+        for (idx, &(pid, path)) in spawned.iter().enumerate() {
+            if !done_flags[idx] {
+                if let Some((exit_status, freed)) = task::reap_process(pid) {
+                    done_flags[idx] = true;
+                    remaining -= 1;
+                    total_reaped_frames = total_reaped_frames.saturating_add(freed);
+                    if exit_status == 0 {
+                        serial_println!(
+                            "[TEST:exec] PASS {} (pid={}, exit={}, freed_frames={})",
+                            path,
+                            pid.0,
+                            exit_status,
+                            freed
+                        );
+                    } else {
+                        arch::x86_64::disable_interrupts();
+                        task::set_preemption(false);
+                        serial_println!(
+                            "[TEST:exec] FAIL {} (pid={}, exit={})",
+                            path,
+                            pid.0,
+                            exit_status
+                        );
+                        qemu::exit(qemu::QemuExitCode::Failure);
+                        arch::halt_loop();
+                    }
+                }
+            }
+        }
+        if remaining > 0 {
+            task::yield_now();
+        }
+    }
+
+    arch::x86_64::disable_interrupts();
+    task::set_preemption(false);
+
+    if remaining != 0 {
+        serial_println!(
+            "[TEST:concurrent-multi-abi] FAIL: {} process(es) did not exit",
+            remaining
+        );
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+
+    let switches_delta = task::context_switch_count().saturating_sub(switches_before);
+    let preempts = task::preempt_count();
+    serial_println!(
+        "[TEST:concurrent-multi-abi] PASS (procs={}, switches={}, preempts={})",
+        spawned.len(),
+        switches_delta,
+        preempts
+    );
+    if preempts == 0 {
+        serial_println!("[TEST:preempt] FAIL: expected at least 1 Ring 3 timer preemption");
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+    serial_println!("[TEST:preempt] PASS (preempts={})", preempts);
+    if total_reaped_frames == 0 {
+        serial_println!("[TEST:reclaim] FAIL: no frames reclaimed");
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+    serial_println!("[TEST:reclaim] PASS (reaped_frames={})", total_reaped_frames);
+
+    // Run hybrid shell (`roket-sh.elf --test`) from VirtIO-blk FAT32 disk.
+    match fs::fat32::read_file("/boot/roket-sh.elf") {
+        Ok(sh_bytes) => {
+            match spawn_user_binary_module(&sh_bytes, &["/boot/roket-sh.elf", "--test"]) {
+                Ok(sh_pid) => {
+                    task::set_preemption(true);
+                    arch::x86_64::enable_interrupts();
+                    let mut sh_res = None;
+                    for _ in 0..512 {
+                        if let Some((status, freed)) = task::reap_process(sh_pid) {
+                            sh_res = Some((status, freed));
+                            break;
+                        }
+                        task::yield_now();
+                    }
+                    arch::x86_64::disable_interrupts();
+                    task::set_preemption(false);
+                    match sh_res {
+                        Some((0, freed)) => {
+                            serial_println!(
+                                "[TEST:shell-exec] PASS /boot/roket-sh.elf (pid={}, exit=0, freed_frames={})",
+                                sh_pid.0,
+                                freed
+                            );
+                        }
+                        other => {
+                            serial_println!("[TEST:shell-exec] FAIL ({:?})", other);
+                            qemu::exit(qemu::QemuExitCode::Failure);
+                            arch::halt_loop();
+                        }
+                    }
+                }
+                Err(msg) => {
+                    serial_println!("[TEST:shell-exec] FAIL spawn: {}", msg);
+                    qemu::exit(qemu::QemuExitCode::Failure);
+                    arch::halt_loop();
+                }
+            }
+        }
+        Err(err) => {
+            serial_println!("[TEST:shell-exec] FAIL read: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    }
+
+    serial_println!("[BOOT] OK");
+    qemu::exit(qemu::QemuExitCode::Success);
+
+    // If `isa-debug-exit` is not attached (--gui or --interactive mode), switch the
+    // VirtIO-gpu scanout into the interactive text console and launch `/boot/roket-sh.elf`.
+    drivers::fb_console::init();
+    if let Ok(sh_bytes) = fs::fat32::read_file("/boot/roket-sh.elf") {
+        if let Ok(sh_pid) = spawn_user_binary_module(&sh_bytes, &["/boot/roket-sh.elf"]) {
+            task::set_preemption(true);
+            arch::x86_64::enable_interrupts();
+            loop {
+                if task::reap_process(sh_pid).is_some() {
+                    break;
+                }
+                task::yield_now();
+            }
+            arch::x86_64::disable_interrupts();
+            task::set_preemption(false);
+        }
+    }
+    drivers::fb_console::write_bytes(b"\n[roket] Session ended. Close window to exit.\n");
+    arch::halt_loop();
+}
+
+fn test_frame_allocator() -> Result<(), &'static str> {
+    let before = mm::frame::stats().free_frames;
+    let f1 = mm::frame::alloc_zeroed_frame().map_err(|_| "alloc f1 failed")?;
+    let f2 = mm::frame::alloc_zeroed_frame().map_err(|_| "alloc f2 failed")?;
+
+    if f1 == f2 || !f1.is_page_aligned() || !f2.is_page_aligned() {
+        return Err("invalid or duplicate frames");
+    }
+
+    let v1 = mm::phys_to_virt(f1).map_err(|_| "phys_to_virt failed")?;
+    // SAFETY: `f1` is exclusively owned by this test and mapped via HHDM.
+    let readback = unsafe {
+        let ptr = v1.as_mut_ptr::<u64>();
+        core::ptr::write_volatile(ptr, 0x1122_3344_5566_7788);
+        core::ptr::read_volatile(ptr)
+    };
+    if readback != 0x1122_3344_5566_7788 {
+        return Err("HHDM readback mismatch");
+    }
+
+    mm::frame::dealloc_frame(f1).map_err(|_| "dealloc f1 failed")?;
+    mm::frame::dealloc_frame(f2).map_err(|_| "dealloc f2 failed")?;
+
+    let after = mm::frame::stats().free_frames;
+    if after != before {
+        return Err("free frame count not restored");
+    }
+    Ok(())
+}
+
+fn test_paging() -> Result<(), &'static str> {
+    let scratch_virt = mm::VirtAddr(0xFFFF_C000_0000_0000);
+    let phys = mm::frame::alloc_zeroed_frame().map_err(|_| "alloc scratch frame failed")?;
+
+    // W^X enforcement check: writable without NX must be rejected.
+    let wx_res = mm::paging::map_page(
+        scratch_virt,
+        phys,
+        mm::paging::PageFlags::PRESENT | mm::paging::PageFlags::WRITABLE,
+    );
+    if wx_res != Err(mm::MmError::WxViolation) {
+        return Err("W^X violation was not rejected");
+    }
+
+    let flags = mm::paging::PageFlags::PRESENT
+        | mm::paging::PageFlags::WRITABLE
+        | mm::paging::PageFlags::NO_EXECUTE;
+    mm::paging::map_page(scratch_virt, phys, flags).map_err(|_| "map_page failed")?;
+
+    if mm::paging::translate(scratch_virt) != Some(phys) {
+        return Err("translate mismatch after map");
+    }
+
+    // SAFETY: `scratch_virt` is mapped writable to our exclusively owned frame.
+    let readback = unsafe {
+        let ptr = scratch_virt.as_mut_ptr::<u64>();
+        core::ptr::write_volatile(ptr, 0xDEAD_BEEF_CAFE_BABE);
+        core::ptr::read_volatile(ptr)
+    };
+    if readback != 0xDEAD_BEEF_CAFE_BABE {
+        return Err("mapped page readback mismatch");
+    }
+
+    let unmapped_phys = mm::paging::unmap_page(scratch_virt).map_err(|_| "unmap_page failed")?;
+    if unmapped_phys != phys {
+        return Err("unmapped frame mismatch");
+    }
+    if mm::paging::translate(scratch_virt).is_some() {
+        return Err("page still translated after unmap");
+    }
+
+    mm::frame::dealloc_frame(phys).map_err(|_| "dealloc scratch frame failed")?;
+    Ok(())
+}
+
+fn test_kernel_heap() -> Result<(), &'static str> {
+    {
+        let boxed = Box::new(0xA5A5_5A5A_u64);
+        if *boxed != 0xA5A5_5A5A {
+            return Err("Box value mismatch");
+        }
+
+        let mut vec = Vec::new();
+        for i in 0u64..128 {
+            vec.push(i * i);
+        }
+        if vec.len() != 128 || vec[127] != 127 * 127 {
+            return Err("Vec contents mismatch");
+        }
+
+        let mut s = String::from("roket-");
+        s.push_str("heap-ok");
+        if s.as_str() != "roket-heap-ok" {
+            return Err("String contents mismatch");
+        }
+    }
+
+    let stats = mm::heap::stats();
+    if stats.used_bytes != 0 {
+        return Err("heap memory not fully reclaimed after drop");
+    }
+    Ok(())
+}
+
+fn test_vma_address_space() -> Result<(), &'static str> {
+    use mm::vma::{AddressSpace, VmaBacking, VmaPerms, VmaState};
+
+    let mut space = AddressSpace::from_active_pml4();
+    let len = mm::PAGE_SIZE * 2;
+    let base = space
+        .reserve(
+            None,
+            len,
+            VmaPerms::READ | VmaPerms::WRITE,
+            VmaBacking::Anonymous,
+        )
+        .map_err(|_| "reserve failed")?;
+
+    let vma = space.find_vma(base).ok_or("reserved VMA not found")?;
+    if vma.state != VmaState::Reserved {
+        return Err("VMA not in Reserved state");
+    }
+
+    space.commit(base, len).map_err(|_| "commit failed")?;
+    let vma = space.find_vma(base).ok_or("committed VMA not found")?;
+    if vma.state != VmaState::Committed {
+        return Err("VMA not in Committed state");
+    }
+
+    // SAFETY: `base` was just committed writable and exclusively owned by this test.
+    let val = unsafe {
+        let p = base.as_mut_ptr::<u64>();
+        core::ptr::write_volatile(p, 0xCAFE_0123_4567_89AB);
+        core::ptr::read_volatile(p)
+    };
+    if val != 0xCAFE_0123_4567_89AB {
+        return Err("VMA readback mismatch");
+    }
+
+    space.unmap(base, len).map_err(|_| "unmap failed")?;
+    if space.find_vma(base).is_some() || mm::paging::translate(base).is_some() {
+        return Err("VMA still present after unmap");
+    }
+    Ok(())
+}
+
+fn test_object_table() -> Result<(), &'static str> {
+    use object::{EventObject, KernelObject, ObjectTable, PipeObject, Rights};
+
+    let mut table = ObjectTable::new(32);
+    let pipe: Arc<dyn KernelObject> = Arc::new(PipeObject::new(256));
+    let h_rw = table
+        .insert_lowest(Arc::clone(&pipe), Rights::ALL)
+        .map_err(|_| "insert pipe failed")?;
+
+    let h_ro = table
+        .duplicate(h_rw, Rights::READ | Rights::CLOSE)
+        .map_err(|_| "duplicate pipe failed")?;
+
+    // Write via RW handle.
+    let obj_w = table
+        .get(h_rw, Rights::WRITE)
+        .map_err(|_| "get RW handle failed")?;
+    let written = obj_w.write(b"roket-ipc").map_err(|_| "pipe write failed")?;
+    if written != 9 {
+        return Err("unexpected pipe write length");
+    }
+
+    // Verify READ-only handle rejects WRITE right.
+    if !matches!(
+        table.get(h_ro, Rights::WRITE),
+        Err(error::KernelError::PermissionDenied)
+    ) {
+        return Err("RO handle did not enforce WRITE permission");
+    }
+
+    // Read back via RO handle.
+    let obj_r = table
+        .get(h_ro, Rights::READ)
+        .map_err(|_| "get RO handle failed")?;
+    if obj_r.kind() != object::ObjectKind::Pipe {
+        return Err("unexpected object kind");
+    }
+    let mut buf = [0u8; 16];
+    let n = obj_r.read(&mut buf).map_err(|_| "pipe read failed")?;
+    if &buf[..n] != b"roket-ipc" {
+        return Err("pipe readback mismatch");
+    }
+
+    // Test EventObject signal/reset.
+    let event = Arc::new(EventObject::new(false));
+    let h_ev = table
+        .insert_lowest(Arc::clone(&event) as Arc<dyn KernelObject>, Rights::WAIT | Rights::CLOSE)
+        .map_err(|_| "insert event failed")?;
+    let ev_obj = table
+        .get(h_ev, Rights::WAIT)
+        .map_err(|_| "get event failed")?;
+    if ev_obj.is_signaled() {
+        return Err("event unexpectedly signaled");
+    }
+    event.signal();
+    if !ev_obj.is_signaled() {
+        return Err("event did not signal");
+    }
+    event.reset();
+    if ev_obj.is_signaled() {
+        return Err("event did not reset");
+    }
+
+    table.close(h_rw).map_err(|_| "close h_rw failed")?;
+    table.close(h_ro).map_err(|_| "close h_ro failed")?;
+    table.close(h_ev).map_err(|_| "close h_ev failed")?;
+    if !matches!(
+        table.get(h_rw, Rights::READ),
+        Err(error::KernelError::BadHandle)
+    ) {
+        return Err("closed handle still accessible");
+    }
+    Ok(())
+}
+
+static SCHED_STEPS: AtomicU64 = AtomicU64::new(0);
+static SCHED_WORKERS_DONE: AtomicU64 = AtomicU64::new(0);
+
+fn worker_a() {
+    for _ in 0..3 {
+        SCHED_STEPS.fetch_add(1, Ordering::Relaxed);
+        task::yield_now();
+    }
+    SCHED_WORKERS_DONE.fetch_add(1, Ordering::Release);
+}
+
+fn worker_b() {
+    for _ in 0..3 {
+        SCHED_STEPS.fetch_add(1, Ordering::Relaxed);
+        task::yield_now();
+    }
+    SCHED_WORKERS_DONE.fetch_add(1, Ordering::Release);
+}
+
+fn test_scheduler() -> Result<(), &'static str> {
+    SCHED_STEPS.store(0, Ordering::Relaxed);
+    SCHED_WORKERS_DONE.store(0, Ordering::Relaxed);
+
+    task::spawn_kernel_thread(worker_a).map_err(|_| "spawn worker_a failed")?;
+    task::spawn_kernel_thread(worker_b).map_err(|_| "spawn worker_b failed")?;
+
+    for _ in 0..32 {
+        if SCHED_WORKERS_DONE.load(Ordering::Acquire) == 2 {
+            break;
+        }
+        task::yield_now();
+    }
+
+    if SCHED_WORKERS_DONE.load(Ordering::Acquire) != 2 {
+        return Err("workers did not complete");
+    }
+    if SCHED_STEPS.load(Ordering::Relaxed) != 6 {
+        return Err("unexpected worker step count");
+    }
+    Ok(())
+}
+
+const RING3_TEST_PERSONALITY: u8 = 1;
+const USER_CODE_ADDR: u64 = 0x0000_0000_0040_0000;
+const USER_STACK_ADDR: u64 = 0x0000_0000_0080_0000;
+const USER_BUF_OFFSET: usize = 0x100;
+
+static KERNEL_PML4_SAVED: AtomicU64 = AtomicU64::new(0);
+static RING3_USER_PML4: AtomicU64 = AtomicU64::new(0);
+static RING3_ECHO_OK: AtomicU64 = AtomicU64::new(0);
+static RING3_EXIT_CODE: AtomicU64 = AtomicU64::new(0);
+static RING3_DONE: AtomicU64 = AtomicU64::new(0);
+
+fn ring3_test_syscall_handler(frame: &mut arch::x86_64::context::TrapFrame) {
+    match frame.rax {
+        1 => {
+            // Verify kernel address is rejected by copy_from_user.
+            let mut probe = [0u8; 8];
+            if mm::uaccess::copy_from_user(&mut probe, 0xFFFF_8000_0000_0000).is_ok() {
+                frame.rax = u64::MAX;
+                return;
+            }
+
+            let mut buf = [0u8; 8];
+            if frame.rsi != 8 || mm::uaccess::copy_from_user(&mut buf, frame.rdi).is_err() {
+                frame.rax = u64::MAX;
+                return;
+            }
+            if &buf != b"hi-ring3" {
+                frame.rax = u64::MAX;
+                return;
+            }
+            if mm::uaccess::copy_to_user(frame.rdi, b"ok-ring3").is_err() {
+                frame.rax = u64::MAX;
+                return;
+            }
+            RING3_ECHO_OK.store(1, Ordering::Release);
+            frame.rax = 8;
+        }
+        2 => {
+            RING3_EXIT_CODE.store(frame.rdi, Ordering::Release);
+            RING3_DONE.store(1, Ordering::Release);
+            let k_pml4 = mm::PhysAddr(KERNEL_PML4_SAVED.load(Ordering::Acquire));
+            // SAFETY: `k_pml4` is the original boot PML4 saved before entering Ring 3.
+            unsafe {
+                mm::paging::switch_address_space(k_pml4);
+            }
+            task::exit_current_thread();
+        }
+        _ => {
+            frame.rax = u64::MAX;
+        }
+    }
+}
+
+fn ring3_worker_thread() {
+    let user_pml4 = mm::PhysAddr(RING3_USER_PML4.load(Ordering::Acquire));
+    let kstack_top = task::current_kernel_stack_top();
+    arch::x86_64::syscall::set_active_personality(RING3_TEST_PERSONALITY);
+
+    // SAFETY: `user_pml4` clones all higher-half kernel mappings and maps
+    // `USER_CODE_ADDR` (RX, USER) and `USER_STACK_ADDR` (RW+NX, USER).
+    unsafe {
+        mm::paging::switch_address_space(user_pml4);
+        arch::x86_64::syscall::enter_user_mode(
+            USER_CODE_ADDR,
+            USER_STACK_ADDR + 0xFF0,
+            kstack_top,
+            0,
+        );
+    }
+}
+
+fn test_ring3_syscall() -> Result<(), &'static str> {
+    use mm::paging::PageFlags;
+
+    KERNEL_PML4_SAVED.store(mm::paging::active_pml4().as_u64(), Ordering::Release);
+    RING3_ECHO_OK.store(0, Ordering::Release);
+    RING3_EXIT_CODE.store(0, Ordering::Release);
+    RING3_DONE.store(0, Ordering::Release);
+
+    if !arch::x86_64::syscall::register_handler(RING3_TEST_PERSONALITY, ring3_test_syscall_handler)
+    {
+        return Err("register_handler failed");
+    }
+
+    let user_pml4 = mm::paging::create_user_pml4().map_err(|_| "create_user_pml4 failed")?;
+    let code_frame = mm::frame::alloc_zeroed_frame().map_err(|_| "alloc code frame failed")?;
+    let stack_frame = mm::frame::alloc_zeroed_frame().map_err(|_| "alloc stack frame failed")?;
+
+    // Minimal x86_64 Ring 3 program:
+    //   syscall #1 (echo 8 bytes at 0x00800100) -> verify rax==8 && byte[0]=='o'
+    //   -> syscall #2 (exit(42)) or exit(99) on mismatch.
+    #[rustfmt::skip]
+    let user_code: [u8; 50] = [
+        0xB8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
+        0xBF, 0x00, 0x01, 0x80, 0x00,             // mov edi, 0x00800100
+        0xBE, 0x08, 0x00, 0x00, 0x00,             // mov esi, 8
+        0x0F, 0x05,                               // syscall
+        0x83, 0xF8, 0x08,                         // cmp eax, 8
+        0x75, 0x0E,                               // jne fail (+14)
+        0x0F, 0xB6, 0x07,                         // movzx eax, byte ptr [rdi]
+        0x3C, 0x6F,                               // cmp al, 'o'
+        0x75, 0x07,                               // jne fail (+7)
+        0xBF, 0x2A, 0x00, 0x00, 0x00,             // mov edi, 42
+        0xEB, 0x05,                               // jmp do_exit (+5)
+        0xBF, 0x63, 0x00, 0x00, 0x00,             // fail: mov edi, 99
+        0xB8, 0x02, 0x00, 0x00, 0x00,             // do_exit: mov eax, 2
+        0x0F, 0x05,                               // syscall
+        0x0F, 0x0B,                               // ud2
+    ];
+
+    let code_virt_hhdm = mm::phys_to_virt(code_frame).map_err(|_| "phys_to_virt code failed")?;
+    let stack_virt_hhdm = mm::phys_to_virt(stack_frame).map_err(|_| "phys_to_virt stack failed")?;
+
+    // SAFETY: Both `code_frame` and `stack_frame` are freshly allocated and
+    // exclusively owned; writes are bounded within each 4 KiB frame.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            user_code.as_ptr(),
+            code_virt_hhdm.as_mut_ptr::<u8>(),
+            user_code.len(),
+        );
+        core::ptr::copy_nonoverlapping(
+            b"hi-ring3".as_ptr(),
+            stack_virt_hhdm.as_mut_ptr::<u8>().add(USER_BUF_OFFSET),
+            8,
+        );
+    }
+
+    // Map user code RX (W^X) and user stack RW+NX inside the isolated user PML4.
+    mm::paging::map_page_in(
+        user_pml4,
+        mm::VirtAddr(USER_CODE_ADDR),
+        code_frame,
+        PageFlags::PRESENT | PageFlags::USER,
+    )
+    .map_err(|_| "map user code failed")?;
+    mm::paging::map_page_in(
+        user_pml4,
+        mm::VirtAddr(USER_STACK_ADDR),
+        stack_frame,
+        PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER | PageFlags::NO_EXECUTE,
+    )
+    .map_err(|_| "map user stack failed")?;
+
+    RING3_USER_PML4.store(user_pml4.as_u64(), Ordering::Release);
+    task::spawn_kernel_thread(ring3_worker_thread).map_err(|_| "spawn ring3 worker failed")?;
+
+    for _ in 0..32 {
+        if RING3_DONE.load(Ordering::Acquire) == 1 {
+            break;
+        }
+        task::yield_now();
+    }
+
+    if RING3_DONE.load(Ordering::Acquire) != 1 {
+        return Err("ring3 worker did not exit");
+    }
+    if RING3_ECHO_OK.load(Ordering::Acquire) != 1 {
+        return Err("uaccess echo syscall did not succeed");
+    }
+    if RING3_EXIT_CODE.load(Ordering::Acquire) != 42 {
+        return Err("ring3 exit code mismatch");
+    }
+    Ok(())
+}
+
+fn map_kernel_err(err: error::KernelError) -> roket_linux::HostError {
+    match err {
+        error::KernelError::NotFound => roket_linux::HostError::NotFound,
+        error::KernelError::BadHandle => roket_linux::HostError::BadHandle,
+        error::KernelError::WouldBlock => roket_linux::HostError::WouldBlock,
+        error::KernelError::OutOfMemory => roket_linux::HostError::OutOfMemory,
+        error::KernelError::PermissionDenied => roket_linux::HostError::PermissionDenied,
+        error::KernelError::BadAddress => roket_linux::HostError::BadAddress,
+        error::KernelError::InvalidArgument => roket_linux::HostError::InvalidArgument,
+        error::KernelError::IoError | error::KernelError::BrokenPipe => {
+            roket_linux::HostError::BrokenPipe
+        }
+        error::KernelError::NotConnected => roket_linux::HostError::NotConnected,
+        _ => roket_linux::HostError::NotSupported,
+    }
+}
+
+struct NeutralSyscallHost {
+    trap_frame: Option<*const arch::x86_64::context::TrapFrame>,
+}
+
+impl roket_linux::SyscallHost for NeutralSyscallHost {
+    fn copy_from_user(&self, dst: &mut [u8], user_src: u64) -> Result<(), roket_linux::HostError> {
+        mm::uaccess::copy_from_user(dst, user_src).map_err(map_kernel_err)
+    }
+
+    fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), roket_linux::HostError> {
+        mm::uaccess::copy_to_user(user_dst, src).map_err(map_kernel_err)
+    }
+
+    fn open_file(
+        &self,
+        path: &str,
+        flags: roket_linux::OpenFlags,
+    ) -> Result<u32, roket_linux::HostError> {
+        let resolved = resolve_for_current(path);
+        let obj: Arc<dyn object::KernelObject> = if resolved == "/dev/fb0" {
+            if drivers::virtio_gpu::dimensions().is_none() {
+                return Err(roket_linux::HostError::NotFound);
+            }
+            Arc::new(fs::FramebufferObject::new())
+        } else if flags.directory {
+            fs::open_dir(&resolved).map_err(map_kernel_err)?
+        } else {
+            match fs::open_file(&resolved, flags.create, flags.truncate, flags.write) {
+                Ok(f) => f,
+                Err(error::KernelError::InvalidArgument) if !flags.write => {
+                    fs::open_dir(&resolved).map_err(map_kernel_err)?
+                }
+                Err(err) => return Err(map_kernel_err(err)),
+            }
+        };
+        let mut rights = object::Rights::DUP | object::Rights::CLOSE;
+        if flags.read || flags.directory {
+            rights = rights | object::Rights::READ;
+        }
+        if flags.write {
+            rights = rights | object::Rights::WRITE;
+        }
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let handle = proc
+            .objects
+            .lock_irqsave()
+            .insert_from(3, obj, rights)
+            .map_err(map_kernel_err)?;
+        Ok(handle.0)
+    }
+
+    fn create_dir(&self, path: &str) -> Result<(), roket_linux::HostError> {
+        let resolved = resolve_for_current(path);
+        fs::create_dir(&resolved).map_err(map_kernel_err)
+    }
+
+    fn socket_create(
+        &self,
+        kind: roket_linux::SocketKind,
+    ) -> Result<u32, roket_linux::HostError> {
+        let nk = match kind {
+            roket_linux::SocketKind::Udp => net::SocketKind::Udp,
+            roket_linux::SocketKind::Icmp => net::SocketKind::Icmp,
+            roket_linux::SocketKind::Tcp => net::SocketKind::Tcp,
+        };
+        let obj: Arc<dyn object::KernelObject> =
+            Arc::new(net::SocketObject::open(nk).map_err(map_kernel_err)?);
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let handle = proc
+            .objects
+            .lock_irqsave()
+            .insert_from(
+                3,
+                obj,
+                object::Rights::READ
+                    | object::Rights::WRITE
+                    | object::Rights::DUP
+                    | object::Rights::CLOSE,
+            )
+            .map_err(map_kernel_err)?;
+        Ok(handle.0)
+    }
+
+    fn socket_bind(&self, handle: u32, port: u16) -> Result<(), roket_linux::HostError> {
+        let obj = socket_object(handle)?;
+        obj.bind_port(port).map_err(map_kernel_err)
+    }
+
+    fn socket_connect(
+        &self,
+        handle: u32,
+        ip: [u8; 4],
+        port: u16,
+    ) -> Result<(), roket_linux::HostError> {
+        let obj = socket_object(handle)?;
+        obj.connect_remote(ip, port).map_err(map_kernel_err)
+    }
+
+    fn socket_send_to(
+        &self,
+        handle: u32,
+        ip: [u8; 4],
+        port: u16,
+        data: &[u8],
+    ) -> Result<usize, roket_linux::HostError> {
+        let obj = socket_object(handle)?;
+        obj.send_to(ip, port, data).map_err(map_kernel_err)
+    }
+
+    fn socket_recv_from(
+        &self,
+        handle: u32,
+        buf: &mut [u8],
+    ) -> Result<(usize, [u8; 4], u16), roket_linux::HostError> {
+        let obj = socket_object(handle)?;
+        obj.recv_from(buf).map_err(map_kernel_err)
+    }
+
+    fn socket_local_addr(
+        &self,
+        handle: u32,
+    ) -> Result<([u8; 4], u16), roket_linux::HostError> {
+        let obj = socket_object(handle)?;
+        obj.local_addr().map_err(map_kernel_err)
+    }
+
+    fn socket_peer_addr(
+        &self,
+        handle: u32,
+    ) -> Result<([u8; 4], u16), roket_linux::HostError> {
+        let obj = socket_object(handle)?;
+        obj.peer_addr().map_err(map_kernel_err)
+    }
+
+    fn socket_shutdown(&self, handle: u32, how: u8) -> Result<(), roket_linux::HostError> {
+        let obj = socket_object(handle)?;
+        obj.shutdown(how).map_err(map_kernel_err)
+    }
+
+    fn remove_path(&self, path: &str) -> Result<(), roket_linux::HostError> {
+        let resolved = resolve_for_current(path);
+        fs::remove(&resolved).map_err(map_kernel_err)
+    }
+
+    fn get_cwd(&self, buf: &mut [u8]) -> Result<usize, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let cwd = proc.cwd.lock_irqsave();
+        let bytes = cwd.as_bytes();
+        if bytes.len() > buf.len() {
+            return Err(roket_linux::HostError::InvalidArgument);
+        }
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn set_cwd(&self, path: &str) -> Result<(), roket_linux::HostError> {
+        let resolved = resolve_for_current(path);
+        if !fs::is_dir(&resolved) {
+            return Err(roket_linux::HostError::NotFound);
+        }
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        *proc.cwd.lock_irqsave() = resolved;
+        Ok(())
+    }
+
+    fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        obj.read(buf).map_err(map_kernel_err)
+    }
+
+    fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::WRITE)
+            .map_err(map_kernel_err)?;
+        obj.write(data).map_err(map_kernel_err)
+    }
+
+    fn seek_handle(
+        &self,
+        handle: u32,
+        whence: roket_linux::SeekWhence,
+    ) -> Result<u64, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        let pos = match whence {
+            roket_linux::SeekWhence::Start(o) => object::SeekFrom::Start(o),
+            roket_linux::SeekWhence::Current(d) => object::SeekFrom::Current(d),
+            roket_linux::SeekWhence::End(d) => object::SeekFrom::End(d),
+        };
+        obj.seek(pos).map_err(map_kernel_err)
+    }
+
+    fn stat_handle(&self, handle: u32) -> Result<roket_linux::HandleStat, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = {
+            let table = proc.objects.lock_irqsave();
+            table
+                .get(object::HandleId(handle), object::Rights::READ)
+                .or_else(|_| table.get(object::HandleId(handle), object::Rights::WRITE))
+                .map_err(map_kernel_err)?
+        };
+        let m = obj.meta();
+        let kind = match m.kind {
+            object::ObjectKind::File => roket_linux::HandleKind::File,
+            object::ObjectKind::Directory => roket_linux::HandleKind::Directory,
+            object::ObjectKind::Console => roket_linux::HandleKind::Console,
+            object::ObjectKind::Pipe => roket_linux::HandleKind::Pipe,
+            object::ObjectKind::Socket => roket_linux::HandleKind::Socket,
+            _ => roket_linux::HandleKind::Other,
+        };
+        Ok(roket_linux::HandleStat {
+            kind,
+            size: m.size,
+        })
+    }
+
+    fn poll_handle(&self, handle: u32) -> Result<(bool, bool), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = {
+            let table = proc.objects.lock_irqsave();
+            table
+                .get(object::HandleId(handle), object::Rights::READ)
+                .or_else(|_| table.get(object::HandleId(handle), object::Rights::WRITE))
+                .map_err(map_kernel_err)?
+        };
+        Ok(obj.poll_status())
+    }
+
+    fn dup_handle_to(&self, old: u32, new: u32) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        proc.objects
+            .lock_irqsave()
+            .duplicate_to(object::HandleId(old), object::HandleId(new))
+            .map_err(map_kernel_err)
+    }
+
+    fn next_dir_entry(
+        &self,
+        handle: u32,
+        name_buf: &mut [u8],
+    ) -> Result<Option<(usize, bool)>, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        match obj.next_dir_entry().map_err(map_kernel_err)? {
+            Some((name, is_dir)) => {
+                let bytes = name.as_bytes();
+                let n = bytes.len().min(name_buf.len());
+                name_buf[..n].copy_from_slice(&bytes[..n]);
+                Ok(Some((n, is_dir)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn create_pipe(&self) -> Result<(u32, u32), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::OutOfMemory)?;
+        let pipe: Arc<dyn object::KernelObject> = Arc::new(object::PipeObject::new(4096));
+        let mut table = proc.objects.lock_irqsave();
+        let rfd = table
+            .insert_from(
+                3,
+                Arc::clone(&pipe),
+                object::Rights::READ | object::Rights::DUP | object::Rights::CLOSE,
+            )
+            .map_err(map_kernel_err)?;
+        let wfd = match table.insert_from(
+            3,
+            pipe,
+            object::Rights::WRITE | object::Rights::DUP | object::Rights::CLOSE,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = table.close(rfd);
+                return Err(map_kernel_err(err));
+            }
+        };
+        Ok((rfd.0, wfd.0))
+    }
+
+    fn close_handle(&self, handle: u32) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        proc.objects
+            .lock_irqsave()
+            .close(object::HandleId(handle))
+            .map_err(map_kernel_err)
+    }
+
+    fn map_anonymous(
+        &self,
+        hint: Option<u64>,
+        len: usize,
+        perms: roket_linux::MapPerms,
+        fixed: bool,
+    ) -> Result<u64, roket_linux::HostError> {
+        use mm::vma::{VmaBacking, VmaPerms};
+
+        let mut vma_perms = VmaPerms::USER;
+        if perms.read {
+            vma_perms = vma_perms | VmaPerms::READ;
+        }
+        if perms.write {
+            vma_perms = vma_perms | VmaPerms::WRITE;
+        }
+        if perms.exec {
+            vma_perms = vma_perms | VmaPerms::EXEC;
+        }
+
+        let proc = task::current_process().ok_or(roket_linux::HostError::OutOfMemory)?;
+        let addr = {
+            let mut space = proc.address_space.lock_irqsave();
+            let req_hint = hint.map(mm::VirtAddr);
+            let addr = match space.reserve(req_hint, len, vma_perms, VmaBacking::Anonymous) {
+                Ok(a) => a,
+                Err(_) if !fixed && req_hint.is_some() => space
+                    .reserve(None, len, vma_perms, VmaBacking::Anonymous)
+                    .map_err(map_kernel_err)?,
+                Err(err) => return Err(map_kernel_err(err)),
+            };
+
+            if let Err(err) = space.commit(addr, len) {
+                let _ = space.unmap(addr, len);
+                return Err(map_kernel_err(err));
+            }
+            addr
+        };
+
+        // Yield cooperatively so concurrent processes interleave across syscalls.
+        task::yield_now();
+        Ok(addr.as_u64())
+    }
+
+    fn protect_memory(
+        &self,
+        addr: u64,
+        len: usize,
+        perms: roket_linux::MapPerms,
+    ) -> Result<(), roket_linux::HostError> {
+        use mm::vma::VmaPerms;
+        let mut vma_perms = VmaPerms::USER;
+        if perms.read {
+            vma_perms = vma_perms | VmaPerms::READ;
+        }
+        if perms.write {
+            vma_perms = vma_perms | VmaPerms::WRITE;
+        }
+        if perms.exec {
+            vma_perms = vma_perms | VmaPerms::EXEC;
+        }
+        let proc = task::current_process().ok_or(roket_linux::HostError::InvalidArgument)?;
+        proc.address_space
+            .lock_irqsave()
+            .protect(mm::VirtAddr(addr), len, vma_perms)
+            .map_err(map_kernel_err)
+    }
+
+    fn unmap_memory(&self, addr: u64, len: usize) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::InvalidArgument)?;
+        proc.address_space
+            .lock_irqsave()
+            .unmap(mm::VirtAddr(addr), len)
+            .map_err(map_kernel_err)
+    }
+
+    fn brk(&self, new_brk: u64) -> u64 {
+        use mm::paging::PageFlags;
+
+        let Some(proc) = task::current_process() else {
+            return 0;
+        };
+
+        let brk_start = proc.brk_start.load(Ordering::Acquire);
+        let cur = proc.brk_current.load(Ordering::Acquire);
+
+        if new_brk == 0 || new_brk == cur {
+            return cur;
+        }
+        if new_brk < brk_start || new_brk > mm::USER_MAX_ADDR {
+            return cur;
+        }
+
+        let old_page_end = (cur + mm::PAGE_MASK) & !mm::PAGE_MASK;
+        let Some(new_page_end) = new_brk
+            .checked_add(mm::PAGE_MASK)
+            .map(|v| v & !mm::PAGE_MASK)
+        else {
+            return cur;
+        };
+
+        if new_page_end > old_page_end {
+            let flags =
+                PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER | PageFlags::NO_EXECUTE;
+            let mut page = old_page_end;
+            while page < new_page_end {
+                let Ok(frame) = mm::frame::alloc_zeroed_frame() else {
+                    return cur;
+                };
+                if mm::paging::map_page(mm::VirtAddr(page), frame, flags).is_err() {
+                    let _ = mm::frame::dealloc_frame(frame);
+                    return cur;
+                }
+                page += mm::PAGE_SIZE as u64;
+            }
+        }
+
+        proc.brk_current.store(new_brk, Ordering::Release);
+        new_brk
+    }
+
+    fn fork_process(&self) -> Result<u64, roket_linux::HostError> {
+        let frame_ptr = self.trap_frame.ok_or(roket_linux::HostError::InvalidArgument)?;
+        // SAFETY: `frame_ptr` points to the active syscall `TrapFrame` on this thread's stack.
+        let frame = unsafe { &*frame_ptr };
+        let child_pid = task::fork_current_process(frame).map_err(map_kernel_err)?;
+        Ok(child_pid.0)
+    }
+
+    fn exec_path(&self, path: &str, argv: &[&str]) -> Result<(), roket_linux::HostError> {
+        let resolved = resolve_for_current(path);
+        let image_bytes = fs::fat32::read_file(&resolved).map_err(map_kernel_err)?;
+        let loaded = load_binary_image(&image_bytes, argv)
+            .map_err(|_| roket_linux::HostError::InvalidArgument)?;
+        task::exec_replace_current(
+            task::PersonalityId(loaded.personality_id),
+            loaded.user_pml4,
+            loaded.entry_ip,
+            loaded.initial_rsp,
+            loaded.user_gs_base,
+            loaded.brk_start,
+        );
+    }
+
+    fn wait_process(&self, pid: u64) -> Result<(u64, i32), roket_linux::HostError> {
+        let target = task::ProcessId(pid);
+        for _ in 0..1024 {
+            if let Some((exit_code, _freed)) = task::reap_process(target) {
+                return Ok((pid, exit_code as i32));
+            }
+            task::yield_now();
+        }
+        Err(roket_linux::HostError::NoChild)
+    }
+
+    fn set_tls_base(&self, addr: u64) -> Result<(), roket_linux::HostError> {
+        if addr > mm::USER_MAX_ADDR {
+            return Err(roket_linux::HostError::BadAddress);
+        }
+        task::set_current_fs_base(addr);
+        // Yield after setting TLS to verify FS_BASE survives cross-process context switches.
+        task::yield_now();
+        Ok(())
+    }
+
+    fn get_tls_base(&self) -> u64 {
+        task::current_fs_base()
+    }
+
+    fn monotonic_ns(&self) -> u64 {
+        // Calibrated LAPIC timer runs at ~100 Hz (10 ms = 10_000_000 ns per tick).
+        arch::x86_64::idt::timer_ticks().saturating_mul(10_000_000)
+    }
+
+    fn sleep_ns(&self, ns: u64) {
+        task::sleep_ns(ns);
+    }
+
+    fn get_sig_mask(&self) -> u64 {
+        task::current_process()
+            .map_or(0, |p| p.sig_mask.load(Ordering::Acquire))
+    }
+
+    fn set_sig_mask(&self, mask: u64) {
+        if let Some(p) = task::current_process() {
+            p.sig_mask.store(mask, Ordering::Release);
+        }
+    }
+
+    fn kill_process(&self, pid: u64, sig: u32) -> Result<(), roket_linux::HostError> {
+        let target = task::ProcessId(pid);
+        if sig == 0 {
+            return if task::process_exists(target) {
+                Ok(())
+            } else {
+                Err(roket_linux::HostError::NotFound)
+            };
+        }
+        if sig == 9 || sig == 15 {
+            return task::kill_process(target, 128 + sig as i32).map_err(map_kernel_err);
+        }
+        if task::process_exists(target) {
+            Ok(())
+        } else {
+            Err(roket_linux::HostError::NotFound)
+        }
+    }
+
+    fn fill_random(&self, dst: &mut [u8]) {
+        let lo: u32;
+        let hi: u32;
+        // SAFETY: `rdtsc` is valid in CPL0 and provides a monotonic cycle counter.
+        unsafe {
+            core::arch::asm!(
+                "rdtsc",
+                out("eax") lo,
+                out("edx") hi,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        let mut state = ((u64::from(hi) << 32) | u64::from(lo)) ^ 0x9E37_79B9_7F4A_7C15;
+        if state == 0 {
+            state = 0xD1B5_4A32_D192_ED03;
+        }
+        for chunk in dst.chunks_mut(8) {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let val = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            let bytes = val.to_le_bytes();
+            for (d, s) in chunk.iter_mut().zip(bytes.iter()) {
+                *d = *s;
+            }
+        }
+    }
+
+    fn current_pid(&self) -> u64 {
+        task::current_process().map_or(1, |p| p.pid.0)
+    }
+
+    fn current_tid(&self) -> u64 {
+        task::current_tid().0
+    }
+
+    fn display_info(&self) -> Option<(u32, u32)> {
+        drivers::virtio_gpu::dimensions()
+    }
+
+    fn exit_process(&self, status: i32) -> ! {
+        task::exit_current_process(status)
+    }
+}
+
+fn map_kernel_err_win(err: error::KernelError) -> roket_windows::HostError {
+    match err {
+        error::KernelError::NotFound => roket_windows::HostError::NotFound,
+        error::KernelError::BadHandle => roket_windows::HostError::BadHandle,
+        error::KernelError::OutOfMemory => roket_windows::HostError::OutOfMemory,
+        error::KernelError::PermissionDenied => roket_windows::HostError::PermissionDenied,
+        error::KernelError::BadAddress => roket_windows::HostError::BadAddress,
+        error::KernelError::InvalidArgument => roket_windows::HostError::InvalidArgument,
+        _ => roket_windows::HostError::NotSupported,
+    }
+}
+
+impl roket_windows::SyscallHost for NeutralSyscallHost {
+    fn copy_from_user(&self, dst: &mut [u8], user_src: u64) -> Result<(), roket_windows::HostError> {
+        mm::uaccess::copy_from_user(dst, user_src).map_err(map_kernel_err_win)
+    }
+
+    fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), roket_windows::HostError> {
+        mm::uaccess::copy_to_user(user_dst, src).map_err(map_kernel_err_win)
+    }
+
+    fn open_file(
+        &self,
+        path: &str,
+        create: bool,
+        truncate: bool,
+        writable: bool,
+    ) -> Result<u32, roket_windows::HostError> {
+        let file_obj: Arc<dyn object::KernelObject> =
+            fs::open_file(path, create, truncate, writable).map_err(map_kernel_err_win)?;
+        let mut rights = object::Rights::READ | object::Rights::DUP | object::Rights::CLOSE;
+        if writable {
+            rights = rights | object::Rights::WRITE;
+        }
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let handle = proc
+            .objects
+            .lock_irqsave()
+            .insert_from(3, file_obj, rights)
+            .map_err(map_kernel_err_win)?;
+        Ok(handle.0)
+    }
+
+    fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err_win)?;
+        obj.read(buf).map_err(map_kernel_err_win)
+    }
+
+    fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::WRITE)
+            .map_err(map_kernel_err_win)?;
+        obj.write(data).map_err(map_kernel_err_win)
+    }
+
+    fn close_handle(&self, handle: u32) -> Result<(), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        proc.objects
+            .lock_irqsave()
+            .close(object::HandleId(handle))
+            .map_err(map_kernel_err_win)
+    }
+
+    fn reserve_memory(
+        &self,
+        hint: Option<u64>,
+        len: usize,
+        perms: roket_windows::MapPerms,
+    ) -> Result<u64, roket_windows::HostError> {
+        use mm::vma::{VmaBacking, VmaPerms};
+        let mut vma_perms = VmaPerms::USER;
+        if perms.read {
+            vma_perms = vma_perms | VmaPerms::READ;
+        }
+        if perms.write {
+            vma_perms = vma_perms | VmaPerms::WRITE;
+        }
+        if perms.exec {
+            vma_perms = vma_perms | VmaPerms::EXEC;
+        }
+        let proc = task::current_process().ok_or(roket_windows::HostError::OutOfMemory)?;
+        let addr = proc
+            .address_space
+            .lock_irqsave()
+            .reserve(hint.map(mm::VirtAddr), len, vma_perms, VmaBacking::Anonymous)
+            .map_err(map_kernel_err_win)?;
+        Ok(addr.as_u64())
+    }
+
+    fn commit_memory(&self, addr: u64, len: usize) -> Result<(), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::OutOfMemory)?;
+        proc.address_space
+            .lock_irqsave()
+            .commit(mm::VirtAddr(addr), len)
+            .map_err(map_kernel_err_win)?;
+        // Yield cooperatively so Windows TEB/GS_BASE and CR3 are tested across switches.
+        task::yield_now();
+        Ok(())
+    }
+
+    fn free_memory(&self, addr: u64, len: usize) -> Result<(), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::OutOfMemory)?;
+        proc.address_space
+            .lock_irqsave()
+            .unmap(mm::VirtAddr(addr), len)
+            .map_err(map_kernel_err_win)
+    }
+
+    fn sleep_ns(&self, ns: u64) {
+        task::sleep_ns(ns);
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        arch::x86_64::idt::timer_ticks().saturating_mul(10)
+    }
+
+    fn draw_rect(
+        &self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        rgb: u32,
+    ) -> Result<(), roket_windows::HostError> {
+        drivers::virtio_gpu::draw_rect_and_flush(x, y, w, h, rgb).map_err(map_kernel_err_win)
+    }
+
+    fn socket_create(
+        &self,
+        kind: roket_windows::SocketKind,
+    ) -> Result<u32, roket_windows::HostError> {
+        let lk = match kind {
+            roket_windows::SocketKind::Udp => roket_linux::SocketKind::Udp,
+            roket_windows::SocketKind::Icmp => roket_linux::SocketKind::Icmp,
+            roket_windows::SocketKind::Tcp => roket_linux::SocketKind::Tcp,
+        };
+        <Self as roket_linux::SyscallHost>::socket_create(self, lk).map_err(map_linux_err_to_win)
+    }
+
+    fn socket_bind(&self, handle: u32, port: u16) -> Result<(), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_bind(self, handle, port)
+            .map_err(map_linux_err_to_win)
+    }
+
+    fn socket_connect(
+        &self,
+        handle: u32,
+        ip: [u8; 4],
+        port: u16,
+    ) -> Result<(), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_connect(self, handle, ip, port)
+            .map_err(map_linux_err_to_win)
+    }
+
+    fn socket_send_to(
+        &self,
+        handle: u32,
+        ip: [u8; 4],
+        port: u16,
+        data: &[u8],
+    ) -> Result<usize, roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_send_to(self, handle, ip, port, data)
+            .map_err(map_linux_err_to_win)
+    }
+
+    fn socket_recv_from(
+        &self,
+        handle: u32,
+        buf: &mut [u8],
+    ) -> Result<(usize, [u8; 4], u16), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_recv_from(self, handle, buf)
+            .map_err(map_linux_err_to_win)
+    }
+
+    fn exit_process(&self, status: i32) -> ! {
+        task::exit_current_process(status)
+    }
+}
+
+fn personality_syscall_bridge_linux(frame: &mut arch::x86_64::context::TrapFrame) {
+    let host = NeutralSyscallHost {
+        trap_frame: Some(frame as *const _),
+    };
+    let args = [
+        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+    ];
+    let ret = roket_linux::dispatch_syscall(&host, frame.rax, args);
+    frame.rax = ret as u64;
+}
+
+fn socket_object(handle: u32) -> Result<Arc<dyn object::KernelObject>, roket_linux::HostError> {
+    let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+    let obj = proc
+        .objects
+        .lock_irqsave()
+        .get(object::HandleId(handle), object::Rights::READ)
+        .map_err(map_kernel_err)?;
+    if obj.kind() != object::ObjectKind::Socket {
+        return Err(roket_linux::HostError::InvalidArgument);
+    }
+    Ok(obj)
+}
+
+fn resolve_for_current(path: &str) -> String {
+    let cwd = task::current_process()
+        .map(|p| p.cwd.lock_irqsave().clone())
+        .unwrap_or_else(|| String::from("/"));
+    fs::resolve_path(&cwd, path)
+}
+
+fn personality_syscall_bridge_windows(frame: &mut arch::x86_64::context::TrapFrame) {
+    let host = NeutralSyscallHost { trap_frame: None };
+    let ret = roket_windows::dispatch_syscall(
+        &host, frame.rax, frame.r10, frame.rdx, frame.r8, frame.r9, frame.rsp,
+    );
+    frame.rax = ret;
+}
+
+fn map_kernel_err_mac(err: error::KernelError) -> roket_macos::HostError {
+    match err {
+        error::KernelError::InvalidArgument => roket_macos::HostError::InvalidArgument,
+        error::KernelError::OutOfMemory => roket_macos::HostError::OutOfMemory,
+        error::KernelError::NotFound => roket_macos::HostError::NotFound,
+        error::KernelError::AlreadyExists => roket_macos::HostError::AlreadyExists,
+        error::KernelError::PermissionDenied => roket_macos::HostError::PermissionDenied,
+        error::KernelError::BadAddress => roket_macos::HostError::BadAddress,
+        error::KernelError::BadHandle => roket_macos::HostError::BadHandle,
+        error::KernelError::NotSupported => roket_macos::HostError::NotSupported,
+        error::KernelError::WouldBlock => roket_macos::HostError::WouldBlock,
+        error::KernelError::Busy => roket_macos::HostError::Busy,
+        error::KernelError::Interrupted => roket_macos::HostError::WouldBlock,
+        error::KernelError::IoError
+        | error::KernelError::BrokenPipe
+        | error::KernelError::NotConnected => roket_macos::HostError::IoError,
+        error::KernelError::Memory(_) => roket_macos::HostError::OutOfMemory,
+    }
+}
+
+fn map_linux_err_to_win(err: roket_linux::HostError) -> roket_windows::HostError {
+    match err {
+        roket_linux::HostError::BadHandle => roket_windows::HostError::BadHandle,
+        roket_linux::HostError::BadAddress => roket_windows::HostError::BadAddress,
+        roket_linux::HostError::InvalidArgument => roket_windows::HostError::InvalidArgument,
+        roket_linux::HostError::PermissionDenied => roket_windows::HostError::PermissionDenied,
+        roket_linux::HostError::NotFound | roket_linux::HostError::NoChild => {
+            roket_windows::HostError::NotFound
+        }
+        roket_linux::HostError::WouldBlock
+        | roket_linux::HostError::NotSupported
+        | roket_linux::HostError::BrokenPipe
+        | roket_linux::HostError::NotConnected => roket_windows::HostError::NotSupported,
+        roket_linux::HostError::OutOfMemory => roket_windows::HostError::OutOfMemory,
+    }
+}
+
+fn map_linux_err_to_mac(err: roket_linux::HostError) -> roket_macos::HostError {
+    match err {
+        roket_linux::HostError::BadHandle => roket_macos::HostError::BadHandle,
+        roket_linux::HostError::BadAddress => roket_macos::HostError::BadAddress,
+        roket_linux::HostError::InvalidArgument => roket_macos::HostError::InvalidArgument,
+        roket_linux::HostError::PermissionDenied => roket_macos::HostError::PermissionDenied,
+        roket_linux::HostError::NotFound => roket_macos::HostError::NotFound,
+        roket_linux::HostError::WouldBlock => roket_macos::HostError::WouldBlock,
+        roket_linux::HostError::OutOfMemory => roket_macos::HostError::OutOfMemory,
+        roket_linux::HostError::NotSupported => roket_macos::HostError::NotSupported,
+        roket_linux::HostError::NoChild => roket_macos::HostError::NotFound,
+        roket_linux::HostError::BrokenPipe | roket_linux::HostError::NotConnected => {
+            roket_macos::HostError::IoError
+        }
+    }
+}
+
+impl roket_macos::SyscallHost for NeutralSyscallHost {
+    fn copy_from_user(&self, dst: &mut [u8], user_src: u64) -> Result<(), roket_macos::HostError> {
+        mm::uaccess::copy_from_user(dst, user_src).map_err(map_kernel_err_mac)
+    }
+
+    fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), roket_macos::HostError> {
+        mm::uaccess::copy_to_user(user_dst, src).map_err(map_kernel_err_mac)
+    }
+
+    fn open_file(
+        &self,
+        path: &str,
+        flags: roket_macos::OpenFlags,
+    ) -> Result<u32, roket_macos::HostError> {
+        let resolved = resolve_for_current(path);
+        let obj: Arc<dyn object::KernelObject> =
+            match fs::open_file(&resolved, flags.create, flags.truncate, flags.write) {
+                Ok(f) => f,
+                Err(error::KernelError::InvalidArgument) if !flags.write => {
+                    fs::open_dir(&resolved).map_err(map_kernel_err_mac)?
+                }
+                Err(e) => return Err(map_kernel_err_mac(e)),
+            };
+        let mut rights = object::Rights::DUP | object::Rights::CLOSE;
+        if flags.read {
+            rights = rights | object::Rights::READ;
+        }
+        if flags.write {
+            rights = rights | object::Rights::WRITE;
+        }
+        let proc = task::current_process().ok_or(roket_macos::HostError::BadHandle)?;
+        let handle = proc
+            .objects
+            .lock_irqsave()
+            .insert_from(3, obj, rights)
+            .map_err(map_kernel_err_mac)?;
+        Ok(handle.0)
+    }
+
+    fn socket_create(
+        &self,
+        kind: roket_macos::SocketKind,
+    ) -> Result<u32, roket_macos::HostError> {
+        let lk = match kind {
+            roket_macos::SocketKind::Udp => roket_linux::SocketKind::Udp,
+            roket_macos::SocketKind::Icmp => roket_linux::SocketKind::Icmp,
+            roket_macos::SocketKind::Tcp => roket_linux::SocketKind::Tcp,
+        };
+        <Self as roket_linux::SyscallHost>::socket_create(self, lk).map_err(map_linux_err_to_mac)
+    }
+
+    fn socket_bind(&self, handle: u32, port: u16) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_bind(self, handle, port)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn socket_connect(
+        &self,
+        handle: u32,
+        ip: [u8; 4],
+        port: u16,
+    ) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_connect(self, handle, ip, port)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn socket_send_to(
+        &self,
+        handle: u32,
+        ip: [u8; 4],
+        port: u16,
+        data: &[u8],
+    ) -> Result<usize, roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_send_to(self, handle, ip, port, data)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn socket_recv_from(
+        &self,
+        handle: u32,
+        buf: &mut [u8],
+    ) -> Result<(usize, [u8; 4], u16), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_recv_from(self, handle, buf)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::read_handle(self, handle, buf)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::write_handle(self, handle, data)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn seek_handle(
+        &self,
+        handle: u32,
+        whence: roket_macos::SeekWhence,
+    ) -> Result<u64, roket_macos::HostError> {
+        let lw = match whence {
+            roket_macos::SeekWhence::Start(o) => roket_linux::SeekWhence::Start(o),
+            roket_macos::SeekWhence::Current(d) => roket_linux::SeekWhence::Current(d),
+            roket_macos::SeekWhence::End(d) => roket_linux::SeekWhence::End(d),
+        };
+        <Self as roket_linux::SyscallHost>::seek_handle(self, handle, lw)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn stat_handle(&self, handle: u32) -> Result<roket_macos::HandleStat, roket_macos::HostError> {
+        let ls = <Self as roket_linux::SyscallHost>::stat_handle(self, handle)
+            .map_err(map_linux_err_to_mac)?;
+        let kind = match ls.kind {
+            roket_linux::HandleKind::File => roket_macos::HandleKind::File,
+            roket_linux::HandleKind::Directory => roket_macos::HandleKind::Directory,
+            roket_linux::HandleKind::Console => roket_macos::HandleKind::Console,
+            roket_linux::HandleKind::Pipe => roket_macos::HandleKind::Pipe,
+            roket_linux::HandleKind::Socket => roket_macos::HandleKind::Socket,
+            roket_linux::HandleKind::Other => roket_macos::HandleKind::Other,
+        };
+        Ok(roket_macos::HandleStat {
+            kind,
+            size: ls.size,
+        })
+    }
+
+    fn close_handle(&self, handle: u32) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::close_handle(self, handle)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn fork_process(&self) -> Result<u64, roket_macos::HostError> {
+        let Some(frame_ptr) = self.trap_frame else {
+            return Err(roket_macos::HostError::NotSupported);
+        };
+        // SAFETY: `frame_ptr` points to the live syscall `TrapFrame` on this thread's kernel stack.
+        let parent_frame = unsafe { &*frame_ptr };
+        let child_pid = task::fork_current_process_with_ret2(parent_frame, Some(1), true)
+            .map_err(map_kernel_err_mac)?;
+        Ok(child_pid.0)
+    }
+
+    fn exec_path(&self, path: &str, argv: &[&str]) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::exec_path(self, path, argv)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn wait_process(&self, pid: u64) -> Result<(u64, i32), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::wait_process(self, pid).map_err(map_linux_err_to_mac)
+    }
+
+    fn map_anonymous(
+        &self,
+        hint: Option<u64>,
+        len: usize,
+        perms: roket_macos::MapPerms,
+        fixed: bool,
+    ) -> Result<u64, roket_macos::HostError> {
+        let lperms = roket_linux::MapPerms {
+            read: perms.read,
+            write: perms.write,
+            exec: perms.exec,
+        };
+        <Self as roket_linux::SyscallHost>::map_anonymous(self, hint, len, lperms, fixed)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn protect_memory(
+        &self,
+        addr: u64,
+        len: usize,
+        perms: roket_macos::MapPerms,
+    ) -> Result<(), roket_macos::HostError> {
+        let lperms = roket_linux::MapPerms {
+            read: perms.read,
+            write: perms.write,
+            exec: perms.exec,
+        };
+        <Self as roket_linux::SyscallHost>::protect_memory(self, addr, len, lperms)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn unmap_memory(&self, addr: u64, len: usize) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::unmap_memory(self, addr, len)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn current_pid(&self) -> u64 {
+        <Self as roket_linux::SyscallHost>::current_pid(self)
+    }
+
+    fn exit_process(&self, status: i32) -> ! {
+        <Self as roket_linux::SyscallHost>::exit_process(self, status)
+    }
+}
+
+fn personality_syscall_bridge_macos(frame: &mut arch::x86_64::context::TrapFrame) {
+    let host = NeutralSyscallHost {
+        trap_frame: Some(frame as *const _),
+    };
+    let args = [
+        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+    ];
+    let outcome = roket_macos::syscall::dispatch(&host, frame.rax, args);
+    frame.rax = outcome.rax;
+    if let Some(rdx) = outcome.rdx {
+        frame.rdx = rdx;
+    }
+    if outcome.is_error {
+        frame.rflags |= 1; // CF = 1 (Darwin x86_64 syscall error)
+    } else {
+        frame.rflags &= !1; // CF = 0 (success)
+    }
+}
+
+fn map_neutral_segment(
+    user_pml4: mm::PhysAddr,
+    vaddr: u64,
+    memsz: u64,
+    data: &[u8],
+    writable: bool,
+    executable: bool,
+) -> Result<(), &'static str> {
+    use mm::paging::PageFlags;
+
+    let seg_end = vaddr.checked_add(memsz).ok_or("segment address overflow")?;
+    let page_start = vaddr & !mm::PAGE_MASK;
+    let page_end = (seg_end
+        .checked_add(mm::PAGE_MASK)
+        .ok_or("segment align overflow")?)
+        & !mm::PAGE_MASK;
+
+    let mut flags = PageFlags::PRESENT | PageFlags::USER;
+    if writable {
+        flags = flags | PageFlags::WRITABLE;
+    }
+    if !executable {
+        flags = flags | PageFlags::NO_EXECUTE;
+    }
+
+    let mut page = page_start;
+    while page < page_end {
+        let frame = mm::frame::alloc_zeroed_frame().map_err(|_| "alloc segment frame failed")?;
+        let frame_hhdm = mm::phys_to_virt(frame).map_err(|_| "phys_to_virt failed")?;
+
+        let copy_start = page.max(vaddr);
+        let file_end = vaddr + (data.len() as u64);
+        let copy_end = (page + mm::PAGE_SIZE as u64).min(file_end);
+
+        if copy_start < copy_end {
+            let dst_off = (copy_start - page) as usize;
+            let src_off = (copy_start - vaddr) as usize;
+            let len = (copy_end - copy_start) as usize;
+            // SAFETY: `frame` is freshly allocated and exclusively owned;
+            // `dst_off + len <= PAGE_SIZE` and `src_off + len <= data.len()`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(src_off),
+                    frame_hhdm.as_mut_ptr::<u8>().add(dst_off),
+                    len,
+                );
+            }
+        }
+
+        mm::paging::map_page_in(user_pml4, mm::VirtAddr(page), frame, flags)
+            .map_err(|_| "map segment page failed")?;
+        page += mm::PAGE_SIZE as u64;
+    }
+    Ok(())
+}
+
+struct Pml4ImageMemory {
+    pml4: mm::PhysAddr,
+}
+
+impl roket_windows::ImageMemory for Pml4ImageMemory {
+    fn read_bytes(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), roket_windows::HostError> {
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let va = vaddr
+                .checked_add(i as u64)
+                .ok_or(roket_windows::HostError::BadAddress)?;
+            let pa = mm::paging::translate_in(self.pml4, mm::VirtAddr(va))
+                .ok_or(roket_windows::HostError::BadAddress)?;
+            let hhdm = mm::phys_to_virt(pa).map_err(|_| roket_windows::HostError::BadAddress)?;
+            // SAFETY: `pa` is a mapped frame belonging to this user PML4 being constructed.
+            *slot = unsafe { core::ptr::read_volatile(hhdm.as_ptr::<u8>()) };
+        }
+        Ok(())
+    }
+
+    fn write_u64(&mut self, vaddr: u64, val: u64) -> Result<(), roket_windows::HostError> {
+        let bytes = val.to_le_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            let va = vaddr
+                .checked_add(i as u64)
+                .ok_or(roket_windows::HostError::BadAddress)?;
+            let pa = mm::paging::translate_in(self.pml4, mm::VirtAddr(va))
+                .ok_or(roket_windows::HostError::BadAddress)?;
+            let hhdm = mm::phys_to_virt(pa).map_err(|_| roket_windows::HostError::BadAddress)?;
+            // SAFETY: `pa` is a mapped frame belonging to this user PML4 being constructed.
+            unsafe {
+                core::ptr::write_volatile(hhdm.as_mut_ptr::<u8>(), b);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct LoadedBinary {
+    personality_id: u8,
+    user_pml4: mm::PhysAddr,
+    entry_ip: u64,
+    initial_rsp: u64,
+    user_gs_base: u64,
+    brk_start: u64,
+}
+
+fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'static str> {
+    use mm::paging::PageFlags;
+
+    let user_pml4 = mm::paging::create_user_pml4().map_err(|_| "create_user_pml4 failed")?;
+
+    // Map 16 KiB user stack (RW+NX).
+    let stack_base: u64 = 0x0000_7FFF_F000_0000;
+    let stack_pages: u64 = 4;
+    let stack_top_vaddr = stack_base + stack_pages * mm::PAGE_SIZE as u64;
+    let stack_flags =
+        PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER | PageFlags::NO_EXECUTE;
+    let mut top_stack_frame = mm::PhysAddr(0);
+    for i in 0..stack_pages {
+        let frame = mm::frame::alloc_zeroed_frame().map_err(|_| "alloc user stack failed")?;
+        if i == stack_pages - 1 {
+            top_stack_frame = frame;
+        }
+        mm::paging::map_page_in(
+            user_pml4,
+            mm::VirtAddr(stack_base + i * mm::PAGE_SIZE as u64),
+            frame,
+            stack_flags,
+        )
+        .map_err(|_| "map user stack failed")?;
+    }
+
+    let (personality_id, entry_ip, initial_rsp, user_gs_base, brk_start) =
+        if roket_linux::matches_magic(image) {
+            let parsed = roket_linux::parse_binary(image).map_err(|_| "parse_binary failed")?;
+            for seg in parsed.segments() {
+                map_neutral_segment(
+                    user_pml4,
+                    seg.vaddr,
+                    seg.memsz,
+                    seg.data,
+                    seg.writable,
+                    seg.executable,
+                )?;
+            }
+
+            if parsed.load_bias != 0 {
+                let read_mem = Pml4ImageMemory { pml4: user_pml4 };
+                let mut write_mem = Pml4ImageMemory { pml4: user_pml4 };
+                let pie_relocs = roket_linux::apply_pie_relocations(
+                    &parsed,
+                    |va, dst| {
+                        <Pml4ImageMemory as roket_windows::ImageMemory>::read_bytes(
+                            &read_mem, va, dst,
+                        )
+                        .map_err(|_| roket_linux::HostError::BadAddress)
+                    },
+                    |va, val| {
+                        <Pml4ImageMemory as roket_windows::ImageMemory>::write_u64(
+                            &mut write_mem,
+                            va,
+                            val,
+                        )
+                        .map_err(|_| roket_linux::HostError::BadAddress)
+                    },
+                )
+                .map_err(|_| "apply_pie_relocations failed")?;
+                serial_println!(
+                    "[BOOT] ELF64 PIE loaded at {:#x} (relocs={})",
+                    parsed.load_bias,
+                    pie_relocs
+                );
+            }
+
+            let top_stack_hhdm =
+                mm::phys_to_virt(top_stack_frame).map_err(|_| "phys_to_virt stack failed")?;
+            // SAFETY: `top_stack_frame` is a freshly allocated, exclusively owned 4 KiB page.
+            let top_page_slice = unsafe {
+                core::slice::from_raw_parts_mut(top_stack_hhdm.as_mut_ptr::<u8>(), mm::PAGE_SIZE)
+            };
+            let mut argv_bytes: Vec<&[u8]> = Vec::with_capacity(argv.len().max(1));
+            if argv.is_empty() {
+                argv_bytes.push(b"user.elf");
+            } else {
+                for &a in argv {
+                    argv_bytes.push(a.as_bytes());
+                }
+            }
+            let (launch_ip, interp_base) = if let Some(interp_path) = parsed.interp_path {
+                let interp_bytes = fs::fat32::read_file(interp_path)
+                    .map_err(|_| "read PT_INTERP dynamic linker failed")?;
+                let ibase: u64 = 0x0000_7FFF_B000_0000;
+                let iparsed = roket_linux::parse_binary_at(&interp_bytes, ibase)
+                    .map_err(|_| "parse PT_INTERP failed")?;
+                for iseg in iparsed.segments() {
+                    map_neutral_segment(
+                        user_pml4,
+                        iseg.vaddr,
+                        iseg.memsz,
+                        iseg.data,
+                        iseg.writable,
+                        iseg.executable,
+                    )?;
+                }
+                let read_mem = Pml4ImageMemory { pml4: user_pml4 };
+                let mut write_mem = Pml4ImageMemory { pml4: user_pml4 };
+                let irelocs = roket_linux::apply_pie_relocations(
+                    &iparsed,
+                    |va, dst| {
+                        <Pml4ImageMemory as roket_windows::ImageMemory>::read_bytes(
+                            &read_mem, va, dst,
+                        )
+                        .map_err(|_| roket_linux::HostError::BadAddress)
+                    },
+                    |va, val| {
+                        <Pml4ImageMemory as roket_windows::ImageMemory>::write_u64(
+                            &mut write_mem,
+                            va,
+                            val,
+                        )
+                        .map_err(|_| roket_linux::HostError::BadAddress)
+                    },
+                )
+                .map_err(|_| "apply PT_INTERP relocs failed")?;
+                serial_println!(
+                    "[BOOT] ELF64 PT_INTERP loaded: {} at {:#x} (relocs={})",
+                    interp_path,
+                    ibase,
+                    irelocs
+                );
+                (iparsed.entry_ip, ibase)
+            } else {
+                (parsed.entry_ip, 0)
+            };
+
+            let rsp = roket_linux::build_initial_stack_with_aux(
+                top_page_slice,
+                stack_top_vaddr,
+                roket_linux::AuxvInfo {
+                    phdr_vaddr: parsed.phdr_vaddr,
+                    phentsize: u64::from(parsed.phentsize),
+                    phnum: u64::from(parsed.phnum),
+                    interp_base,
+                    entry_ip: parsed.entry_ip,
+                },
+                &argv_bytes,
+                &[b"PATH=/boot"],
+            )
+            .map_err(|_| "build_initial_stack failed")?;
+
+            if !arch::x86_64::syscall::register_handler(
+                roket_linux::PERSONALITY_ID,
+                personality_syscall_bridge_linux,
+            ) {
+                return Err("register linux handler failed");
+            }
+            let brk = (parsed.max_vaddr + mm::PAGE_MASK) & !mm::PAGE_MASK;
+            (roket_linux::PERSONALITY_ID, launch_ip, rsp, 0u64, brk)
+        } else if roket_windows::matches_magic(image) {
+            // Force a relocated load base (0x2_0000_0000 != preferred 0x1_4000_0000)
+            // to exercise PE32+ base relocations (.reloc) end-to-end.
+            let relocated_base: u64 = 0x0000_0002_0000_0000;
+            let parsed = roket_windows::parse_binary_at(image, Some(relocated_base))
+                .map_err(|_| "parse_binary_at failed")?;
+            for seg in parsed.segments() {
+                map_neutral_segment(
+                    user_pml4,
+                    seg.vaddr,
+                    seg.memsz,
+                    seg.data,
+                    seg.writable,
+                    seg.executable,
+                )?;
+            }
+
+            // Map Ring 3 RX ntdll syscall stub page and apply .reloc + IAT resolution.
+            let ntdll_stub_vaddr: u64 = 0x0000_7FFF_D000_0000;
+            let stub_frame =
+                mm::frame::alloc_zeroed_frame().map_err(|_| "alloc ntdll stub frame failed")?;
+            let stub_hhdm =
+                mm::phys_to_virt(stub_frame).map_err(|_| "phys_to_virt stub failed")?;
+            // SAFETY: `stub_frame` is a freshly allocated, exclusively owned 4 KiB frame.
+            let stub_slice = unsafe {
+                core::slice::from_raw_parts_mut(stub_hhdm.as_mut_ptr::<u8>(), mm::PAGE_SIZE)
+            };
+            roket_windows::build_ntdll_stub_page(stub_slice)
+                .map_err(|_| "build_ntdll_stub_page failed")?;
+            mm::paging::map_page_in(
+                user_pml4,
+                mm::VirtAddr(ntdll_stub_vaddr),
+                stub_frame,
+                PageFlags::PRESENT | PageFlags::USER,
+            )
+            .map_err(|_| "map ntdll stub page failed")?;
+
+            let mut img_mem = Pml4ImageMemory { pml4: user_pml4 };
+            let reloc_count = roket_windows::apply_relocations(&parsed, &mut img_mem)
+                .map_err(|_| "apply_relocations failed")?;
+            let mut loaded_dlls: Vec<(String, u64, (u32, u32))> = Vec::new();
+            let iat_count = roket_windows::resolve_imports_with_dlls(
+                &parsed,
+                &mut img_mem,
+                ntdll_stub_vaddr,
+                |dll_name, mem| {
+                    if let Some(&(_, base, exp)) = loaded_dlls
+                        .iter()
+                        .find(|(n, _, _)| n.eq_ignore_ascii_case(dll_name))
+                    {
+                        return Ok((base, exp));
+                    }
+                    let mut dll_path = String::from("/boot/");
+                    dll_path.push_str(dll_name);
+                    let dll_bytes = fs::fat32::read_file(&dll_path)
+                        .map_err(|_| roket_windows::HostError::NotSupported)?;
+                    let dll_base =
+                        0x0000_0003_0000_0000u64 + (loaded_dlls.len() as u64) * 0x1000_0000;
+                    let dll_parsed =
+                        roket_windows::parse_binary_at(&dll_bytes, Some(dll_base))?;
+                    for dseg in dll_parsed.segments() {
+                        map_neutral_segment(
+                            user_pml4,
+                            dseg.vaddr,
+                            dseg.memsz,
+                            dseg.data,
+                            dseg.writable,
+                            dseg.executable,
+                        )
+                        .map_err(|_| roket_windows::HostError::OutOfMemory)?;
+                    }
+                    roket_windows::apply_relocations(&dll_parsed, mem)?;
+                    roket_windows::resolve_imports(&dll_parsed, mem, ntdll_stub_vaddr)?;
+                    serial_println!(
+                        "[BOOT] PE32+ DLL loaded: {} at {:#x}",
+                        dll_name,
+                        dll_base
+                    );
+                    let exp = dll_parsed.export_dir;
+                    loaded_dlls.push((String::from(dll_name), dll_base, exp));
+                    Ok((dll_base, exp))
+                },
+            )
+            .map_err(|_| "resolve_imports failed")?;
+            serial_println!(
+                "[BOOT] PE32+ loaded at {:#x} (relocs={}, iat_imports={})",
+                parsed.image_base,
+                reloc_count,
+                iat_count
+            );
+
+            // Map dedicated 4 KiB PEB and 4 KiB TEB pages (RW+NX) in user space.
+            let peb_vaddr: u64 = 0x0000_7FFF_E000_0000;
+            let teb_vaddr: u64 = 0x0000_7FFF_E000_1000;
+            let peb_frame = mm::frame::alloc_zeroed_frame().map_err(|_| "alloc peb failed")?;
+            let teb_frame = mm::frame::alloc_zeroed_frame().map_err(|_| "alloc teb failed")?;
+            mm::paging::map_page_in(user_pml4, mm::VirtAddr(peb_vaddr), peb_frame, stack_flags)
+                .map_err(|_| "map peb failed")?;
+            mm::paging::map_page_in(user_pml4, mm::VirtAddr(teb_vaddr), teb_frame, stack_flags)
+                .map_err(|_| "map teb failed")?;
+
+            let peb_hhdm = mm::phys_to_virt(peb_frame).map_err(|_| "phys_to_virt peb failed")?;
+            let teb_hhdm = mm::phys_to_virt(teb_frame).map_err(|_| "phys_to_virt teb failed")?;
+            // SAFETY: Both `peb_frame` and `teb_frame` are freshly allocated 4 KiB frames.
+            let (peb_slice, teb_slice) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut(peb_hhdm.as_mut_ptr::<u8>(), mm::PAGE_SIZE),
+                    core::slice::from_raw_parts_mut(teb_hhdm.as_mut_ptr::<u8>(), mm::PAGE_SIZE),
+                )
+            };
+            let mut cmdline = String::new();
+            for (i, &arg) in argv.iter().enumerate() {
+                if i > 0 {
+                    cmdline.push(' ');
+                }
+                cmdline.push_str(arg);
+            }
+            roket_windows::init_runtime_blocks(
+                peb_slice,
+                teb_slice,
+                peb_vaddr,
+                teb_vaddr,
+                parsed.image_base,
+                stack_top_vaddr,
+                stack_base,
+                1,
+                1,
+                &cmdline,
+            )
+            .map_err(|_| "init_runtime_blocks failed")?;
+
+            if !arch::x86_64::syscall::register_handler(
+                roket_windows::PERSONALITY_ID,
+                personality_syscall_bridge_windows,
+            ) {
+                return Err("register windows handler failed");
+            }
+            (
+                roket_windows::PERSONALITY_ID,
+                parsed.entry_ip,
+                stack_top_vaddr - 40,
+                teb_vaddr,
+                0u64,
+            )
+        } else if roket_macos::matches_magic(image) {
+            let parsed = roket_macos::parse_binary(image).map_err(|_| "parse_macho64 failed")?;
+            for seg in parsed.iter_segments() {
+                map_neutral_segment(
+                    user_pml4,
+                    seg.vaddr,
+                    seg.mem_size,
+                    seg.file_data,
+                    seg.perms.write,
+                    seg.perms.exec,
+                )?;
+            }
+            if parsed.dylib_count > 0 {
+                let mut loaded_dylibs: Vec<Vec<u8>> = Vec::with_capacity(parsed.dylib_count);
+                let mut dylib_biases: Vec<u64> = Vec::with_capacity(parsed.dylib_count);
+                for (slot, dpath) in parsed.iter_dylibs().enumerate() {
+                    let dbytes = fs::fat32::read_file(dpath)
+                        .map_err(|_| "read Mach-O LC_LOAD_DYLIB failed")?;
+                    let dbias = 0x0001_2000_0000u64 + (slot as u64) * 0x1000_0000;
+                    let dparsed = roket_macos::parse_dylib(&dbytes, dbias)
+                        .map_err(|_| "parse Mach-O MH_DYLIB failed")?;
+                    for dseg in dparsed.iter_segments() {
+                        map_neutral_segment(
+                            user_pml4,
+                            dseg.vaddr,
+                            dseg.mem_size,
+                            dseg.file_data,
+                            dseg.perms.write,
+                            dseg.perms.exec,
+                        )?;
+                    }
+                    serial_println!(
+                        "[BOOT] Mach-O MH_DYLIB loaded: {} (segments={})",
+                        dpath,
+                        dparsed.segment_count
+                    );
+                    loaded_dylibs.push(dbytes);
+                    dylib_biases.push(dbias);
+                }
+                let mut write_mem = Pml4ImageMemory { pml4: user_pml4 };
+                roket_macos::bind_dylib_imports(
+                    &parsed,
+                    image,
+                    |sym_name| {
+                        for (dbytes, &dbias) in loaded_dylibs.iter().zip(dylib_biases.iter()) {
+                            let dparsed = roket_macos::parse_dylib(dbytes, dbias)?;
+                            if let Ok(addr) =
+                                roket_macos::resolve_dylib_symbol(&dparsed, dbytes, sym_name)
+                            {
+                                return Ok(addr);
+                            }
+                        }
+                        Err(roket_macos::HostError::NotFound)
+                    },
+                    |va, val| {
+                        <Pml4ImageMemory as roket_windows::ImageMemory>::write_u64(
+                            &mut write_mem,
+                            va,
+                            val,
+                        )
+                        .map_err(|_| roket_macos::HostError::BadAddress)
+                    },
+                )
+                .map_err(|_| "bind Mach-O dylib imports failed")?;
+            }
+            if !arch::x86_64::syscall::register_handler(
+                roket_macos::PERSONALITY_ID,
+                personality_syscall_bridge_macos,
+            ) {
+                return Err("register macos handler failed");
+            }
+            serial_println!(
+                "[BOOT] Mach-O 64-bit loaded at entry={:#x} (segments={})",
+                parsed.entry_ip,
+                parsed.segment_count
+            );
+            (
+                roket_macos::PERSONALITY_ID,
+                parsed.entry_ip,
+                stack_top_vaddr - 8,
+                0u64,
+                0u64,
+            )
+        } else {
+            return Err("unrecognized binary format");
+        };
+
+    Ok(LoadedBinary {
+        personality_id,
+        user_pml4,
+        entry_ip,
+        initial_rsp,
+        user_gs_base,
+        brk_start,
+    })
+}
+
+fn spawn_user_binary_module(
+    image: &[u8],
+    argv: &[&str],
+) -> Result<task::ProcessId, &'static str> {
+    let loaded = load_binary_image(image, argv)?;
+
+    // Prepare neutral object table with handles 0 (stdin), 1 (stdout), 2 (stderr) bound to ConsoleObject.
+    let mut table = object::ObjectTable::new(64);
+    let console: Arc<dyn object::KernelObject> = Arc::new(object::ConsoleObject);
+    table
+        .insert_at(
+            object::HandleId(0),
+            Arc::clone(&console),
+            object::Rights::READ | object::Rights::DUP | object::Rights::CLOSE,
+        )
+        .map_err(|_| "bind stdin failed")?;
+    table
+        .insert_at(
+            object::HandleId(1),
+            Arc::clone(&console),
+            object::Rights::WRITE | object::Rights::DUP | object::Rights::CLOSE,
+        )
+        .map_err(|_| "bind stdout failed")?;
+    table
+        .insert_at(
+            object::HandleId(2),
+            console,
+            object::Rights::WRITE | object::Rights::DUP | object::Rights::CLOSE,
+        )
+        .map_err(|_| "bind stderr failed")?;
+
+    task::spawn_user_process(
+        task::PersonalityId(loaded.personality_id),
+        loaded.user_pml4,
+        loaded.entry_ip,
+        loaded.initial_rsp,
+        loaded.user_gs_base,
+        loaded.brk_start,
+        table,
+    )
+    .map_err(|_| "spawn_user_process failed")
+}
+
+#[alloc_error_handler]
+fn alloc_error(layout: Layout) -> ! {
+    drivers::serial::panic_print(core::format_args!(
+        "[ALLOC-ERROR] allocation failed: size={} align={}\n",
+        layout.size(),
+        layout.align()
+    ));
+    qemu::exit(qemu::QemuExitCode::Failure);
+    arch::halt_loop();
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    drivers::serial::panic_print(core::format_args!("[PANIC] {info}\n"));
+    qemu::exit(qemu::QemuExitCode::Failure);
+    arch::halt_loop();
+}

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "kernel",
+    "subsystems/linux",
+    "subsystems/windows",
+    "subsystems/macos",
+]
+default-members = ["kernel"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

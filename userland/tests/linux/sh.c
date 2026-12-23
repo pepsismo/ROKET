@@ -1,0 +1,777 @@
+#include <stdint.h>
+#include <stddef.h>
+
+static inline long syscall3(long nr, long a0, long a1, long a2) {
+    long ret;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static inline long syscall6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    long ret;
+    register long r10 __asm__("r10") = a3;
+    register long r8  __asm__("r8")  = a4;
+    register long r9  __asm__("r9")  = a5;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static __attribute__((noreturn)) void sys_exit(int code) {
+    syscall3(231, code, 0, 0);
+    __builtin_unreachable();
+}
+
+static size_t s_len(const char *s) {
+    size_t n = 0;
+    while (s[n] != '\0') n++;
+    return n;
+}
+
+static char to_lower(char c) {
+    if (c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
+    return c;
+}
+
+static int s_eq(const char *a, const char *b) {
+    size_t i = 0;
+    while (a[i] && b[i]) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return a[i] == b[i];
+}
+
+static int s_ieq(const char *a, const char *b) {
+    size_t i = 0;
+    while (a[i] && b[i]) {
+        if (to_lower(a[i]) != to_lower(b[i])) return 0;
+        i++;
+    }
+    return a[i] == b[i];
+}
+
+static void puts_raw(const char *s) {
+    syscall3(1, 1, (long)(uintptr_t)s, (long)s_len(s));
+}
+
+static void normalize_path(const char *in, char *out, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 1 < cap; i++) {
+        char c = in[i];
+        if (c == '\\') c = '/';
+        out[j++] = c;
+    }
+    out[j] = '\0';
+}
+
+static int cmd_cd(const char *raw_path) {
+    char path[128];
+    normalize_path(raw_path, path, sizeof(path));
+    long rc = syscall3(80, (long)(uintptr_t)path, 0, 0);
+    if (rc < 0) {
+        puts_raw("cd: no such directory: ");
+        puts_raw(path);
+        puts_raw("\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int cmd_uname(void) {
+    char uts[390];
+    if (syscall3(63, (long)(uintptr_t)uts, 0, 0) != 0) return -1;
+    puts_raw(uts);
+    puts_raw(" ");
+    puts_raw(uts + 65);
+    puts_raw(" ");
+    puts_raw(uts + 130);
+    puts_raw(" ");
+    puts_raw(uts + 260);
+    puts_raw("\n");
+    return 0;
+}
+
+static int cmd_pwd(void) {
+    char buf[64];
+    if (syscall3(79, (long)(uintptr_t)buf, sizeof(buf), 0) < 2) return -1;
+    puts_raw(buf);
+    puts_raw("\n");
+    return 0;
+}
+
+static int cmd_ls(const char *raw_path, int win_style) {
+    char path[128];
+    normalize_path(raw_path, path, sizeof(path));
+    long fd = syscall6(257, -100, (long)(uintptr_t)path, 0x10000, 0, 0, 0);
+    if (fd < 0) {
+        puts_raw(win_style ? "File Not Found\n" : "ls: cannot open directory\n");
+        return -1;
+    }
+    if (win_style) {
+        puts_raw(" Directory of ");
+        puts_raw(path);
+        puts_raw("\n\n");
+    }
+    uint8_t buf[512];
+    int count = 0;
+    for (;;) {
+        long n = syscall3(217, fd, (long)(uintptr_t)buf, sizeof(buf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos + 19 < n) {
+            uint16_t reclen = *(uint16_t *)(buf + pos + 16);
+            uint8_t dtype = buf[pos + 18];
+            const char *name = (const char *)(buf + pos + 19);
+            if (reclen < 20) break;
+            if (win_style) {
+                puts_raw(dtype == 4 ? "  <DIR>          " : "                 ");
+                puts_raw(name);
+                puts_raw("\n");
+            } else {
+                puts_raw("  ");
+                puts_raw(name);
+                if (dtype == 4) puts_raw("/");
+                puts_raw("\n");
+            }
+            count++;
+            pos += reclen;
+        }
+    }
+    syscall3(3, fd, 0, 0);
+    return count >= 0 ? 0 : -1;
+}
+
+static int cmd_cat(const char *raw_path) {
+    char path[128];
+    normalize_path(raw_path, path, sizeof(path));
+    long fd = syscall6(257, -100, (long)(uintptr_t)path, 0, 0, 0, 0);
+    if (fd < 0) {
+        puts_raw("cat: file not found: ");
+        puts_raw(path);
+        puts_raw("\n");
+        return -1;
+    }
+    char buf[256];
+    for (;;) {
+        long n = syscall3(0, fd, (long)(uintptr_t)buf, sizeof(buf));
+        if (n <= 0) break;
+        syscall3(1, 1, (long)(uintptr_t)buf, n);
+    }
+    syscall3(3, fd, 0, 0);
+    return 0;
+}
+
+static int cmd_touch(const char *raw_path) {
+    char path[128];
+    normalize_path(raw_path, path, sizeof(path));
+    // O_WRONLY | O_CREAT = 1 | 0x40
+    long fd = syscall6(257, -100, (long)(uintptr_t)path, 0x41, 0644, 0, 0);
+    if (fd < 0) {
+        puts_raw("touch: failed to create ");
+        puts_raw(path);
+        puts_raw(" (use 8.3 name)\n");
+        return -1;
+    }
+    syscall3(3, fd, 0, 0);
+    return 0;
+}
+
+static int cmd_mkdir(const char *raw_path) {
+    char path[128];
+    normalize_path(raw_path, path, sizeof(path));
+    long rc = syscall3(258, -100, (long)(uintptr_t)path, 0755);
+    if (rc < 0) {
+        puts_raw("mkdir: failed for ");
+        puts_raw(path);
+        puts_raw("\n");
+        return -1;
+    }
+    return 0;
+}
+
+static void put_uint(unsigned long v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    while (v > 0 && n < 23) {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    char out[24];
+    int j = 0;
+    while (n > 0) out[j++] = tmp[--n];
+    out[j] = '\0';
+    puts_raw(out);
+}
+
+static void put_ip(const uint8_t *ip) {
+    for (int i = 0; i < 4; i++) {
+        if (i) puts_raw(".");
+        put_uint(ip[i]);
+    }
+}
+
+static int parse_ip(const char *s, uint8_t *out) {
+    for (int i = 0; i < 4; i++) {
+        if (*s < '0' || *s > '9') return -1;
+        unsigned v = 0;
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10 + (unsigned)(*s - '0');
+            if (v > 255) return -1;
+            s++;
+        }
+        out[i] = (uint8_t)v;
+        if (i < 3) {
+            if (*s != '.') return -1;
+            s++;
+        }
+    }
+    return *s == '\0' ? 0 : -1;
+}
+
+static void make_sockaddr(uint8_t *sa, const uint8_t *ip, uint16_t port) {
+    for (int i = 0; i < 16; i++) sa[i] = 0;
+    sa[0] = 2; // AF_INET (little-endian u16)
+    sa[2] = (uint8_t)(port >> 8);
+    sa[3] = (uint8_t)(port & 0xFF);
+    for (int i = 0; i < 4; i++) sa[4 + i] = ip[i];
+}
+
+static int cmd_ping(const char *host) {
+    uint8_t ip[4];
+    if (parse_ip(host, ip) != 0) {
+        puts_raw("ping: usage: ping <a.b.c.d>\n");
+        return -1;
+    }
+    // socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
+    long fd = syscall3(41, 2, 2, 1);
+    if (fd < 0) {
+        puts_raw("ping: no network (socket failed)\n");
+        return -1;
+    }
+    uint8_t sa[16];
+    make_sockaddr(sa, ip, 0);
+    puts_raw("PING ");
+    put_ip(ip);
+    puts_raw("\n");
+    int replies = 0;
+    for (int seq = 1; seq <= 3; seq++) {
+        uint8_t pkt[24];
+        for (int i = 0; i < 24; i++) pkt[i] = (uint8_t)('a' + (i % 16));
+        pkt[0] = 8; // echo request
+        pkt[1] = 0;
+        pkt[2] = 0;
+        pkt[3] = 0;
+        pkt[4] = 0;
+        pkt[5] = 0;
+        pkt[6] = (uint8_t)(seq >> 8);
+        pkt[7] = (uint8_t)(seq & 0xFF);
+        if (syscall6(44, fd, (long)(uintptr_t)pkt, sizeof(pkt), 0, (long)(uintptr_t)sa, 16) < 0) {
+            puts_raw("ping: sendto failed\n");
+            break;
+        }
+        uint8_t rx[64];
+        uint8_t from[16];
+        uint32_t alen = 16;
+        long n = syscall6(45, fd, (long)(uintptr_t)rx, sizeof(rx), 0, (long)(uintptr_t)from, (long)(uintptr_t)&alen);
+        if (n >= 8 && rx[0] == 0) {
+            puts_raw("Reply from ");
+            put_ip(from + 4);
+            puts_raw(": icmp_seq=");
+            put_uint((unsigned long)((rx[6] << 8) | rx[7]));
+            puts_raw(" bytes=");
+            put_uint((unsigned long)n);
+            puts_raw("\n");
+            replies++;
+        } else {
+            puts_raw("Request timeout for icmp_seq ");
+            put_uint((unsigned long)seq);
+            puts_raw("\n");
+        }
+    }
+    syscall3(3, fd, 0, 0);
+    put_uint((unsigned long)replies);
+    puts_raw("/3 replies\n");
+    return replies > 0 ? 0 : -1;
+}
+
+static int cmd_http(const char *host, const char *path_arg) {
+    uint8_t ip[4];
+    if (parse_ip(host, ip) != 0) {
+        puts_raw("http: usage: http <a.b.c.d> [path]\n");
+        return -1;
+    }
+    const char *path = (path_arg && path_arg[0]) ? path_arg : "/";
+    // socket(AF_INET=2, SOCK_STREAM=1, IPPROTO_TCP=6)
+    long fd = syscall3(41, 2, 1, 6);
+    if (fd < 0) {
+        puts_raw("http: socket failed\n");
+        return -1;
+    }
+    uint8_t sa[16];
+    make_sockaddr(sa, ip, 80);
+    if (syscall3(42, fd, (long)(uintptr_t)sa, 16) != 0) {
+        puts_raw("http: connect failed\n");
+        syscall3(3, fd, 0, 0);
+        return -1;
+    }
+    syscall3(1, fd, (long)(uintptr_t)"GET ", 4);
+    syscall3(1, fd, (long)(uintptr_t)path, (long)s_len(path));
+    syscall3(1, fd, (long)(uintptr_t)" HTTP/1.0\r\nHost: ", 17);
+    syscall3(1, fd, (long)(uintptr_t)host, (long)s_len(host));
+    syscall3(1, fd, (long)(uintptr_t)"\r\n\r\n", 4);
+
+    char buf[256];
+    long total = 0;
+    for (int iter = 0; iter < 16; iter++) {
+        long n = syscall3(0, fd, (long)(uintptr_t)buf, sizeof(buf));
+        if (n <= 0) break;
+        syscall3(1, 1, (long)(uintptr_t)buf, n);
+        total += n;
+    }
+    syscall3(3, fd, 0, 0);
+    return total > 0 ? 0 : -1;
+}
+
+static int cmd_nslookup(const char *name, const char *server) {
+    uint8_t srv[4] = {10, 0, 2, 3};
+    if (server && parse_ip(server, srv) != 0) {
+        puts_raw("nslookup: bad server address\n");
+        return -1;
+    }
+    uint8_t q[128];
+    size_t n = 0;
+    q[n++] = 0x52; q[n++] = 0x4B; // id
+    q[n++] = 0x01; q[n++] = 0x00; // RD
+    q[n++] = 0x00; q[n++] = 0x01; // QDCOUNT
+    for (int i = 0; i < 6; i++) q[n++] = 0;
+    size_t label_pos = n++;
+    uint8_t label_len = 0;
+    for (size_t i = 0; name[i]; i++) {
+        if (n + 8 >= sizeof(q)) return -1;
+        if (name[i] == '.') {
+            q[label_pos] = label_len;
+            label_pos = n++;
+            label_len = 0;
+        } else {
+            q[n++] = (uint8_t)name[i];
+            label_len++;
+        }
+    }
+    q[label_pos] = label_len;
+    q[n++] = 0;
+    q[n++] = 0; q[n++] = 1; // QTYPE A
+    q[n++] = 0; q[n++] = 1; // QCLASS IN
+
+    long fd = syscall3(41, 2, 2, 0); // UDP
+    if (fd < 0) {
+        puts_raw("nslookup: no network\n");
+        return -1;
+    }
+    uint8_t sa[16];
+    make_sockaddr(sa, srv, 53);
+    if (syscall6(44, fd, (long)(uintptr_t)q, (long)n, 0, (long)(uintptr_t)sa, 16) < 0) {
+        puts_raw("nslookup: sendto failed\n");
+        syscall3(3, fd, 0, 0);
+        return -1;
+    }
+    uint8_t r[512];
+    long rn = syscall6(45, fd, (long)(uintptr_t)r, sizeof(r), 0, 0, 0);
+    syscall3(3, fd, 0, 0);
+    if (rn < 12) {
+        puts_raw("nslookup: timeout (no resolver reply)\n");
+        return -1;
+    }
+    unsigned rcode = r[3] & 0x0F;
+    unsigned ancount = (unsigned)((r[6] << 8) | r[7]);
+    puts_raw("Server: ");
+    put_ip(srv);
+    puts_raw("\nName:   ");
+    puts_raw(name);
+    puts_raw("\n");
+    if (rcode != 0 || ancount == 0) {
+        puts_raw("** no address (rcode=");
+        put_uint(rcode);
+        puts_raw(")\n");
+        return -1;
+    }
+    // Skip question section.
+    size_t p = 12;
+    while (p < (size_t)rn && r[p] != 0) p += (size_t)r[p] + 1;
+    p += 5;
+    for (unsigned a = 0; a < ancount && p + 12 <= (size_t)rn; a++) {
+        // Name: pointer (2 bytes) or labels.
+        if ((r[p] & 0xC0) == 0xC0) p += 2;
+        else { while (p < (size_t)rn && r[p] != 0) p += (size_t)r[p] + 1; p++; }
+        if (p + 10 > (size_t)rn) break;
+        unsigned type = (unsigned)((r[p] << 8) | r[p + 1]);
+        unsigned rdlen = (unsigned)((r[p + 8] << 8) | r[p + 9]);
+        p += 10;
+        if (type == 1 && rdlen == 4 && p + 4 <= (size_t)rn) {
+            puts_raw("Address: ");
+            put_ip(r + p);
+            puts_raw("\n");
+            return 0;
+        }
+        p += rdlen;
+    }
+    puts_raw("** no A record\n");
+    return -1;
+}
+
+static int cmd_rm(const char *raw_path, int is_dir) {
+    char path[128];
+    normalize_path(raw_path, path, sizeof(path));
+    long flags = is_dir ? 0x200 : 0; // AT_REMOVEDIR = 0x200
+    long rc = syscall3(263, -100, (long)(uintptr_t)path, flags);
+    if (rc < 0) {
+        puts_raw(is_dir ? "rmdir: failed for " : "rm: failed for ");
+        puts_raw(path);
+        puts_raw("\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int cmd_cp(const char *raw_src, const char *raw_dst) {
+    char src[128], dst[128];
+    normalize_path(raw_src, src, sizeof(src));
+    normalize_path(raw_dst, dst, sizeof(dst));
+    long sfd = syscall6(257, -100, (long)(uintptr_t)src, 0, 0, 0, 0);
+    if (sfd < 0) {
+        puts_raw("cp: cannot open source ");
+        puts_raw(src);
+        puts_raw("\n");
+        return -1;
+    }
+    // O_WRONLY | O_CREAT | O_TRUNC = 1 | 0x40 | 0x200 = 0x241
+    long dfd = syscall6(257, -100, (long)(uintptr_t)dst, 0x241, 0644, 0, 0);
+    if (dfd < 0) {
+        syscall3(3, sfd, 0, 0);
+        puts_raw("cp: cannot create destination ");
+        puts_raw(dst);
+        puts_raw("\n");
+        return -1;
+    }
+    char buf[256];
+    int status = 0;
+    for (;;) {
+        long n = syscall3(0, sfd, (long)(uintptr_t)buf, sizeof(buf));
+        if (n < 0) {
+            status = -1;
+            break;
+        }
+        if (n == 0) break;
+        if (syscall3(1, dfd, (long)(uintptr_t)buf, n) != n) {
+            status = -1;
+            break;
+        }
+    }
+    syscall3(3, sfd, 0, 0);
+    syscall3(3, dfd, 0, 0);
+    return status;
+}
+
+static int cmd_echo(int argc, char **argv) {
+    // Support simple output redirection: `echo hello world > /NOTE.TXT`
+    int redir_idx = -1;
+    for (int i = 1; i < argc; i++) {
+        if (s_eq(argv[i], ">") && i + 1 < argc) {
+            redir_idx = i;
+            break;
+        }
+    }
+    long out_fd = 1;
+    int end_idx = argc;
+    if (redir_idx > 0) {
+        char path[128];
+        normalize_path(argv[redir_idx + 1], path, sizeof(path));
+        out_fd = syscall6(257, -100, (long)(uintptr_t)path, 0x241, 0644, 0, 0);
+        if (out_fd < 0) {
+            puts_raw("echo: cannot open ");
+            puts_raw(path);
+            puts_raw("\n");
+            return -1;
+        }
+        end_idx = redir_idx;
+    }
+    for (int i = 1; i < end_idx; i++) {
+        if (i > 1) syscall3(1, out_fd, (long)(uintptr_t)" ", 1);
+        syscall3(1, out_fd, (long)(uintptr_t)argv[i], (long)s_len(argv[i]));
+    }
+    syscall3(1, out_fd, (long)(uintptr_t)"\n", 1);
+    if (out_fd != 1) {
+        syscall3(3, out_fd, 0, 0);
+    }
+    return 0;
+}
+
+static int cmd_exec(char **argv) {
+    char path[128];
+    normalize_path(argv[0], path, sizeof(path));
+    char *saved = argv[0];
+    argv[0] = path;
+
+    long pid = syscall3(57, 0, 0, 0);
+    if (pid < 0) {
+        argv[0] = saved;
+        return -1;
+    }
+    if (pid == 0) {
+        syscall3(59, (long)(uintptr_t)path, (long)(uintptr_t)argv, 0);
+        puts_raw("sh: exec failed: ");
+        puts_raw(path);
+        puts_raw("\n");
+        sys_exit(127);
+    }
+    argv[0] = saved;
+    int32_t wstatus = -1;
+    long w = syscall6(61, pid, (long)(uintptr_t)&wstatus, 0, 0, 0, 0);
+    if (w != pid) return -1;
+    return (wstatus >> 8) & 0xFF;
+}
+
+static int run_line(char *line) {
+    char *argv[16];
+    int argc = 0;
+    char *p = line;
+    while (*p && argc < 15) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+        if (*p) *p++ = '\0';
+    }
+    argv[argc] = NULL;
+    if (argc == 0) return 0;
+
+    if (s_ieq(argv[0], "help") || s_eq(argv[0], "?")) {
+        puts_raw("Linux / Windows commands (FAT32 persistent):\n");
+        puts_raw("  ls [dir]  | dir [dir]      List directory (default: current)\n");
+        puts_raw("  cd <dir>  | pwd            Change or show current directory\n");
+        puts_raw("  cat <f>   | type <f>       Print file contents\n");
+        puts_raw("  touch <f>                  Create empty file (8.3 name)\n");
+        puts_raw("  mkdir <d> | md <d>         Create directory (8.3 name)\n");
+        puts_raw("  rm <f>    | del <f>        Delete file\n");
+        puts_raw("  rmdir <d> | rd <d>         Remove empty directory\n");
+        puts_raw("  cp <a> <b>| copy <a> <b>   Copy file\n");
+        puts_raw("  echo <txt> [> <file>]      Print or write to file\n");
+        puts_raw("  ping <ip>                  ICMP echo (Linux ping socket)\n");
+        puts_raw("  http <ip> [path]           HTTP/1.0 GET over TCP port 80\n");
+        puts_raw("  nslookup <name> [server]   DNS A query over UDP (default 10.0.2.3)\n");
+        puts_raw("  uname|ver, pwd|cd, clear|cls, exit|quit\n");
+        puts_raw("Apps: fb_demo.elf, win_gfx.exe, win_net.exe, mac_app.macho\n");
+        return 0;
+    }
+    if (s_ieq(argv[0], "uname") || s_ieq(argv[0], "ver")) return cmd_uname();
+    if (s_ieq(argv[0], "pwd")) return cmd_pwd();
+    if (s_ieq(argv[0], "cd")) return argc > 1 ? cmd_cd(argv[1]) : cmd_pwd();
+    if (s_ieq(argv[0], "ls")) return cmd_ls(argc > 1 ? argv[1] : ".", 0);
+    if (s_ieq(argv[0], "dir")) return cmd_ls(argc > 1 ? argv[1] : ".", 1);
+    if (s_ieq(argv[0], "cat") || s_ieq(argv[0], "type")) {
+        if (argc < 2) {
+            puts_raw("usage: cat/type <file>\n");
+            return -1;
+        }
+        return cmd_cat(argv[1]);
+    }
+    if (s_ieq(argv[0], "touch")) {
+        if (argc < 2) {
+            puts_raw("usage: touch <file>\n");
+            return -1;
+        }
+        return cmd_touch(argv[1]);
+    }
+    if (s_ieq(argv[0], "mkdir") || s_ieq(argv[0], "md")) {
+        if (argc < 2) {
+            puts_raw("usage: mkdir/md <dir>\n");
+            return -1;
+        }
+        return cmd_mkdir(argv[1]);
+    }
+    if (s_ieq(argv[0], "rm") || s_ieq(argv[0], "del")) {
+        if (argc < 2) {
+            puts_raw("usage: rm/del <file>\n");
+            return -1;
+        }
+        return cmd_rm(argv[1], 0);
+    }
+    if (s_ieq(argv[0], "rmdir") || s_ieq(argv[0], "rd")) {
+        if (argc < 2) {
+            puts_raw("usage: rmdir/rd <dir>\n");
+            return -1;
+        }
+        return cmd_rm(argv[1], 1);
+    }
+    if (s_ieq(argv[0], "cp") || s_ieq(argv[0], "copy")) {
+        if (argc < 3) {
+            puts_raw("usage: cp/copy <src> <dst>\n");
+            return -1;
+        }
+        return cmd_cp(argv[1], argv[2]);
+    }
+    if (s_ieq(argv[0], "echo")) return cmd_echo(argc, argv);
+    if (s_ieq(argv[0], "ping")) {
+        if (argc < 2) {
+            puts_raw("usage: ping <a.b.c.d>\n");
+            return -1;
+        }
+        return cmd_ping(argv[1]);
+    }
+    if (s_ieq(argv[0], "http")) {
+        if (argc < 2) {
+            puts_raw("usage: http <a.b.c.d> [path]\n");
+            return -1;
+        }
+        return cmd_http(argv[1], argc > 2 ? argv[2] : "/");
+    }
+    if (s_ieq(argv[0], "nslookup")) {
+        if (argc < 2) {
+            puts_raw("usage: nslookup <name> [server]\n");
+            return -1;
+        }
+        return cmd_nslookup(argv[1], argc > 2 ? argv[2] : NULL);
+    }
+    if (s_ieq(argv[0], "clear") || s_ieq(argv[0], "cls")) {
+        char ff = 0x0C;
+        syscall3(1, 1, (long)(uintptr_t)&ff, 1);
+        return 0;
+    }
+    if (s_ieq(argv[0], "exit") || s_ieq(argv[0], "quit")) sys_exit(0);
+    if (argv[0][0] == '/' || argv[0][0] == '\\') return cmd_exec(argv);
+
+    // Allow launching binaries in /boot/ by bare filename (e.g. `win32_app.exe`, `hello.elf`, `hello_mac.macho`).
+    size_t cmd_len = s_len(argv[0]);
+    if ((cmd_len > 4 && (s_ieq(argv[0] + cmd_len - 4, ".exe") || s_ieq(argv[0] + cmd_len - 4, ".elf")))
+        || (cmd_len > 6 && s_ieq(argv[0] + cmd_len - 6, ".macho"))) {
+        char full[128];
+        const char *prefix = "/boot/";
+        size_t j = 0;
+        for (size_t i = 0; prefix[i]; i++) full[j++] = prefix[i];
+        for (size_t i = 0; argv[0][i] && j + 1 < sizeof(full); i++) full[j++] = argv[0][i];
+        full[j] = '\0';
+        char *orig = argv[0];
+        argv[0] = full;
+        int rc = cmd_exec(argv);
+        argv[0] = orig;
+        return rc;
+    }
+
+    puts_raw("sh: unknown command: ");
+    puts_raw(argv[0]);
+    puts_raw(" (type 'help')\n");
+    return -1;
+}
+
+__attribute__((used)) static void sh_main(uint64_t *initial_sp) {
+    uint64_t argc = initial_sp[0];
+    char **argv = (char **)(initial_sp + 1);
+
+    if (argc >= 2 && s_eq(argv[1], "--test")) {
+        char l1[] = "uname";
+        char l2[] = "cd /boot";
+        char l3[] = "ls";
+        char l4[] = "dir";
+        char l5[] = "cd limine";
+        char l6[] = "type limine.conf";
+        char l7[] = "cd /";
+        char l8[] = "mkdir ROKETDIR";
+        char l9[] = "cd ROKETDIR";
+        char l10[] = "echo hello-fat32 > TEST.TXT";
+        char l11[] = "cp TEST.TXT COPY.TXT";
+        char l12[] = "cat COPY.TXT";
+        char l13[] = "rm TEST.TXT";
+        char l14[] = "del COPY.TXT";
+        char l15[] = "cd ..";
+        char l16[] = "rmdir ROKETDIR";
+        char l17[] = "/boot/win32_app.exe";
+        char l18[] = "/boot/fb_demo.elf";
+        char l19[] = "/boot/win_gfx.exe";
+        char l20[] = "ping 10.0.2.2";
+        char l21[] = "/boot/win_net.exe";
+        char l22[] = "/boot/mac_app.macho";
+        char l23[] = "http 10.0.2.100 /";
+        char l24[] = "/boot/dyn_app.elf";
+        char l25[] = "/boot/net_opts.elf";
+        if (run_line(l1) != 0) sys_exit(1);
+        if (run_line(l2) != 0) sys_exit(2);
+        if (run_line(l3) != 0) sys_exit(3);
+        if (run_line(l4) != 0) sys_exit(4);
+        if (run_line(l5) != 0) sys_exit(5);
+        if (run_line(l6) != 0) sys_exit(6);
+        if (run_line(l7) != 0) sys_exit(7);
+        if (run_line(l8) != 0) sys_exit(8);
+        if (run_line(l9) != 0) sys_exit(9);
+        if (run_line(l10) != 0) sys_exit(10);
+        if (run_line(l11) != 0) sys_exit(11);
+        if (run_line(l12) != 0) sys_exit(12);
+        if (run_line(l13) != 0) sys_exit(13);
+        if (run_line(l14) != 0) sys_exit(14);
+        if (run_line(l15) != 0) sys_exit(15);
+        if (run_line(l16) != 0) sys_exit(16);
+        if (run_line(l17) != 0) sys_exit(17);
+        if (run_line(l18) != 0) sys_exit(18);
+        if (run_line(l19) != 0) sys_exit(19);
+        if (run_line(l20) != 0) sys_exit(20);
+        if (run_line(l21) != 0) sys_exit(21);
+        if (run_line(l22) != 0) sys_exit(22);
+        if (run_line(l23) != 0) sys_exit(23);
+        if (run_line(l24) != 0) sys_exit(24);
+        if (run_line(l25) != 0) sys_exit(25);
+        puts_raw("[TEST:roket-sh] PASS (uname+cd+ls+dir+type+fat32-rw+gfx+ping+tcp-http+ws2+mac-c+dyn-so+net-opts+exec-win32)\n");
+        sys_exit(0);
+    }
+
+    puts_raw("Welcome to roket hybrid shell (Linux ELF64 + Windows PE32+ + macOS Mach-O)\n");
+    puts_raw("Try: cd /boot, ls, dir, cd limine, cat limine.conf, cd .., help\n\n");
+    char line[128];
+    char cwd[128];
+    for (;;) {
+        if (syscall3(79, (long)(uintptr_t)cwd, sizeof(cwd), 0) > 1) {
+            puts_raw("roket:");
+            puts_raw(cwd);
+            puts_raw("> ");
+        } else {
+            puts_raw("roket> ");
+        }
+        size_t pos = 0;
+        while (pos + 1 < sizeof(line)) {
+            char ch = 0;
+            long n = syscall3(0, 0, (long)(uintptr_t)&ch, 1);
+            if (n <= 0) break;
+            if (ch == '\n' || ch == '\r') break;
+            if (ch == '\b' || ch == 127) {
+                if (pos > 0) {
+                    pos--;
+                    char bs = 0x08;
+                    syscall3(1, 1, (long)(uintptr_t)&bs, 1);
+                }
+                continue;
+            }
+            if (ch >= 0x20 && ch <= 0x7E) {
+                line[pos++] = ch;
+            }
+        }
+        line[pos] = '\0';
+        run_line(line);
+    }
+}
+
+__attribute__((naked)) void _start(void) {
+    __asm__ volatile (
+        "movq %rsp, %rdi\n\t"
+        "andq $-16, %rsp\n\t"
+        "call sh_main\n\t"
+        "ud2\n\t"
+    );
+}

@@ -1,0 +1,17 @@
+[package]
+name = "roket-kernel"
+version = "0.1.0"
+edition = "2024"
+description = "ABI-agnostic bare-metal x86_64 kernel for roket"
+
+[[bin]]
+name = "roket-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+limine = "0.6.5"
+roket-linux = { path = "../subsystems/linux" }
+roket-windows = { path = "../subsystems/windows" }
+roket-macos = { path = "../subsystems/macos" }

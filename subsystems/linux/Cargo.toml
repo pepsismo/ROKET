@@ -1,0 +1,8 @@
+[package]
+name = "roket-linux"
+version = "0.1.0"
+edition = "2024"
+description = "Linux x86_64 ABI personality (ELF64 loader and syscalls) for roket"
+
+[lib]
+path = "src/lib.rs"

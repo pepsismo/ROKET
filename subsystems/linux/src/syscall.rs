@@ -1,0 +1,1572 @@
+use core::mem::{offset_of, size_of};
+
+use crate::errno::{
+    EACCES, EBADF, EFAULT, EINVAL, ENOSYS, ENOTTY, ERANGE, ESPIPE, ESRCH, to_neg_errno,
+};
+use crate::{HandleKind, HostError, MapPerms, OpenFlags, SeekWhence, SocketKind, SyscallHost};
+
+const SYS_READ: u64 = 0;
+const SYS_WRITE: u64 = 1;
+const SYS_CLOSE: u64 = 3;
+const SYS_STAT: u64 = 4;
+const SYS_FSTAT: u64 = 5;
+const SYS_LSTAT: u64 = 6;
+const SYS_POLL: u64 = 7;
+const SYS_LSEEK: u64 = 8;
+const SYS_MMAP: u64 = 9;
+const SYS_MPROTECT: u64 = 10;
+const SYS_MUNMAP: u64 = 11;
+const SYS_BRK: u64 = 12;
+const SYS_RT_SIGACTION: u64 = 13;
+const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_IOCTL: u64 = 16;
+const SYS_WRITEV: u64 = 20;
+const SYS_ACCESS: u64 = 21;
+const SYS_DUP2: u64 = 33;
+const SYS_NANOSLEEP: u64 = 35;
+const SYS_GETPID: u64 = 39;
+const SYS_SOCKET: u64 = 41;
+const SYS_CONNECT: u64 = 42;
+const SYS_SENDTO: u64 = 44;
+const SYS_RECVFROM: u64 = 45;
+const SYS_SHUTDOWN: u64 = 48;
+const SYS_BIND: u64 = 49;
+const SYS_GETSOCKNAME: u64 = 51;
+const SYS_GETPEERNAME: u64 = 52;
+const SYS_FORK: u64 = 57;
+const SYS_EXECVE: u64 = 59;
+const SYS_EXIT: u64 = 60;
+const SYS_WAIT4: u64 = 61;
+const SYS_KILL: u64 = 62;
+const SYS_UNAME: u64 = 63;
+const SYS_GETCWD: u64 = 79;
+const SYS_CHDIR: u64 = 80;
+const SYS_ARCH_PRCTL: u64 = 158;
+const SYS_GETTID: u64 = 186;
+const SYS_GETDENTS64: u64 = 217;
+const SYS_SET_TID_ADDRESS: u64 = 218;
+const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_CLOCK_NANOSLEEP: u64 = 230;
+const SYS_EXIT_GROUP: u64 = 231;
+const SYS_TGKILL: u64 = 234;
+const SYS_OPENAT: u64 = 257;
+const SYS_MKDIRAT: u64 = 258;
+const SYS_NEWFSTATAT: u64 = 262;
+const SYS_UNLINKAT: u64 = 263;
+const SYS_FACCESSAT: u64 = 269;
+const SYS_PPOLL: u64 = 271;
+const SYS_SET_ROBUST_LIST: u64 = 273;
+const SYS_PIPE2: u64 = 293;
+const SYS_PRLIMIT64: u64 = 302;
+const SYS_GETRANDOM: u64 = 318;
+const SYS_RSEQ: u64 = 334;
+
+const AT_REMOVEDIR: u64 = 0x200;
+const AT_EMPTY_PATH: u64 = 0x1000;
+
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+const SEEK_END: u64 = 2;
+
+const CLOCK_REALTIME: u64 = 0;
+const CLOCK_MONOTONIC: u64 = 1;
+
+const S_IFREG: u32 = 0o100644;
+const S_IFDIR: u32 = 0o040755;
+const S_IFCHR: u32 = 0o020666;
+const S_IFIFO: u32 = 0o010666;
+const S_IFSOCK: u32 = 0o140666;
+
+const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
+const POLLNVAL: i16 = 0x0020;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const _: () = assert!(size_of::<PollFd>() == 8);
+
+/// Linux x86_64 `struct stat` (`arch/x86/include/uapi/asm/stat.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Stat64 {
+    st_dev: u64,
+    st_ino: u64,
+    st_nlink: u64,
+    st_mode: u32,
+    st_uid: u32,
+    st_gid: u32,
+    __pad0: u32,
+    st_rdev: u64,
+    st_size: i64,
+    st_blksize: i64,
+    st_blocks: i64,
+    st_atime: u64,
+    st_atime_nsec: u64,
+    st_mtime: u64,
+    st_mtime_nsec: u64,
+    st_ctime: u64,
+    st_ctime_nsec: u64,
+    __unused: [i64; 3],
+}
+
+/// Linux `struct new_utsname` (`include/uapi/linux/utsname.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NewUtsname {
+    sysname: [u8; 65],
+    nodename: [u8; 65],
+    release: [u8; 65],
+    version: [u8; 65],
+    machine: [u8; 65],
+    domainname: [u8; 65],
+}
+
+/// Linux `struct timespec` (64-bit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Timespec64 {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+const _: () = assert!(size_of::<Stat64>() == 144);
+const _: () = assert!(offset_of!(Stat64, st_mode) == 24);
+const _: () = assert!(offset_of!(Stat64, st_size) == 48);
+const _: () = assert!(size_of::<NewUtsname>() == 390);
+const _: () = assert!(size_of::<Timespec64>() == 16);
+
+const AT_FDCWD: i32 = -100;
+const O_ACCMODE: u64 = 0x3;
+const O_RDONLY: u64 = 0;
+const O_WRONLY: u64 = 1;
+const O_RDWR: u64 = 2;
+const O_CREAT: u64 = 0x40;
+const O_TRUNC: u64 = 0x200;
+const O_DIRECTORY: u64 = 0x10000;
+const MAX_PATH_LEN: usize = 256;
+
+const DT_DIR: u8 = 4;
+const DT_REG: u8 = 8;
+
+const UIO_MAXIOV: usize = 1024;
+
+/// Linux `struct iovec` (`include/uapi/linux/uio.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IoVec {
+    iov_base: u64,
+    iov_len: u64,
+}
+
+const _: () = assert!(size_of::<IoVec>() == 16);
+const _: () = assert!(offset_of!(IoVec, iov_base) == 0);
+const _: () = assert!(offset_of!(IoVec, iov_len) == 8);
+
+const PROT_READ: u64 = 0x1;
+const PROT_WRITE: u64 = 0x2;
+const PROT_EXEC: u64 = 0x4;
+
+const MAP_PRIVATE: u64 = 0x02;
+const MAP_FIXED: u64 = 0x10;
+const MAP_ANONYMOUS: u64 = 0x20;
+
+const ARCH_SET_FS: u64 = 0x1002;
+const ARCH_GET_FS: u64 = 0x1003;
+
+const PAGE_SIZE: usize = 4096;
+const IO_CHUNK_SIZE: usize = 256;
+
+fn parse_fd(fd_raw: u64) -> Option<u32> {
+    let fd = u32::try_from(fd_raw).ok()?;
+    if (fd as i32) < 0 { None } else { Some(fd) }
+}
+
+fn sys_read(ops: &dyn SyscallHost, fd_raw: u64, user_buf: u64, count_raw: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let Ok(count) = usize::try_from(count_raw) else {
+        return -EINVAL;
+    };
+    if count == 0 {
+        return match ops.read_handle(fd, &mut []) {
+            Ok(_) => 0,
+            Err(err) => to_neg_errno(err),
+        };
+    }
+
+    let mut total_read: usize = 0;
+    let mut chunk = [0u8; IO_CHUNK_SIZE];
+
+    while total_read < count {
+        let step = (count - total_read).min(IO_CHUNK_SIZE);
+        match ops.read_handle(fd, &mut chunk[..step]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(dst_addr) = user_buf.checked_add(total_read as u64) else {
+                    return -EFAULT;
+                };
+                if let Err(err) = ops.copy_to_user(dst_addr, &chunk[..n]) {
+                    return if total_read > 0 {
+                        total_read as i64
+                    } else {
+                        to_neg_errno(err)
+                    };
+                }
+                total_read = total_read.saturating_add(n);
+                if n < step {
+                    break;
+                }
+            }
+            Err(err) => {
+                return if total_read > 0 {
+                    total_read as i64
+                } else {
+                    to_neg_errno(err)
+                };
+            }
+        }
+    }
+
+    total_read as i64
+}
+
+fn sys_write(ops: &dyn SyscallHost, fd_raw: u64, user_buf: u64, count_raw: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+
+    let Ok(count) = usize::try_from(count_raw) else {
+        return to_neg_errno(HostError::InvalidArgument);
+    };
+
+    if count == 0 {
+        return match ops.write_handle(fd, &[]) {
+            Ok(_) => 0,
+            Err(err) => to_neg_errno(err),
+        };
+    }
+
+    let mut total_written: usize = 0;
+    let mut chunk = [0u8; IO_CHUNK_SIZE];
+
+    while total_written < count {
+        let step = (count - total_written).min(IO_CHUNK_SIZE);
+        let Some(src_addr) = user_buf.checked_add(total_written as u64) else {
+            return -EFAULT;
+        };
+
+        if let Err(err) = ops.copy_from_user(&mut chunk[..step], src_addr) {
+            return if total_written > 0 {
+                total_written as i64
+            } else {
+                to_neg_errno(err)
+            };
+        }
+
+        match ops.write_handle(fd, &chunk[..step]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_written = total_written.saturating_add(n);
+                if n < step {
+                    break;
+                }
+            }
+            Err(err) => {
+                return if total_written > 0 {
+                    total_written as i64
+                } else {
+                    to_neg_errno(err)
+                };
+            }
+        }
+    }
+
+    total_written as i64
+}
+
+fn sys_writev(ops: &dyn SyscallHost, fd_raw: u64, iov_ptr: u64, iovcnt_raw: u64) -> i64 {
+    let Some(_fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let iovcnt = match usize::try_from(iovcnt_raw) {
+        Ok(n) if n <= UIO_MAXIOV => n,
+        _ => return -EINVAL,
+    };
+    if iovcnt == 0 {
+        return sys_write(ops, fd_raw, 0, 0);
+    }
+
+    let mut total: i64 = 0;
+    let mut raw = [0u8; size_of::<IoVec>()];
+
+    for i in 0..iovcnt {
+        let Some(entry_off) = (i as u64).checked_mul(size_of::<IoVec>() as u64) else {
+            return -EFAULT;
+        };
+        let Some(entry_addr) = iov_ptr.checked_add(entry_off) else {
+            return -EFAULT;
+        };
+        if let Err(err) = ops.copy_from_user(&mut raw, entry_addr) {
+            return if total > 0 { total } else { to_neg_errno(err) };
+        }
+        let iov_base = u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let iov_len = u64::from_le_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]);
+        if iov_len == 0 {
+            continue;
+        }
+        let written = sys_write(ops, fd_raw, iov_base, iov_len);
+        if written < 0 {
+            return if total > 0 { total } else { written };
+        }
+        total = total.saturating_add(written);
+        if (written as u64) < iov_len {
+            break;
+        }
+    }
+
+    total
+}
+
+fn sys_close(ops: &dyn SyscallHost, fd_raw: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    match ops.close_handle(fd) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_mmap(ops: &dyn SyscallHost, addr: u64, length: u64, prot: u64, flags: u64) -> i64 {
+    if length == 0 {
+        return -EINVAL;
+    }
+    if (flags & MAP_ANONYMOUS) == 0 || (flags & MAP_PRIVATE) == 0 {
+        return -ENOSYS;
+    }
+
+    let write = (prot & PROT_WRITE) != 0;
+    let exec = (prot & PROT_EXEC) != 0;
+    if write && exec {
+        return -EACCES;
+    }
+
+    let Some(aligned_len_u64) = length
+        .checked_add((PAGE_SIZE - 1) as u64)
+        .map(|v| v & !((PAGE_SIZE - 1) as u64))
+    else {
+        return -EINVAL;
+    };
+    let Ok(aligned_len) = usize::try_from(aligned_len_u64) else {
+        return -EINVAL;
+    };
+
+    let fixed = (flags & MAP_FIXED) != 0;
+    let hint = if addr == 0 { None } else { Some(addr) };
+    let perms = MapPerms {
+        read: (prot & PROT_READ) != 0,
+        write,
+        exec,
+    };
+
+    match ops.map_anonymous(hint, aligned_len, perms, fixed) {
+        Ok(mapped_addr) => mapped_addr as i64,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_munmap(ops: &dyn SyscallHost, addr: u64, length: u64) -> i64 {
+    if length == 0 || (addr & ((PAGE_SIZE - 1) as u64)) != 0 {
+        return -EINVAL;
+    }
+    let Some(aligned_len_u64) = length
+        .checked_add((PAGE_SIZE - 1) as u64)
+        .map(|v| v & !((PAGE_SIZE - 1) as u64))
+    else {
+        return -EINVAL;
+    };
+    let Ok(aligned_len) = usize::try_from(aligned_len_u64) else {
+        return -EINVAL;
+    };
+    match ops.unmap_memory(addr, aligned_len) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_arch_prctl(ops: &dyn SyscallHost, code: u64, addr: u64) -> i64 {
+    match code {
+        ARCH_SET_FS => match ops.set_tls_base(addr) {
+            Ok(()) => 0,
+            Err(err) => to_neg_errno(err),
+        },
+        ARCH_GET_FS => {
+            let fs = ops.get_tls_base().to_le_bytes();
+            match ops.copy_to_user(addr, &fs) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        _ => -EINVAL,
+    }
+}
+
+fn sys_openat(ops: &dyn SyscallHost, dirfd_raw: u64, path_ptr: u64, flags: u64) -> i64 {
+    let acc = flags & O_ACCMODE;
+    let (read, write) = match acc {
+        O_RDONLY => (true, false),
+        O_WRONLY => (false, true),
+        O_RDWR => (true, true),
+        _ => return -EINVAL,
+    };
+
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let len = match copy_user_cstr(ops, path_ptr, &mut buf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => return -EINVAL,
+        Err(e) => return e,
+    };
+
+    let Ok(path) = core::str::from_utf8(&buf[..len]) else {
+        return -EINVAL;
+    };
+
+    let dirfd = dirfd_raw as i32;
+    if !path.starts_with('/') && dirfd != AT_FDCWD {
+        return -EBADF;
+    }
+
+    let open_flags = OpenFlags {
+        read,
+        write,
+        create: (flags & O_CREAT) != 0,
+        truncate: (flags & O_TRUNC) != 0,
+        directory: (flags & O_DIRECTORY) != 0,
+    };
+
+    match ops.open_file(path, open_flags) {
+        Ok(fd) => i64::from(fd),
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_mkdirat(ops: &dyn SyscallHost, dirfd_raw: u64, path_ptr: u64) -> i64 {
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let len = match copy_user_cstr(ops, path_ptr, &mut buf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => return -EINVAL,
+        Err(e) => return e,
+    };
+    let Ok(path) = core::str::from_utf8(&buf[..len]) else {
+        return -EINVAL;
+    };
+    let dirfd = dirfd_raw as i32;
+    if !path.starts_with('/') && dirfd != AT_FDCWD {
+        return -EBADF;
+    }
+    match ops.create_dir(path) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_unlinkat(ops: &dyn SyscallHost, dirfd_raw: u64, path_ptr: u64, flags: u64) -> i64 {
+    if (flags & !AT_REMOVEDIR) != 0 {
+        return -EINVAL;
+    }
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let len = match copy_user_cstr(ops, path_ptr, &mut buf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => return -EINVAL,
+        Err(e) => return e,
+    };
+    let Ok(path) = core::str::from_utf8(&buf[..len]) else {
+        return -EINVAL;
+    };
+    let dirfd = dirfd_raw as i32;
+    if !path.starts_with('/') && dirfd != AT_FDCWD {
+        return -EBADF;
+    }
+    match ops.remove_path(path) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn write_uts_field(dst: &mut [u8; 65], s: &[u8]) {
+    let n = s.len().min(64);
+    dst[..n].copy_from_slice(&s[..n]);
+}
+
+fn sys_fstat(ops: &dyn SyscallHost, fd_raw: u64, stat_ptr: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let meta = match ops.stat_handle(fd) {
+        Ok(m) => m,
+        Err(err) => return to_neg_errno(err),
+    };
+    let mode = match meta.kind {
+        HandleKind::File => S_IFREG,
+        HandleKind::Directory => S_IFDIR,
+        HandleKind::Console => S_IFCHR,
+        HandleKind::Pipe => S_IFIFO,
+        HandleKind::Socket => S_IFSOCK,
+        HandleKind::Other => S_IFREG,
+    };
+    let st = Stat64 {
+        st_dev: 1,
+        st_ino: u64::from(fd) + 1,
+        st_nlink: 1,
+        st_mode: mode,
+        st_uid: 0,
+        st_gid: 0,
+        __pad0: 0,
+        st_rdev: 0,
+        st_size: meta.size as i64,
+        st_blksize: 4096,
+        st_blocks: ((meta.size + 511) / 512) as i64,
+        st_atime: 0,
+        st_atime_nsec: 0,
+        st_mtime: 0,
+        st_mtime_nsec: 0,
+        st_ctime: 0,
+        st_ctime_nsec: 0,
+        __unused: [0; 3],
+    };
+    // SAFETY: `Stat64` is `#[repr(C)]` with all fields initialized (including padding).
+    let bytes = unsafe {
+        core::slice::from_raw_parts((&st as *const Stat64) as *const u8, size_of::<Stat64>())
+    };
+    match ops.copy_to_user(stat_ptr, bytes) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_lseek(ops: &dyn SyscallHost, fd_raw: u64, offset_raw: u64, whence_raw: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let offset = offset_raw as i64;
+    let whence = match whence_raw {
+        SEEK_SET => {
+            if offset < 0 {
+                return -EINVAL;
+            }
+            SeekWhence::Start(offset as u64)
+        }
+        SEEK_CUR => SeekWhence::Current(offset),
+        SEEK_END => SeekWhence::End(offset),
+        _ => return -EINVAL,
+    };
+    match ops.seek_handle(fd, whence) {
+        Ok(pos) => pos as i64,
+        Err(HostError::NotSupported) => -ESPIPE,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_dup2(ops: &dyn SyscallHost, old_raw: u64, new_raw: u64) -> i64 {
+    let Some(old_fd) = parse_fd(old_raw) else {
+        return -EBADF;
+    };
+    let Some(new_fd) = parse_fd(new_raw) else {
+        return -EBADF;
+    };
+    match ops.dup_handle_to(old_fd, new_fd) {
+        Ok(()) => i64::from(new_fd),
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_uname(ops: &dyn SyscallHost, buf_ptr: u64) -> i64 {
+    let mut uts = NewUtsname {
+        sysname: [0; 65],
+        nodename: [0; 65],
+        release: [0; 65],
+        version: [0; 65],
+        machine: [0; 65],
+        domainname: [0; 65],
+    };
+    write_uts_field(&mut uts.sysname, b"Linux");
+    write_uts_field(&mut uts.nodename, b"roket");
+    write_uts_field(&mut uts.release, b"6.6.0-roket");
+    write_uts_field(&mut uts.version, b"#1 SMP");
+    write_uts_field(&mut uts.machine, b"x86_64");
+    write_uts_field(&mut uts.domainname, b"(none)");
+    // SAFETY: `NewUtsname` is `#[repr(C)]` byte arrays with zero uninitialized padding.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&uts as *const NewUtsname) as *const u8,
+            size_of::<NewUtsname>(),
+        )
+    };
+    match ops.copy_to_user(buf_ptr, bytes) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_getcwd(ops: &dyn SyscallHost, buf_ptr: u64, size: u64) -> i64 {
+    if size < 2 {
+        return -ERANGE;
+    }
+    let mut kbuf = [0u8; MAX_PATH_LEN];
+    let len = match ops.get_cwd(&mut kbuf) {
+        Ok(n) => n,
+        Err(err) => return to_neg_errno(err),
+    };
+    let needed = len + 1;
+    if (needed as u64) > size || needed > kbuf.len() {
+        return -ERANGE;
+    }
+    kbuf[len] = 0;
+    match ops.copy_to_user(buf_ptr, &kbuf[..needed]) {
+        Ok(()) => needed as i64,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_chdir(ops: &dyn SyscallHost, path_ptr: u64) -> i64 {
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let len = match copy_user_cstr(ops, path_ptr, &mut buf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => return -EINVAL,
+        Err(e) => return e,
+    };
+    let Ok(path) = core::str::from_utf8(&buf[..len]) else {
+        return -EINVAL;
+    };
+    match ops.set_cwd(path) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_clock_gettime(ops: &dyn SyscallHost, clk_id: u64, tp_ptr: u64) -> i64 {
+    if clk_id != CLOCK_REALTIME && clk_id != CLOCK_MONOTONIC {
+        return -EINVAL;
+    }
+    let ns = ops.monotonic_ns();
+    let ts = Timespec64 {
+        tv_sec: (ns / 1_000_000_000) as i64,
+        tv_nsec: (ns % 1_000_000_000) as i64,
+    };
+    // SAFETY: `Timespec64` is `#[repr(C)]` with two initialized `i64` fields.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&ts as *const Timespec64) as *const u8,
+            size_of::<Timespec64>(),
+        )
+    };
+    match ops.copy_to_user(tp_ptr, bytes) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_pipe2(ops: &dyn SyscallHost, pipefd_ptr: u64) -> i64 {
+    let (rfd, wfd) = match ops.create_pipe() {
+        Ok(pair) => pair,
+        Err(err) => return to_neg_errno(err),
+    };
+    let mut raw = [0u8; 8];
+    raw[0..4].copy_from_slice(&(rfd as i32).to_le_bytes());
+    raw[4..8].copy_from_slice(&(wfd as i32).to_le_bytes());
+    match ops.copy_to_user(pipefd_ptr, &raw) {
+        Ok(()) => 0,
+        Err(err) => {
+            let _ = ops.close_handle(rfd);
+            let _ = ops.close_handle(wfd);
+            to_neg_errno(err)
+        }
+    }
+}
+
+fn sys_getrandom(ops: &dyn SyscallHost, buf_ptr: u64, buflen_raw: u64) -> i64 {
+    let Ok(buflen) = usize::try_from(buflen_raw) else {
+        return -EINVAL;
+    };
+    if buflen == 0 {
+        return 0;
+    }
+    let mut written = 0usize;
+    let mut chunk = [0u8; IO_CHUNK_SIZE];
+    while written < buflen {
+        let step = (buflen - written).min(IO_CHUNK_SIZE);
+        ops.fill_random(&mut chunk[..step]);
+        let Some(dst) = buf_ptr.checked_add(written as u64) else {
+            return -EFAULT;
+        };
+        if let Err(err) = ops.copy_to_user(dst, &chunk[..step]) {
+            return if written > 0 {
+                written as i64
+            } else {
+                to_neg_errno(err)
+            };
+        }
+        written += step;
+    }
+    written as i64
+}
+
+fn sys_mprotect(ops: &dyn SyscallHost, addr: u64, len: u64, prot: u64) -> i64 {
+    if (addr & ((PAGE_SIZE - 1) as u64)) != 0 {
+        return -EINVAL;
+    }
+    if len == 0 {
+        return 0;
+    }
+    let write = (prot & PROT_WRITE) != 0;
+    let exec = (prot & PROT_EXEC) != 0;
+    if write && exec {
+        return -EACCES;
+    }
+    let Some(aligned_len_u64) = len
+        .checked_add((PAGE_SIZE - 1) as u64)
+        .map(|v| v & !((PAGE_SIZE - 1) as u64))
+    else {
+        return -EINVAL;
+    };
+    let Ok(aligned_len) = usize::try_from(aligned_len_u64) else {
+        return -EINVAL;
+    };
+    let perms = MapPerms {
+        read: (prot & PROT_READ) != 0,
+        write,
+        exec,
+    };
+    match ops.protect_memory(addr, aligned_len, perms) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_fork(ops: &dyn SyscallHost) -> i64 {
+    match ops.fork_process() {
+        Ok(child_pid) => child_pid as i64,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn copy_user_cstr(ops: &dyn SyscallHost, ptr: u64, out: &mut [u8]) -> Result<usize, i64> {
+    if ptr == 0 {
+        return Err(-EFAULT);
+    }
+    let mut len = 0usize;
+    while len < out.len() {
+        let Some(addr) = ptr.checked_add(len as u64) else {
+            return Err(-EFAULT);
+        };
+        let mut byte = [0u8; 1];
+        if let Err(err) = ops.copy_from_user(&mut byte, addr) {
+            return Err(to_neg_errno(err));
+        }
+        if byte[0] == 0 {
+            return Ok(len);
+        }
+        out[len] = byte[0];
+        len += 1;
+    }
+    Err(-EINVAL)
+}
+
+fn sys_execve(ops: &dyn SyscallHost, path_ptr: u64, argv_ptr: u64) -> i64 {
+    let mut path_buf = [0u8; MAX_PATH_LEN];
+    let path_len = match copy_user_cstr(ops, path_ptr, &mut path_buf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => return -EINVAL,
+        Err(e) => return e,
+    };
+    let Ok(path) = core::str::from_utf8(&path_buf[..path_len]) else {
+        return -EINVAL;
+    };
+
+    // Copy up to 8 argv strings from user space (128 bytes each).
+    let mut arg_storage = [[0u8; 128]; 8];
+    let mut arg_lens = [0usize; 8];
+    let mut argc = 0usize;
+
+    if argv_ptr != 0 {
+        for i in 0..8usize {
+            let Some(slot_addr) = argv_ptr.checked_add((i * 8) as u64) else {
+                return -EFAULT;
+            };
+            let mut raw = [0u8; 8];
+            if let Err(err) = ops.copy_from_user(&mut raw, slot_addr) {
+                return to_neg_errno(err);
+            }
+            let str_ptr = u64::from_le_bytes(raw);
+            if str_ptr == 0 {
+                break;
+            }
+            match copy_user_cstr(ops, str_ptr, &mut arg_storage[i]) {
+                Ok(n) => {
+                    arg_lens[i] = n;
+                    argc += 1;
+                }
+                Err(e) => return e,
+            }
+        }
+    }
+
+    let mut arg_refs: [&str; 8] = [""; 8];
+    if argc == 0 {
+        arg_refs[0] = path;
+        argc = 1;
+    } else {
+        for i in 0..argc {
+            let Ok(s) = core::str::from_utf8(&arg_storage[i][..arg_lens[i]]) else {
+                return -EINVAL;
+            };
+            arg_refs[i] = s;
+        }
+    }
+
+    match ops.exec_path(path, &arg_refs[..argc]) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_wait4(ops: &dyn SyscallHost, pid_raw: u64, wstatus_ptr: u64) -> i64 {
+    let pid = pid_raw as i64;
+    if pid <= 0 {
+        return -EINVAL;
+    }
+    match ops.wait_process(pid as u64) {
+        Ok((waited_pid, exit_code)) => {
+            if wstatus_ptr != 0 {
+                let wstatus: i32 = (exit_code & 0xFF) << 8;
+                if let Err(err) = ops.copy_to_user(wstatus_ptr, &wstatus.to_le_bytes()) {
+                    return to_neg_errno(err);
+                }
+            }
+            waited_pid as i64
+        }
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+const FBIOGET_VSCREENINFO: u64 = 0x4600;
+
+const AF_INET: u64 = 2;
+const SOCK_TYPE_MASK: u64 = 0xF;
+const SOCK_STREAM: u64 = 1;
+const SOCK_DGRAM: u64 = 2;
+const IPPROTO_ICMP: u64 = 1;
+const IPPROTO_TCP: u64 = 6;
+const IPPROTO_UDP: u64 = 17;
+const SOCKADDR_IN_LEN: usize = 16;
+const MAX_DGRAM: usize = 1500;
+const SHUT_RD: u64 = 0;
+const SHUT_WR: u64 = 1;
+const SHUT_RDWR: u64 = 2;
+
+fn read_sockaddr_in(ops: &dyn SyscallHost, addr_ptr: u64, addr_len: u64) -> Result<([u8; 4], u16), i64> {
+    if addr_ptr == 0 || (addr_len as usize) < SOCKADDR_IN_LEN {
+        return Err(-EINVAL);
+    }
+    let mut raw = [0u8; SOCKADDR_IN_LEN];
+    ops.copy_from_user(&mut raw, addr_ptr).map_err(to_neg_errno)?;
+    if u16::from_le_bytes([raw[0], raw[1]]) as u64 != AF_INET {
+        return Err(-EINVAL);
+    }
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    Ok(([raw[4], raw[5], raw[6], raw[7]], port))
+}
+
+fn sys_socket(ops: &dyn SyscallHost, domain: u64, ty: u64, proto: u64) -> i64 {
+    if domain != AF_INET {
+        return -EINVAL;
+    }
+    let kind = match (ty & SOCK_TYPE_MASK, proto) {
+        (SOCK_STREAM, 0 | IPPROTO_TCP) => SocketKind::Tcp,
+        (SOCK_DGRAM, 0 | IPPROTO_UDP) => SocketKind::Udp,
+        (SOCK_DGRAM, IPPROTO_ICMP) => SocketKind::Icmp,
+        _ => return -EINVAL,
+    };
+    match ops.socket_create(kind) {
+        Ok(fd) => i64::from(fd),
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_connect(ops: &dyn SyscallHost, fd_raw: u64, addr_ptr: u64, addr_len: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let (ip, port) = match read_sockaddr_in(ops, addr_ptr, addr_len) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match ops.socket_connect(fd, ip, port) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_bind(ops: &dyn SyscallHost, fd_raw: u64, addr_ptr: u64, addr_len: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let (_ip, port) = match read_sockaddr_in(ops, addr_ptr, addr_len) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match ops.socket_bind(fd, port) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_sendto(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    buf_ptr: u64,
+    len_raw: u64,
+    addr_ptr: u64,
+    addr_len: u64,
+) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let len = len_raw as usize;
+    if len > MAX_DGRAM {
+        return -EINVAL;
+    }
+    let (ip, port) = if addr_ptr == 0 {
+        ([0; 4], 0)
+    } else {
+        match read_sockaddr_in(ops, addr_ptr, addr_len) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    };
+    let mut kbuf = [0u8; MAX_DGRAM];
+    if len > 0 {
+        if let Err(err) = ops.copy_from_user(&mut kbuf[..len], buf_ptr) {
+            return to_neg_errno(err);
+        }
+    }
+    match ops.socket_send_to(fd, ip, port, &kbuf[..len]) {
+        Ok(n) => n as i64,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_recvfrom(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    buf_ptr: u64,
+    len_raw: u64,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let want = (len_raw as usize).min(MAX_DGRAM);
+    let mut kbuf = [0u8; MAX_DGRAM];
+    let (n, ip, port) = match ops.socket_recv_from(fd, &mut kbuf[..want]) {
+        Ok(v) => v,
+        Err(err) => return to_neg_errno(err),
+    };
+    if let Err(err) = ops.copy_to_user(buf_ptr, &kbuf[..n]) {
+        return to_neg_errno(err);
+    }
+    if addr_ptr != 0 {
+        let mut sa = [0u8; SOCKADDR_IN_LEN];
+        sa[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        sa[2..4].copy_from_slice(&port.to_be_bytes());
+        sa[4..8].copy_from_slice(&ip);
+        if let Err(err) = ops.copy_to_user(addr_ptr, &sa) {
+            return to_neg_errno(err);
+        }
+        if addrlen_ptr != 0 {
+            if let Err(err) = ops.copy_to_user(addrlen_ptr, &(SOCKADDR_IN_LEN as u32).to_le_bytes()) {
+                return to_neg_errno(err);
+            }
+        }
+    }
+    n as i64
+}
+
+fn write_sockaddr_in(
+    ops: &dyn SyscallHost,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+    ip: [u8; 4],
+    port: u16,
+) -> i64 {
+    if addr_ptr == 0 {
+        return -EINVAL;
+    }
+    if addrlen_ptr != 0 {
+        let mut raw_len = [0u8; 4];
+        if let Err(err) = ops.copy_from_user(&mut raw_len, addrlen_ptr) {
+            return to_neg_errno(err);
+        }
+        if u32::from_le_bytes(raw_len) < SOCKADDR_IN_LEN as u32 {
+            return -EINVAL;
+        }
+    }
+    let mut sa = [0u8; SOCKADDR_IN_LEN];
+    sa[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    sa[2..4].copy_from_slice(&port.to_be_bytes());
+    sa[4..8].copy_from_slice(&ip);
+    if let Err(err) = ops.copy_to_user(addr_ptr, &sa) {
+        return to_neg_errno(err);
+    }
+    if addrlen_ptr != 0 {
+        if let Err(err) = ops.copy_to_user(addrlen_ptr, &(SOCKADDR_IN_LEN as u32).to_le_bytes()) {
+            return to_neg_errno(err);
+        }
+    }
+    0
+}
+
+fn sys_getsockname(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let (ip, port) = match ops.socket_local_addr(fd) {
+        Ok(v) => v,
+        Err(err) => return to_neg_errno(err),
+    };
+    write_sockaddr_in(ops, addr_ptr, addrlen_ptr, ip, port)
+}
+
+fn sys_getpeername(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let (ip, port) = match ops.socket_peer_addr(fd) {
+        Ok(v) => v,
+        Err(err) => return to_neg_errno(err),
+    };
+    write_sockaddr_in(ops, addr_ptr, addrlen_ptr, ip, port)
+}
+
+fn sys_shutdown(ops: &dyn SyscallHost, fd_raw: u64, how: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let how = match how {
+        SHUT_RD => 0,
+        SHUT_WR => 1,
+        SHUT_RDWR => 2,
+        _ => return -EINVAL,
+    };
+    match ops.socket_shutdown(fd, how) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_ioctl(ops: &dyn SyscallHost, fd_raw: u64, req: u64, arg_ptr: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    if ops.stat_handle(fd).is_err() {
+        return -EBADF;
+    }
+    if req == FBIOGET_VSCREENINFO {
+        let Some((w, h)) = ops.display_info() else {
+            return -ENOTTY;
+        };
+        let mut vinfo = [0u8; 160];
+        vinfo[0..4].copy_from_slice(&w.to_le_bytes()); // xres
+        vinfo[4..8].copy_from_slice(&h.to_le_bytes()); // yres
+        vinfo[8..12].copy_from_slice(&w.to_le_bytes()); // xres_virtual
+        vinfo[12..16].copy_from_slice(&h.to_le_bytes()); // yres_virtual
+        vinfo[24..28].copy_from_slice(&32u32.to_le_bytes()); // bits_per_pixel
+        return match ops.copy_to_user(arg_ptr, &vinfo) {
+            Ok(()) => 0,
+            Err(err) => to_neg_errno(err),
+        };
+    }
+    -ENOTTY
+}
+
+fn sys_newfstatat(
+    ops: &dyn SyscallHost,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    stat_ptr: u64,
+    flags: u64,
+) -> i64 {
+    let mut path_buf = [0u8; MAX_PATH_LEN];
+    let len = match copy_user_cstr(ops, path_ptr, &mut path_buf) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if len == 0 && (flags & AT_EMPTY_PATH) != 0 {
+        return sys_fstat(ops, dirfd_raw, stat_ptr);
+    }
+    let Ok(path) = core::str::from_utf8(&path_buf[..len]) else {
+        return -EINVAL;
+    };
+    let dirfd = dirfd_raw as i32;
+    if !path.starts_with('/') && dirfd != AT_FDCWD {
+        return -EBADF;
+    }
+    let fd = match ops.open_file(
+        path,
+        OpenFlags {
+            read: true,
+            write: false,
+            create: false,
+            truncate: false,
+            directory: false,
+        },
+    ) {
+        Ok(f) => f,
+        Err(err) => return to_neg_errno(err),
+    };
+    let res = sys_fstat(ops, u64::from(fd), stat_ptr);
+    let _ = ops.close_handle(fd);
+    res
+}
+
+fn sys_set_robust_list(len: u64) -> i64 {
+    if len != 24 {
+        return -EINVAL;
+    }
+    0
+}
+
+fn sys_prlimit64(ops: &dyn SyscallHost, resource: u64, old_limit_ptr: u64) -> i64 {
+    if old_limit_ptr != 0 {
+        // RLIMIT_NOFILE (7) => 256, others => 8 MiB / 64 MiB
+        let (cur, max): (u64, u64) = if resource == 7 {
+            (256, 256)
+        } else {
+            (8 * 1024 * 1024, 64 * 1024 * 1024)
+        };
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&cur.to_le_bytes());
+        raw[8..16].copy_from_slice(&max.to_le_bytes());
+        if let Err(err) = ops.copy_to_user(old_limit_ptr, &raw) {
+            return to_neg_errno(err);
+        }
+    }
+    0
+}
+
+fn sys_getdents64(ops: &dyn SyscallHost, fd_raw: u64, dirp: u64, count_raw: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let Ok(count) = usize::try_from(count_raw) else {
+        return -EINVAL;
+    };
+    if count < 24 || dirp == 0 {
+        return -EINVAL;
+    }
+
+    let mut written = 0usize;
+    let mut name_buf = [0u8; 256];
+    let mut idx: u64 = 1;
+
+    while written + 24 <= count {
+        let entry = match ops.next_dir_entry(fd, &mut name_buf) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(err) => {
+                return if written > 0 {
+                    written as i64
+                } else {
+                    to_neg_errno(err)
+                };
+            }
+        };
+        let (name_len, is_dir) = entry;
+        let reclen = (19 + name_len + 1 + 7) & !7;
+        if written + reclen > count {
+            break;
+        }
+
+        let mut rec = [0u8; 288];
+        if reclen > rec.len() {
+            break;
+        }
+        rec[0..8].copy_from_slice(&idx.to_le_bytes()); // d_ino
+        rec[8..16].copy_from_slice(&(idx as i64).to_le_bytes()); // d_off
+        rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes()); // d_reclen
+        rec[18] = if is_dir { DT_DIR } else { DT_REG }; // d_type
+        rec[19..19 + name_len].copy_from_slice(&name_buf[..name_len]);
+        rec[19 + name_len] = 0;
+
+        let Some(dst) = dirp.checked_add(written as u64) else {
+            return -EFAULT;
+        };
+        if let Err(err) = ops.copy_to_user(dst, &rec[..reclen]) {
+            return if written > 0 {
+                written as i64
+            } else {
+                to_neg_errno(err)
+            };
+        }
+        written += reclen;
+        idx += 1;
+    }
+
+    written as i64
+}
+
+fn sys_faccessat(ops: &dyn SyscallHost, dirfd_raw: u64, path_ptr: u64, mode: u64) -> i64 {
+    if (mode & !0x7) != 0 {
+        return -EINVAL;
+    }
+    let mut path_buf = [0u8; MAX_PATH_LEN];
+    let len = match copy_user_cstr(ops, path_ptr, &mut path_buf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => return -EINVAL,
+        Err(e) => return e,
+    };
+    let Ok(path) = core::str::from_utf8(&path_buf[..len]) else {
+        return -EINVAL;
+    };
+    let dirfd = dirfd_raw as i32;
+    if !path.starts_with('/') && dirfd != AT_FDCWD {
+        return -EBADF;
+    }
+    match ops.open_file(
+        path,
+        OpenFlags {
+            read: true,
+            write: false,
+            create: false,
+            truncate: false,
+            directory: false,
+        },
+    ) {
+        Ok(fd) => {
+            let _ = ops.close_handle(fd);
+            0
+        }
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn read_timespec_ns(ops: &dyn SyscallHost, ts_ptr: u64) -> Result<u64, i64> {
+    if ts_ptr == 0 {
+        return Err(-EFAULT);
+    }
+    let mut raw = [0u8; 16];
+    ops.copy_from_user(&mut raw, ts_ptr).map_err(to_neg_errno)?;
+    let sec = i64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let nsec = i64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(-EINVAL);
+    }
+    Ok((sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64))
+}
+
+fn sys_nanosleep(ops: &dyn SyscallHost, req_ptr: u64, rem_ptr: u64) -> i64 {
+    let ns = match read_timespec_ns(ops, req_ptr) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    ops.sleep_ns(ns);
+    if rem_ptr != 0 {
+        let _ = ops.copy_to_user(rem_ptr, &[0u8; 16]);
+    }
+    0
+}
+
+fn sys_clock_nanosleep(
+    ops: &dyn SyscallHost,
+    clk_id: u64,
+    flags: u64,
+    req_ptr: u64,
+    rem_ptr: u64,
+) -> i64 {
+    if clk_id != CLOCK_REALTIME && clk_id != CLOCK_MONOTONIC {
+        return -EINVAL;
+    }
+    let req_ns = match read_timespec_ns(ops, req_ptr) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    // TIMER_ABSTIME = 1
+    let sleep_dur = if flags == 1 {
+        req_ns.saturating_sub(ops.monotonic_ns())
+    } else if flags == 0 {
+        req_ns
+    } else {
+        return -EINVAL;
+    };
+    ops.sleep_ns(sleep_dur);
+    if rem_ptr != 0 && flags == 0 {
+        let _ = ops.copy_to_user(rem_ptr, &[0u8; 16]);
+    }
+    0
+}
+
+fn do_poll(ops: &dyn SyscallHost, ufds_ptr: u64, nfds_raw: u64, timeout_ns: Option<u64>) -> i64 {
+    let Ok(nfds) = usize::try_from(nfds_raw) else {
+        return -EINVAL;
+    };
+    if nfds > 64 {
+        return -EINVAL;
+    }
+    if nfds > 0 && ufds_ptr == 0 {
+        return -EFAULT;
+    }
+    let mut fds = [PollFd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; 64];
+    for (i, slot) in fds.iter_mut().take(nfds).enumerate() {
+        let mut raw = [0u8; 8];
+        if let Err(e) = ops.copy_from_user(&mut raw, ufds_ptr + (i * 8) as u64) {
+            return to_neg_errno(e);
+        }
+        *slot = PollFd {
+            fd: i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            events: i16::from_le_bytes([raw[4], raw[5]]),
+            revents: 0,
+        };
+    }
+
+    let deadline = timeout_ns.map(|d| ops.monotonic_ns().saturating_add(d));
+    loop {
+        let mut ready_count = 0i64;
+        for slot in fds.iter_mut().take(nfds) {
+            slot.revents = 0;
+            if slot.fd < 0 {
+                continue;
+            }
+            match ops.poll_handle(slot.fd as u32) {
+                Ok((r, w)) => {
+                    if r && (slot.events & POLLIN) != 0 {
+                        slot.revents |= POLLIN;
+                    }
+                    if w && (slot.events & POLLOUT) != 0 {
+                        slot.revents |= POLLOUT;
+                    }
+                }
+                Err(_) => {
+                    slot.revents = POLLNVAL;
+                }
+            }
+            if slot.revents != 0 {
+                ready_count += 1;
+            }
+        }
+
+        if ready_count > 0 {
+            for (i, slot) in fds.iter().take(nfds).enumerate() {
+                let mut raw = [0u8; 8];
+                raw[0..4].copy_from_slice(&slot.fd.to_le_bytes());
+                raw[4..6].copy_from_slice(&slot.events.to_le_bytes());
+                raw[6..8].copy_from_slice(&slot.revents.to_le_bytes());
+                if let Err(e) = ops.copy_to_user(ufds_ptr + (i * 8) as u64, &raw) {
+                    return to_neg_errno(e);
+                }
+            }
+            return ready_count;
+        }
+
+        match deadline {
+            Some(dl) if ops.monotonic_ns() >= dl => {
+                for (i, slot) in fds.iter().take(nfds).enumerate() {
+                    let mut raw = [0u8; 8];
+                    raw[0..4].copy_from_slice(&slot.fd.to_le_bytes());
+                    raw[4..6].copy_from_slice(&slot.events.to_le_bytes());
+                    raw[6..8].copy_from_slice(&0i16.to_le_bytes());
+                    if let Err(e) = ops.copy_to_user(ufds_ptr + (i * 8) as u64, &raw) {
+                        return to_neg_errno(e);
+                    }
+                }
+                return 0;
+            }
+            _ => ops.sleep_ns(10_000_000),
+        }
+    }
+}
+
+fn sys_poll(ops: &dyn SyscallHost, ufds: u64, nfds: u64, timeout_raw: u64) -> i64 {
+    let tmo_i32 = timeout_raw as i32;
+    let tmo_ns = if tmo_i32 < 0 {
+        None
+    } else {
+        Some((tmo_i32 as u64).saturating_mul(1_000_000))
+    };
+    do_poll(ops, ufds, nfds, tmo_ns)
+}
+
+fn sys_ppoll(ops: &dyn SyscallHost, ufds: u64, nfds: u64, tmo_ptr: u64) -> i64 {
+    let tmo_ns = if tmo_ptr == 0 {
+        None
+    } else {
+        match read_timespec_ns(ops, tmo_ptr) {
+            Ok(ns) => Some(ns),
+            Err(e) => return e,
+        }
+    };
+    do_poll(ops, ufds, nfds, tmo_ns)
+}
+
+fn sys_rt_sigaction(
+    ops: &dyn SyscallHost,
+    sig: u64,
+    _act_ptr: u64,
+    oact_ptr: u64,
+    sigsetsize: u64,
+) -> i64 {
+    // SIGKILL = 9, SIGSTOP = 19
+    if sigsetsize != 8 || sig == 0 || sig > 64 || sig == 9 || sig == 19 {
+        return -EINVAL;
+    }
+    if oact_ptr != 0 {
+        if let Err(e) = ops.copy_to_user(oact_ptr, &[0u8; 32]) {
+            return to_neg_errno(e);
+        }
+    }
+    0
+}
+
+fn sys_rt_sigprocmask(
+    ops: &dyn SyscallHost,
+    how: u64,
+    set_ptr: u64,
+    oldset_ptr: u64,
+    sigsetsize: u64,
+) -> i64 {
+    if sigsetsize != 8 {
+        return -EINVAL;
+    }
+    let old = ops.get_sig_mask();
+    if oldset_ptr != 0 {
+        if let Err(e) = ops.copy_to_user(oldset_ptr, &old.to_le_bytes()) {
+            return to_neg_errno(e);
+        }
+    }
+    if set_ptr != 0 {
+        let mut raw = [0u8; 8];
+        if let Err(e) = ops.copy_from_user(&mut raw, set_ptr) {
+            return to_neg_errno(e);
+        }
+        // Never block SIGKILL(9) or SIGSTOP(19)
+        let unblockable = (1u64 << 8) | (1u64 << 18);
+        let arg = u64::from_le_bytes(raw) & !unblockable;
+        let next = match how {
+            0 => old | arg,  // SIG_BLOCK
+            1 => old & !arg, // SIG_UNBLOCK
+            2 => arg,        // SIG_SETMASK
+            _ => return -EINVAL,
+        };
+        ops.set_sig_mask(next);
+    }
+    0
+}
+
+fn sys_kill(ops: &dyn SyscallHost, pid_raw: u64, sig_raw: u64) -> i64 {
+    let pid_i64 = pid_raw as i64;
+    if pid_i64 <= 0 || sig_raw > 64 {
+        return if sig_raw > 64 { -EINVAL } else { -ESRCH };
+    }
+    let target_pid = pid_i64 as u64;
+    let sig = sig_raw as u32;
+    if target_pid == ops.current_pid() && (sig == 9 || sig == 15) {
+        ops.exit_process(128 + sig as i32);
+    }
+    match ops.kill_process(target_pid, sig) {
+        Ok(()) => 0,
+        Err(HostError::NotFound) => -ESRCH,
+        Err(e) => to_neg_errno(e),
+    }
+}
+
+pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
+    match nr {
+        SYS_READ => sys_read(ops, args[0], args[1], args[2]),
+        SYS_WRITE => sys_write(ops, args[0], args[1], args[2]),
+        SYS_CLOSE => sys_close(ops, args[0]),
+        SYS_STAT | SYS_LSTAT => sys_newfstatat(ops, AT_FDCWD as i64 as u64, args[0], args[1], 0),
+        SYS_FSTAT => sys_fstat(ops, args[0], args[1]),
+        SYS_POLL => sys_poll(ops, args[0], args[1], args[2]),
+        SYS_LSEEK => sys_lseek(ops, args[0], args[1], args[2]),
+        SYS_MMAP => sys_mmap(ops, args[0], args[1], args[2], args[3]),
+        SYS_MPROTECT => sys_mprotect(ops, args[0], args[1], args[2]),
+        SYS_MUNMAP => sys_munmap(ops, args[0], args[1]),
+        SYS_BRK => ops.brk(args[0]) as i64,
+        SYS_RT_SIGACTION => sys_rt_sigaction(ops, args[0], args[1], args[2], args[3]),
+        SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(ops, args[0], args[1], args[2], args[3]),
+        SYS_IOCTL => sys_ioctl(ops, args[0], args[1], args[2]),
+        SYS_WRITEV => sys_writev(ops, args[0], args[1], args[2]),
+        SYS_ACCESS => sys_faccessat(ops, AT_FDCWD as i64 as u64, args[0], args[1]),
+        SYS_DUP2 => sys_dup2(ops, args[0], args[1]),
+        SYS_NANOSLEEP => sys_nanosleep(ops, args[0], args[1]),
+        SYS_GETPID => ops.current_pid() as i64,
+        SYS_SOCKET => sys_socket(ops, args[0], args[1], args[2]),
+        SYS_CONNECT => sys_connect(ops, args[0], args[1], args[2]),
+        SYS_BIND => sys_bind(ops, args[0], args[1], args[2]),
+        SYS_SENDTO => sys_sendto(ops, args[0], args[1], args[2], args[4], args[5]),
+        SYS_RECVFROM => sys_recvfrom(ops, args[0], args[1], args[2], args[4], args[5]),
+        SYS_GETSOCKNAME => sys_getsockname(ops, args[0], args[1], args[2]),
+        SYS_GETPEERNAME => sys_getpeername(ops, args[0], args[1], args[2]),
+        SYS_SHUTDOWN => sys_shutdown(ops, args[0], args[1]),
+        SYS_FORK => sys_fork(ops),
+        SYS_EXECVE => sys_execve(ops, args[0], args[1]),
+        SYS_WAIT4 => sys_wait4(ops, args[0], args[1]),
+        SYS_KILL => sys_kill(ops, args[0], args[1]),
+        SYS_TGKILL => sys_kill(ops, args[0], args[2]),
+        SYS_UNAME => sys_uname(ops, args[0]),
+        SYS_GETCWD => sys_getcwd(ops, args[0], args[1]),
+        SYS_CHDIR => sys_chdir(ops, args[0]),
+        SYS_ARCH_PRCTL => sys_arch_prctl(ops, args[0], args[1]),
+        SYS_GETTID | SYS_SET_TID_ADDRESS => ops.current_tid() as i64,
+        SYS_GETDENTS64 => sys_getdents64(ops, args[0], args[1], args[2]),
+        SYS_CLOCK_GETTIME => sys_clock_gettime(ops, args[0], args[1]),
+        SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(ops, args[0], args[1], args[2], args[3]),
+        SYS_OPENAT => sys_openat(ops, args[0], args[1], args[2]),
+        SYS_MKDIRAT => sys_mkdirat(ops, args[0], args[1]),
+        SYS_NEWFSTATAT => sys_newfstatat(ops, args[0], args[1], args[2], args[3]),
+        SYS_UNLINKAT => sys_unlinkat(ops, args[0], args[1], args[2]),
+        SYS_FACCESSAT => sys_faccessat(ops, args[0], args[1], args[2]),
+        SYS_PPOLL => sys_ppoll(ops, args[0], args[1], args[2]),
+        SYS_SET_ROBUST_LIST => sys_set_robust_list(args[1]),
+        SYS_PIPE2 => sys_pipe2(ops, args[0]),
+        SYS_PRLIMIT64 => sys_prlimit64(ops, args[1], args[3]),
+        SYS_GETRANDOM => sys_getrandom(ops, args[0], args[1]),
+        SYS_RSEQ => -ENOSYS,
+        SYS_EXIT | SYS_EXIT_GROUP => {
+            let status = (args[0] as i32) & 0xFF;
+            ops.exit_process(status);
+        }
+        _ => -ENOSYS,
+    }
+}

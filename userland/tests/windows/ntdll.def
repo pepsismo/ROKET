@@ -1,0 +1,8 @@
+LIBRARY ntdll.dll
+EXPORTS
+    NtReadFile
+    NtWriteFile
+    NtClose
+    NtAllocateVirtualMemory
+    NtTerminateProcess
+    NtOpenFile

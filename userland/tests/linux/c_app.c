@@ -1,0 +1,310 @@
+#include <stdint.h>
+#include <stddef.h>
+
+struct iovec {
+    const void *iov_base;
+    size_t iov_len;
+};
+
+static inline long syscall3(long nr, long a0, long a1, long a2) {
+    long ret;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static inline long syscall6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    long ret;
+    register long r10 __asm__("r10") = a3;
+    register long r8  __asm__("r8")  = a4;
+    register long r9  __asm__("r9")  = a5;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static __attribute__((noreturn)) void sys_exit_group(int code) {
+    syscall3(231, code, 0, 0);
+    __builtin_unreachable();
+}
+
+static size_t c_strlen(const char *s) {
+    size_t n = 0;
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static int run_c_tests(void) {
+    /* 1. Verify SSE2 floating-point arithmetic + XMM7 preservation across Ring 3 timer preemption */
+    volatile double a = 1.5;
+    volatile double b = 4.0;
+    volatile double c = 36.0;
+    double res = (a * b) + c;
+    if ((int)res != 42) {
+        return 1;
+    }
+
+    uint64_t xmm_in = 0x13572468ACE0BDF1ULL;
+    uint64_t xmm_out = 0;
+    __asm__ volatile (
+        "movq %1, %%xmm7\n\t"
+        "movq $40000000, %%rcx\n\t"
+        "1:\n\t"
+        "decq %%rcx\n\t"
+        "jnz 1b\n\t"
+        "movq %%xmm7, %0\n\t"
+        : "=r"(xmm_out)
+        : "r"(xmm_in)
+        : "rcx", "xmm7"
+    );
+    if (xmm_out != xmm_in) {
+        return 10;
+    }
+
+    /* 2. Allocate 4 KiB via sys_mmap(MAP_PRIVATE | MAP_ANONYMOUS), compute checksum, munmap */
+    long mapped = syscall6(9, 0, 4096, 3, 0x22, -1, 0);
+    if (mapped <= 0) {
+        return 2;
+    }
+
+    uint64_t *arr = (uint64_t *)(uintptr_t)mapped;
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < 256; i++) {
+        arr[i] = i * 3 + 1;
+    }
+    for (uint64_t i = 0; i < 256; i++) {
+        sum += arr[i];
+    }
+    /* sum_{i=0..255} (3i + 1) = 3 * (255*256/2) + 256 = 97920 + 256 = 98176 */
+    if (sum != 98176) {
+        return 3;
+    }
+
+    /* Test mprotect (10): downgrade RW page to PROT_READ (1) and read back */
+    if (syscall3(10, mapped, 4096, 1) != 0) {
+        return 24;
+    }
+    if (arr[0] != 1) {
+        return 25;
+    }
+
+    if (syscall3(11, mapped, 4096, 0) != 0) {
+        return 4;
+    }
+
+    /* 3. Open and read /boot/limine/limine.conf from shared FAT32 VFS via openat/read/close */
+    const char *cfg_path = "/boot/limine/limine.conf";
+    long fd = syscall6(257, -100, (long)(uintptr_t)cfg_path, 0, 0, 0, 0);
+    if (fd < 3) {
+        return 6;
+    }
+    char fbuf[128];
+    long nread = syscall3(0, fd, (long)(uintptr_t)fbuf, sizeof(fbuf));
+    if (nread <= 0) {
+        return 7;
+    }
+    int found_roket = 0;
+    for (long i = 0; i + 5 <= nread; i++) {
+        if (fbuf[i] == 'r' && fbuf[i + 1] == 'o' && fbuf[i + 2] == 'k'
+            && fbuf[i + 3] == 'e' && fbuf[i + 4] == 't') {
+            found_roket = 1;
+            break;
+        }
+    }
+    if (!found_roket) {
+        return 8;
+    }
+
+    /* 3b. Test fstat (5) + lseek (8) on open file descriptor */
+    uint8_t statbuf[144];
+    if (syscall3(5, fd, (long)(uintptr_t)statbuf, 0) != 0) {
+        return 11;
+    }
+    int64_t st_size = *(int64_t *)(statbuf + 48);
+    if (st_size != nread) {
+        return 12;
+    }
+    if (syscall3(8, fd, 0, 0) != 0) { /* SEEK_SET(0) */
+        return 13;
+    }
+    if (syscall3(8, fd, 0, 2) != st_size) { /* SEEK_END(0) */
+        return 14;
+    }
+    if (syscall3(3, fd, 0, 0) != 0) {
+        return 9;
+    }
+
+    /* 3c. Test uname (63), getcwd (79), clock_gettime (228), getrandom (318) */
+    char uts[390];
+    if (syscall3(63, (long)(uintptr_t)uts, 0, 0) != 0) {
+        return 15;
+    }
+    if (uts[0] != 'L' || uts[1] != 'i' || uts[2] != 'n') {
+        return 16;
+    }
+    char cwd[16];
+    if (syscall3(79, (long)(uintptr_t)cwd, sizeof(cwd), 0) < 2 || cwd[0] != '/') {
+        return 17;
+    }
+    int64_t ts[2] = { -1, -1 };
+    if (syscall3(228, 1, (long)(uintptr_t)ts, 0) != 0 || (ts[0] == 0 && ts[1] == 0)) {
+        return 18;
+    }
+    uint64_t rnd = 0;
+    if (syscall3(318, (long)(uintptr_t)&rnd, sizeof(rnd), 0) != 8 || rnd == 0) {
+        return 19;
+    }
+
+    /* 3c2. Test libc startup syscalls: ioctl (16), newfstatat (262), set_robust_list (273), prlimit64 (302) */
+    if (syscall3(16, 1, 0x5401, 0) != -25) { /* -ENOTTY */
+        return 28;
+    }
+    uint8_t st2[144];
+    if (syscall6(262, -100, (long)(uintptr_t)cfg_path, (long)(uintptr_t)st2, 0, 0, 0) != 0) {
+        return 29;
+    }
+    if (syscall3(273, 0, 24, 0) != 0) {
+        return 30;
+    }
+    uint64_t rlim[2] = { 0, 0 };
+    if (syscall6(302, 0, 7, 0, (long)(uintptr_t)rlim, 0, 0) != 0 || rlim[0] != 256) {
+        return 31;
+    }
+
+    /* 3d. Test pipe2 (293) + dup2 (33) */
+    int32_t pfds[2] = { -1, -1 };
+    if (syscall3(293, (long)(uintptr_t)pfds, 0, 0) != 0) {
+        return 20;
+    }
+    if (syscall3(33, pfds[1], 10, 0) != 10) {
+        return 21;
+    }
+    if (syscall3(1, 10, (long)(uintptr_t)"pipeok", 6) != 6) {
+        return 22;
+    }
+    char pbuf[8];
+    if (syscall3(0, pfds[0], (long)(uintptr_t)pbuf, 6) != 6 || pbuf[0] != 'p' || pbuf[5] != 'k') {
+        return 23;
+    }
+    syscall3(3, pfds[0], 0, 0);
+    syscall3(3, pfds[1], 0, 0);
+    syscall3(3, 10, 0, 0);
+
+    /* 3e. Write a shared file /tmp/shared.txt from Linux, then fork + execve Windows to read it! */
+    const char *shared_path = "/tmp/shared.txt";
+    const char *shared_msg = "from-linux-to-win";
+    long sfd = syscall6(257, -100, (long)(uintptr_t)shared_path, 0x241, 0644, 0, 0);
+    if (sfd < 3) {
+        return 32;
+    }
+    if (syscall3(1, sfd, (long)(uintptr_t)shared_msg, 17) != 17) {
+        return 33;
+    }
+    syscall3(3, sfd, 0, 0);
+
+    /* Cross-personality hybrid test: Linux fork() -> child execve("/boot/hello_win.exe", "--hybrid") -> parent wait4() */
+    long child_pid = syscall3(57, 0, 0, 0);
+    if (child_pid < 0) {
+        return 26;
+    }
+    if (child_pid == 0) {
+        const char *win_path = "/boot/hello_win.exe";
+        const char *win_argv[3] = { win_path, "--hybrid", NULL };
+        syscall3(59, (long)(uintptr_t)win_path, (long)(uintptr_t)win_argv, 0);
+        sys_exit_group(99);
+    }
+    int32_t wstatus = -1;
+    long waited = syscall6(61, child_pid, (long)(uintptr_t)&wstatus, 0, 0, 0, 0);
+    if (waited != child_pid || ((wstatus >> 8) & 0xFF) != 0) {
+        return 27;
+    }
+
+    /* 3e. Deeper POSIX syscalls: stat(4), access(21), nanosleep(35), poll(7), signals(13/14/62) */
+    uint8_t dir_st[144];
+    if (syscall3(4, (long)(uintptr_t)"/boot", (long)(uintptr_t)dir_st, 0) != 0) {
+        return 40;
+    }
+    uint32_t dir_mode = *(uint32_t *)(dir_st + 24);
+    if ((dir_mode & 0170000) != 0040000) { /* S_IFDIR */
+        return 41;
+    }
+    if (syscall3(21, (long)(uintptr_t)"/boot/limine/limine.conf", 0, 0) != 0) {
+        return 42;
+    }
+    if (syscall3(21, (long)(uintptr_t)"/boot/does_not_exist.xyz", 0, 0) >= 0) {
+        return 43;
+    }
+
+    /* nanosleep 15 ms and verify CLOCK_MONOTONIC advances */
+    int64_t ts_before[2] = {0, 0};
+    int64_t ts_after[2] = {0, 0};
+    int64_t sleep_req[2] = {0, 15000000};
+    if (syscall3(228, 1, (long)(uintptr_t)ts_before, 0) != 0) return 44;
+    if (syscall3(35, (long)(uintptr_t)sleep_req, 0, 0) != 0) return 45;
+    if (syscall3(228, 1, (long)(uintptr_t)ts_after, 0) != 0) return 46;
+    int64_t ns0 = ts_before[0] * 1000000000LL + ts_before[1];
+    int64_t ns1 = ts_after[0] * 1000000000LL + ts_after[1];
+    if (ns1 <= ns0) return 47;
+
+    /* pipe2 + poll(POLLIN|POLLOUT) */
+    int32_t pipe_fds[2] = {-1, -1};
+    if (syscall3(293, (long)(uintptr_t)pipe_fds, 0, 0) != 0) return 48;
+    struct { int32_t fd; int16_t events; int16_t revents; } poll_items[2] = {
+        { pipe_fds[0], 1, 0 }, /* POLLIN on empty read end -> not ready */
+        { pipe_fds[1], 4, 0 }, /* POLLOUT on write end -> ready */
+    };
+    if (syscall3(7, (long)(uintptr_t)poll_items, 2, 0) != 1 || poll_items[1].revents != 4) return 49;
+    if (syscall3(1, pipe_fds[1], (long)(uintptr_t)"ok", 2) != 2) return 50;
+    if (syscall3(7, (long)(uintptr_t)poll_items, 1, 0) != 1 || poll_items[0].revents != 1) return 51;
+    syscall3(3, pipe_fds[0], 0, 0);
+    syscall3(3, pipe_fds[1], 0, 0);
+
+    /* rt_sigprocmask(14), rt_sigaction(13), kill(getpid(), 0) */
+    uint64_t mask_set = (1ULL << 13); /* SIGPIPE */
+    uint64_t mask_old = 0;
+    if (syscall6(14, 0, (long)(uintptr_t)&mask_set, 0, 8, 0, 0) != 0) return 52;
+    if (syscall6(14, 0, 0, (long)(uintptr_t)&mask_old, 8, 0, 0) != 0 || mask_old != mask_set) return 53;
+    if (syscall6(13, 15, 0, 0, 8, 0, 0) != 0) return 54; /* SIGTERM query */
+    long my_pid = syscall3(39, 0, 0, 0);
+    if (syscall3(62, my_pid, 0, 0) != 0) return 55;
+
+    /* 4. Emit PASS marker using sys_writev (syscall 20) */
+    const char *p0 = "[TEST:linux-c] ";
+    const char *p1 = "PASS";
+    const char *p2 = " (gcc+sse2+fxsave+vfs+poll+nanosleep+stat+signals+fork-exec-win)\n";
+    struct iovec iov[3] = {
+        { p0, c_strlen(p0) },
+        { p1, c_strlen(p1) },
+        { p2, c_strlen(p2) },
+    };
+    long expected = (long)(iov[0].iov_len + iov[1].iov_len + iov[2].iov_len);
+    long written = syscall3(20, 1, (long)(uintptr_t)iov, 3);
+    if (written != expected) {
+        return 5;
+    }
+
+    return 0;
+}
+
+__attribute__((used)) static void c_main(void) {
+    int status = run_c_tests();
+    sys_exit_group(status);
+}
+
+__attribute__((naked)) void _start(void) {
+    __asm__ volatile (
+        "andq $-16, %rsp\n\t"
+        "call c_main\n\t"
+        "ud2\n\t"
+    );
+}
