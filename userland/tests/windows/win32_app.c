@@ -16,6 +16,27 @@ typedef const uint16_t *LPCWSTR;
 #define CREATE_ALWAYS        2U
 #define OPEN_EXISTING        3U
 #define HEAP_ZERO_MEMORY     0x00000008U
+#define FILE_ATTRIBUTE_DIRECTORY 0x00000010U
+#define FILE_ATTRIBUTE_ARCHIVE   0x00000020U
+#define INVALID_FILE_ATTRIBUTES  0xFFFFFFFFU
+
+typedef struct {
+    DWORD dwFileAttributes;
+    DWORD ftTimes[6];
+    DWORD nFileSizeHigh;
+    DWORD nFileSizeLow;
+    DWORD dwReserved0;
+    DWORD dwReserved1;
+    char  cFileName[260];
+    char  cAlternateFileName[14];
+} WIN32_FIND_DATAA;
+
+typedef struct {
+    HANDLE hProcess;
+    HANDLE hThread;
+    DWORD  dwProcessId;
+    DWORD  dwThreadId;
+} PROCESS_INFORMATION;
 
 /* Pure Win32 API imports from kernel32.dll */
 __declspec(dllimport) HANDLE GetStdHandle(DWORD nStdHandle);
@@ -55,10 +76,29 @@ __declspec(dllimport) BOOL CloseHandle(HANDLE hObject);
 __declspec(dllimport) DWORD GetCurrentDirectoryA(DWORD nBufferLength, char *lpBuffer);
 __declspec(dllimport) BOOL SetCurrentDirectoryA(LPCSTR lpPathName);
 __declspec(dllimport) BOOL CreateDirectoryA(LPCSTR lpPathName, void *lpSecurityAttributes);
+__declspec(dllimport) BOOL RemoveDirectoryA(LPCSTR lpPathName);
 __declspec(dllimport) BOOL DeleteFileA(LPCSTR lpFileName);
 __declspec(dllimport) BOOL MoveFileA(LPCSTR lpExistingFileName, LPCSTR lpNewFileName);
 __declspec(dllimport) DWORD SetFilePointer(HANDLE hFile, int32_t lDistanceToMove, int32_t *lpDistanceToMoveHigh, DWORD dwMoveMethod);
 __declspec(dllimport) BOOL SetEndOfFile(HANDLE hFile);
+__declspec(dllimport) DWORD GetEnvironmentVariableA(LPCSTR lpName, char *lpBuffer, DWORD nSize);
+__declspec(dllimport) DWORD GetFileAttributesA(LPCSTR lpFileName);
+__declspec(dllimport) HANDLE FindFirstFileA(LPCSTR lpFileName, WIN32_FIND_DATAA *lpFindFileData);
+__declspec(dllimport) BOOL FindNextFileA(HANDLE hFindFile, WIN32_FIND_DATAA *lpFindFileData);
+__declspec(dllimport) BOOL FindClose(HANDLE hFindFile);
+__declspec(dllimport) BOOL CreateProcessA(
+    LPCSTR lpApplicationName,
+    char *lpCommandLine,
+    void *lpProcessAttributes,
+    void *lpThreadAttributes,
+    BOOL bInheritHandles,
+    DWORD dwCreationFlags,
+    void *lpEnvironment,
+    LPCSTR lpCurrentDirectory,
+    void *lpStartupInfo,
+    PROCESS_INFORMATION *lpProcessInformation
+);
+__declspec(dllimport) DWORD WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds);
 __declspec(dllimport) __attribute__((noreturn)) void ExitProcess(uint32_t uExitCode);
 __declspec(dllimport) uint64_t roket_dll_mix(uint64_t a, uint64_t b);
 
@@ -172,6 +212,43 @@ __attribute__((used)) static void win32_main(void) {
     }
     CloseHandle(hCheck);
 
+    /* 3d. PEB Environment (GetEnvironmentVariableA), GetFileAttributesA, FindFirstFileA, RemoveDirectoryA, CreateProcessA! */
+    char env_val[64];
+    DWORD elen = GetEnvironmentVariableA("PROGRAMFILES", env_val, sizeof(env_val));
+    if (elen != 16 || env_val[0] != 'C' || env_val[3] != 'P' || env_val[11] != 'F') ExitProcess(34);
+    elen = GetEnvironmentVariableA("systemroot", env_val, sizeof(env_val)); /* case-insensitive! */
+    if (elen != 10 || env_val[3] != 'W') ExitProcess(35);
+
+    if (GetFileAttributesA("C:\\Program Files\\RoketDemo") != FILE_ATTRIBUTE_DIRECTORY) ExitProcess(36);
+    if (GetFileAttributesA("C:\\Program Files\\RoketDemo\\config.json") != FILE_ATTRIBUTE_ARCHIVE) ExitProcess(37);
+    if (GetFileAttributesA("C:\\Program Files\\RoketDemo\\missing.xyz") != INVALID_FILE_ATTRIBUTES) ExitProcess(38);
+
+    WIN32_FIND_DATAA ffd;
+    HANDLE hFind = FindFirstFileA("C:\\Program Files\\RoketDemo\\*", &ffd);
+    if (hFind == INVALID_HANDLE_VALUE) ExitProcess(39);
+    int saw_cfg = 0;
+    do {
+        if (ffd.cFileName[0] == 'c' && ffd.cFileName[7] == 'j' && ffd.nFileSizeLow == 19) {
+            saw_cfg = 1;
+        }
+    } while (FindNextFileA(hFind, &ffd));
+    if (!FindClose(hFind) || !saw_cfg) ExitProcess(40);
+
+    (void)RemoveDirectoryA("C:\\Temp\\WinEmptyDir");
+    if (!CreateDirectoryA("C:\\Temp\\WinEmptyDir", NULL)) ExitProcess(41);
+    if (!RemoveDirectoryA("C:\\Temp\\WinEmptyDir")) ExitProcess(42);
+
+    /* Launch a Linux ELF64 child process ("Z:\bin\hello.elf") from Windows CreateProcessA + WaitForSingleObject! */
+    char child_cmd[] = "Z:\\bin\\hello.elf";
+    uint8_t dummy_si[104] = {0};
+    PROCESS_INFORMATION pi = {0, 0, 0, 0};
+    if (!CreateProcessA(NULL, child_cmd, NULL, NULL, 0, 0, NULL, "C:\\Temp", dummy_si, &pi)
+        || pi.hProcess == NULL || pi.dwProcessId == 0) {
+        ExitProcess(43);
+    }
+    if (WaitForSingleObject(pi.hProcess, 0xFFFFFFFFU) != 0) ExitProcess(44);
+    if (!CloseHandle(pi.hProcess) || !CloseHandle(pi.hThread)) ExitProcess(45);
+
     if (!HeapFree(hHeap, 0, buf)) ExitProcess(10);
 
     /* 4. GetTickCount64 + Sleep(12) */
@@ -183,7 +260,7 @@ __attribute__((used)) static void win32_main(void) {
     /* 5. Call real external PE32+ roket_ext.dll loaded dynamically from FAT32! */
     if (roket_dll_mix(10, 32) != 1039ULL) ExitProcess(13);
 
-    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll C:+Z:+LFN+MoveFileA+SetEndOfFile+DLL)\n";
+    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll Env+FindFirstFile+CreateProcess-ELF+LFN+DLL)\n";
     DWORD len = c_strlen(msg);
     DWORD written = 0;
     if (!WriteFile(hOut, msg, len, &written, NULL) || written != len) {

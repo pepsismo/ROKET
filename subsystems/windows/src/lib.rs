@@ -97,8 +97,16 @@ pub trait SyscallHost {
     fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), HostError>;
     fn open_file(&self, path: &str, create: bool, truncate: bool, writable: bool)
         -> Result<u32, HostError>;
+    fn open_dir(&self, path: &str) -> Result<u32, HostError>;
+    fn next_dir_entry(
+        &self,
+        handle: u32,
+        name_buf: &mut [u8],
+    ) -> Result<Option<(usize, bool)>, HostError>;
+    fn stat_path(&self, path: &str) -> Option<(bool, u64)>;
     fn create_dir(&self, path: &str) -> Result<(), HostError>;
     fn remove_path(&self, path: &str) -> Result<(), HostError>;
+    fn remove_dir(&self, path: &str) -> Result<(), HostError>;
     fn rename_path(&self, old_path: &str, new_path: &str, replace: bool) -> Result<(), HostError>;
     fn get_cwd(&self, buf: &mut [u8]) -> Result<usize, HostError>;
     fn set_cwd(&self, path: &str) -> Result<(), HostError>;
@@ -106,7 +114,15 @@ pub trait SyscallHost {
     fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, HostError>;
     fn seek_handle(&self, handle: u32, whence: SeekWhence) -> Result<u64, HostError>;
     fn truncate_handle(&self, handle: u32, new_len: u64) -> Result<(), HostError>;
+    fn dup_handle(&self, handle: u32) -> Result<u32, HostError>;
     fn close_handle(&self, handle: u32) -> Result<(), HostError>;
+    fn spawn_process(
+        &self,
+        path: &str,
+        argv: &[&str],
+        cwd: Option<&str>,
+    ) -> Result<(u64, u32), HostError>;
+    fn wait_process_handle(&self, handle: u32) -> Result<i32, HostError>;
     fn reserve_memory(&self, hint: Option<u64>, len: usize, perms: MapPerms) -> Result<u64, HostError>;
     fn commit_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
     fn free_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
@@ -196,6 +212,7 @@ pub fn init_runtime_blocks(
     pid: u64,
     tid: u64,
     command_line: &str,
+    extra_env: &[&str],
 ) -> Result<(), HostError> {
     teb::init_teb_peb(
         peb_page,
@@ -208,6 +225,7 @@ pub fn init_runtime_blocks(
         pid,
         tid,
         command_line,
+        extra_env,
     )
 }
 

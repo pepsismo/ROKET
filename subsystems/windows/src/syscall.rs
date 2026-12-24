@@ -41,8 +41,50 @@ const SSN_K32_MOVE_FILE_A: u64 = 0x1039;
 const SSN_K32_SET_FILE_POINTER: u64 = 0x103A;
 const SSN_K32_SET_END_OF_FILE: u64 = 0x103B;
 const SSN_K32_DELETE_FILE_A: u64 = 0x103C;
+const SSN_K32_GET_ENV_VAR_A: u64 = 0x103D;
+const SSN_K32_GET_FILE_ATTR_A: u64 = 0x103E;
+const SSN_K32_REMOVE_DIR_A: u64 = 0x103F;
+const SSN_K32_FIND_FIRST_FILE_A: u64 = 0x1040;
+const SSN_K32_FIND_NEXT_FILE_A: u64 = 0x1041;
+const SSN_K32_FIND_CLOSE: u64 = 0x1042;
+const SSN_K32_WAIT_FOR_SINGLE_OBJECT: u64 = 0x1043;
+const SSN_K32_CREATE_PROCESS_A: u64 = 0x1044;
 
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
+const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+const PEB_USER_VADDR: u64 = 0x0000_7FFF_E000_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Win32FindDataA {
+    dw_file_attributes: u32,
+    ft_times: [u32; 6],
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    dw_reserved0: u32,
+    dw_reserved1: u32,
+    c_file_name: [u8; 260],
+    c_alternate_file_name: [u8; 14],
+    _pad: [u8; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessInformation64 {
+    h_process: u64,
+    h_thread: u64,
+    dw_process_id: u32,
+    dw_thread_id: u32,
+}
+
+const _: () = assert!(size_of::<Win32FindDataA>() == 320);
+const _: () = assert!(offset_of!(Win32FindDataA, n_file_size_low) == 32);
+const _: () = assert!(offset_of!(Win32FindDataA, c_file_name) == 44);
+const _: () = assert!(offset_of!(Win32FindDataA, c_alternate_file_name) == 304);
+const _: () = assert!(size_of::<ProcessInformation64>() == 24);
+const _: () = assert!(offset_of!(ProcessInformation64, dw_process_id) == 16);
 
 const HEAP_BLOCK_MAGIC: u64 = 0x524F_4B45_5448_5031; // "ROKETHP1"
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
@@ -1015,6 +1057,426 @@ fn k32_delete_file_a(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
     if ops.remove_path(vfs_path).is_ok() { 1 } else { 0 }
 }
 
+fn k32_get_environment_variable_a(
+    ops: &dyn SyscallHost,
+    name_ptr: u64,
+    buf_ptr: u64,
+    size_raw: u64,
+) -> u64 {
+    let mut name_buf = [0u8; 256];
+    let Some(name_len) = read_user_cstr_256(ops, name_ptr, &mut name_buf) else {
+        return 0;
+    };
+    let Ok(target_name) = core::str::from_utf8(&name_buf[..name_len]) else {
+        return 0;
+    };
+    let buf_cap = size_raw as u32 as usize;
+
+    // Read PEB->ProcessParameters (+0x20) -> Environment (+0x80).
+    let Ok(params_ptr) = read_user_u64(ops, PEB_USER_VADDR + 0x20) else {
+        return 0;
+    };
+    if params_ptr == 0 {
+        return 0;
+    }
+    let Ok(env_ptr) = read_user_u64(ops, params_ptr.wrapping_add(0x80)) else {
+        return 0;
+    };
+    if env_ptr == 0 {
+        return 0;
+    }
+
+    let mut cur = env_ptr;
+    let mut entry = [0u8; 256];
+    for _ in 0..64 {
+        let mut elen = 0usize;
+        while elen < entry.len() {
+            let mut w = [0u8; 2];
+            if ops.copy_from_user(&mut w, cur).is_err() {
+                return 0;
+            }
+            cur = cur.wrapping_add(2);
+            let ch = u16::from_le_bytes(w);
+            if ch == 0 {
+                break;
+            }
+            entry[elen] = if ch < 0x80 { ch as u8 } else { b'?' };
+            elen += 1;
+        }
+        if elen == 0 {
+            break;
+        }
+        let Ok(s) = core::str::from_utf8(&entry[..elen]) else {
+            continue;
+        };
+        let Some(eq_idx) = s.find('=') else {
+            continue;
+        };
+        let key = &s[..eq_idx];
+        let val = &s[eq_idx + 1..];
+        if key.eq_ignore_ascii_case(target_name) {
+            let vbytes = val.as_bytes();
+            if buf_cap <= vbytes.len() {
+                return (vbytes.len() + 1) as u64;
+            }
+            if buf_ptr == 0 {
+                return 0;
+            }
+            let mut out = [0u8; 257];
+            out[..vbytes.len()].copy_from_slice(vbytes);
+            out[vbytes.len()] = 0;
+            if ops.copy_to_user(buf_ptr, &out[..vbytes.len() + 1]).is_err() {
+                return 0;
+            }
+            return vbytes.len() as u64;
+        }
+    }
+    0
+}
+
+fn k32_get_file_attributes_a(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
+    let mut raw = [0u8; 256];
+    let Some(len) = read_user_cstr_256(ops, path_ptr, &mut raw) else {
+        return INVALID_FILE_ATTRIBUTES;
+    };
+    let Ok(raw_str) = core::str::from_utf8(&raw[..len]) else {
+        return INVALID_FILE_ATTRIBUTES;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(vfs_path) = translate_win_path(raw_str, cwd_opt, &mut vfs_buf) else {
+        return INVALID_FILE_ATTRIBUTES;
+    };
+    match ops.stat_path(vfs_path) {
+        Some((true, _)) => u64::from(FILE_ATTRIBUTE_DIRECTORY),
+        Some((false, _)) => u64::from(FILE_ATTRIBUTE_ARCHIVE),
+        None => INVALID_FILE_ATTRIBUTES,
+    }
+}
+
+fn k32_remove_directory_a(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
+    let mut raw = [0u8; 256];
+    let Some(len) = read_user_cstr_256(ops, path_ptr, &mut raw) else {
+        return 0;
+    };
+    let Ok(raw_str) = core::str::from_utf8(&raw[..len]) else {
+        return 0;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(vfs_path) = translate_win_path(raw_str, cwd_opt, &mut vfs_buf) else {
+        return 0;
+    };
+    if ops.remove_dir(vfs_path).is_ok() { 1 } else { 0 }
+}
+
+fn write_find_data(
+    ops: &dyn SyscallHost,
+    data_ptr: u64,
+    name: &[u8],
+    is_dir: bool,
+    size: u64,
+) -> bool {
+    if data_ptr == 0 {
+        return false;
+    }
+    let mut ffd = Win32FindDataA {
+        dw_file_attributes: if is_dir {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_ARCHIVE
+        },
+        ft_times: [0; 6],
+        n_file_size_high: (size >> 32) as u32,
+        n_file_size_low: (size & 0xFFFF_FFFF) as u32,
+        dw_reserved0: 0,
+        dw_reserved1: 0,
+        c_file_name: [0; 260],
+        c_alternate_file_name: [0; 14],
+        _pad: [0; 2],
+    };
+    let copy_len = name.len().min(259);
+    ffd.c_file_name[..copy_len].copy_from_slice(&name[..copy_len]);
+    // SAFETY: `Win32FindDataA` is `#[repr(C)]` (320 bytes) with all fields initialized.
+    let raw = unsafe {
+        core::slice::from_raw_parts(
+            (&ffd as *const Win32FindDataA) as *const u8,
+            size_of::<Win32FindDataA>(),
+        )
+    };
+    ops.copy_to_user(data_ptr, raw).is_ok()
+}
+
+fn k32_find_first_file_a(ops: &dyn SyscallHost, pattern_ptr: u64, data_ptr: u64) -> u64 {
+    if data_ptr == 0 {
+        return INVALID_HANDLE_VALUE;
+    }
+    let mut raw = [0u8; 256];
+    let Some(len) = read_user_cstr_256(ops, pattern_ptr, &mut raw) else {
+        return INVALID_HANDLE_VALUE;
+    };
+    let Ok(raw_str) = core::str::from_utf8(&raw[..len]) else {
+        return INVALID_HANDLE_VALUE;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(vfs_pat) = translate_win_path(raw_str, cwd_opt, &mut vfs_buf) else {
+        return INVALID_HANDLE_VALUE;
+    };
+
+    let (dir_vfs, exact_leaf) = if vfs_pat == "*" || vfs_pat == "*.*" {
+        (".", None)
+    } else if let Some(d) = vfs_pat
+        .strip_suffix("/*.*")
+        .or_else(|| vfs_pat.strip_suffix("/*"))
+    {
+        (if d.is_empty() { "/" } else { d }, None)
+    } else {
+        match vfs_pat.rfind('/') {
+            Some(0) => ("/", Some(&vfs_pat[1..])),
+            Some(idx) => (&vfs_pat[..idx], Some(&vfs_pat[idx + 1..])),
+            None => (".", Some(vfs_pat)),
+        }
+    };
+
+    let Ok(kh) = ops.open_dir(dir_vfs) else {
+        return INVALID_HANDLE_VALUE;
+    };
+    let mut name_buf = [0u8; 255];
+    while let Ok(Some((nlen, is_dir))) = ops.next_dir_entry(kh, &mut name_buf) {
+        let Ok(ename) = core::str::from_utf8(&name_buf[..nlen]) else {
+            continue;
+        };
+        if let Some(want) = exact_leaf {
+            if !ename.eq_ignore_ascii_case(want) {
+                continue;
+            }
+            let mut drain = [0u8; 64];
+            while let Ok(Some(_)) = ops.next_dir_entry(kh, &mut drain) {}
+        }
+
+        let mut full_buf = [0u8; 264];
+        let size = if !is_dir
+            && let Ok(full_p) = copy_parts(&[dir_vfs, "/", ename], &mut full_buf)
+            && let Some((_, sz)) = ops.stat_path(full_p)
+        {
+            sz
+        } else {
+            0
+        };
+
+        if !write_find_data(ops, data_ptr, &name_buf[..nlen], is_dir, size) {
+            let _ = ops.close_handle(kh);
+            return INVALID_HANDLE_VALUE;
+        }
+        return u64::from(kh) << 2;
+    }
+
+    let _ = ops.close_handle(kh);
+    INVALID_HANDLE_VALUE
+}
+
+fn k32_find_next_file_a(ops: &dyn SyscallHost, handle: u64, data_ptr: u64) -> u64 {
+    let Ok(kh) = translate_win_handle(handle) else {
+        return 0;
+    };
+    let mut name_buf = [0u8; 255];
+    let Ok(Some((nlen, is_dir))) = ops.next_dir_entry(kh, &mut name_buf) else {
+        return 0;
+    };
+    if write_find_data(ops, data_ptr, &name_buf[..nlen], is_dir, 0) {
+        1
+    } else {
+        0
+    }
+}
+
+fn k32_find_close(ops: &dyn SyscallHost, handle: u64) -> u64 {
+    let Ok(kh) = translate_win_handle(handle) else {
+        return 0;
+    };
+    if ops.close_handle(kh).is_ok() { 1 } else { 0 }
+}
+
+fn k32_wait_for_single_object(ops: &dyn SyscallHost, handle: u64) -> u64 {
+    let Ok(kh) = translate_win_handle(handle) else {
+        return 0xFFFF_FFFF;
+    };
+    if ops.wait_process_handle(kh).is_ok() {
+        0 // WAIT_OBJECT_0
+    } else {
+        0xFFFF_FFFF // WAIT_FAILED
+    }
+}
+
+fn k32_create_process_a(
+    ops: &dyn SyscallHost,
+    app_ptr: u64,
+    cmdline_ptr: u64,
+    user_rsp: u64,
+) -> u64 {
+    let Ok(cwd_override_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x40)) else {
+        return 0;
+    };
+    let Ok(proc_info_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x50)) else {
+        return 0;
+    };
+    if proc_info_ptr == 0 || (app_ptr == 0 && cmdline_ptr == 0) {
+        return 0;
+    }
+
+    let mut cmd_buf = [0u8; 256];
+    let cmd_len = if cmdline_ptr != 0 {
+        read_user_cstr_256(ops, cmdline_ptr, &mut cmd_buf).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut arg_ranges: [(usize, usize); 8] = [(0, 0); 8];
+    let mut argc = 0usize;
+    let mut i = 0usize;
+    while i < cmd_len && argc < 8 {
+        while i < cmd_len && (cmd_buf[i] == b' ' || cmd_buf[i] == b'\t') {
+            i += 1;
+        }
+        if i >= cmd_len {
+            break;
+        }
+        if cmd_buf[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < cmd_len && cmd_buf[i] != b'"' {
+                i += 1;
+            }
+            arg_ranges[argc] = (start, i);
+            argc += 1;
+            if i < cmd_len {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < cmd_len && cmd_buf[i] != b' ' && cmd_buf[i] != b'\t' {
+                i += 1;
+            }
+            arg_ranges[argc] = (start, i);
+            argc += 1;
+        }
+    }
+
+    let mut app_raw = [0u8; 256];
+    let app_str = if app_ptr != 0 {
+        let Some(alen) = read_user_cstr_256(ops, app_ptr, &mut app_raw) else {
+            return 0;
+        };
+        let Ok(s) = core::str::from_utf8(&app_raw[..alen]) else {
+            return 0;
+        };
+        s
+    } else if argc > 0 {
+        let (s0, e0) = arg_ranges[0];
+        let Ok(s) = core::str::from_utf8(&cmd_buf[s0..e0]) else {
+            return 0;
+        };
+        s
+    } else {
+        return 0;
+    };
+
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+
+    let mut exe_vfs_buf = [0u8; 264];
+    let Ok(exe_vfs) = translate_win_path(app_str, cwd_opt, &mut exe_vfs_buf) else {
+        return 0;
+    };
+
+    let mut exe_ext_buf = [0u8; 264];
+    let final_exe = if ops.stat_path(exe_vfs).is_some() {
+        exe_vfs
+    } else if !exe_vfs.contains('.')
+        && let Ok(with_exe) = copy_parts(&[exe_vfs, ".exe"], &mut exe_ext_buf)
+        && ops.stat_path(with_exe).is_some()
+    {
+        with_exe
+    } else {
+        exe_vfs
+    };
+
+    let mut child_cwd_raw = [0u8; 256];
+    let mut child_cwd_vfs_buf = [0u8; 264];
+    let child_cwd_opt = if cwd_override_ptr != 0 {
+        let Some(clen) = read_user_cstr_256(ops, cwd_override_ptr, &mut child_cwd_raw) else {
+            return 0;
+        };
+        let Ok(cstr) = core::str::from_utf8(&child_cwd_raw[..clen]) else {
+            return 0;
+        };
+        let Ok(cvfs) = translate_win_path(cstr, cwd_opt, &mut child_cwd_vfs_buf) else {
+            return 0;
+        };
+        Some(cvfs)
+    } else {
+        None
+    };
+
+    let mut argv_strs: [&str; 8] = [""; 8];
+    if argc == 0 {
+        argv_strs[0] = final_exe;
+        argc = 1;
+    } else {
+        argv_strs[0] = final_exe;
+        for k in 1..argc {
+            let (st, en) = arg_ranges[k];
+            let Ok(as_str) = core::str::from_utf8(&cmd_buf[st..en]) else {
+                return 0;
+            };
+            argv_strs[k] = as_str;
+        }
+    }
+
+    let Ok((child_pid, proc_kh)) = ops.spawn_process(final_exe, &argv_strs[..argc], child_cwd_opt)
+    else {
+        return 0;
+    };
+    let thread_kh = ops.dup_handle(proc_kh).unwrap_or(proc_kh);
+    let pi = ProcessInformation64 {
+        h_process: u64::from(proc_kh) << 2,
+        h_thread: u64::from(thread_kh) << 2,
+        dw_process_id: child_pid as u32,
+        dw_thread_id: child_pid as u32,
+    };
+    // SAFETY: `ProcessInformation64` is `#[repr(C)]` (24 bytes) with all fields initialized.
+    let pi_raw = unsafe {
+        core::slice::from_raw_parts(
+            (&pi as *const ProcessInformation64) as *const u8,
+            size_of::<ProcessInformation64>(),
+        )
+    };
+    if ops.copy_to_user(proc_info_ptr, pi_raw).is_err() {
+        let _ = ops.close_handle(proc_kh);
+        if thread_kh != proc_kh {
+            let _ = ops.close_handle(thread_kh);
+        }
+        return 0;
+    }
+    1
+}
+
 fn k32_move_file_a(ops: &dyn SyscallHost, old_ptr: u64, new_ptr: u64) -> u64 {
     let mut old_raw = [0u8; 256];
     let mut new_raw = [0u8; 256];
@@ -1153,6 +1615,14 @@ pub fn dispatch64(
         SSN_K32_SET_FILE_POINTER => k32_set_file_pointer(ops, r10, rdx, r8, r9),
         SSN_K32_SET_END_OF_FILE => k32_set_end_of_file(ops, r10),
         SSN_K32_DELETE_FILE_A => k32_delete_file_a(ops, r10),
+        SSN_K32_GET_ENV_VAR_A => k32_get_environment_variable_a(ops, r10, rdx, r8),
+        SSN_K32_GET_FILE_ATTR_A => k32_get_file_attributes_a(ops, r10),
+        SSN_K32_REMOVE_DIR_A => k32_remove_directory_a(ops, r10),
+        SSN_K32_FIND_FIRST_FILE_A => k32_find_first_file_a(ops, r10, rdx),
+        SSN_K32_FIND_NEXT_FILE_A => k32_find_next_file_a(ops, r10, rdx),
+        SSN_K32_FIND_CLOSE => k32_find_close(ops, r10),
+        SSN_K32_WAIT_FOR_SINGLE_OBJECT => k32_wait_for_single_object(ops, r10),
+        SSN_K32_CREATE_PROCESS_A => k32_create_process_a(ops, r10, rdx, user_rsp),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }

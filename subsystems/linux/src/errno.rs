@@ -10,6 +10,8 @@ pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
 pub const EEXIST: i64 = 17;
 pub const EXDEV: i64 = 18;
+pub const ENOTDIR: i64 = 20;
+pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
 pub const ENOTTY: i64 = 25;
 pub const ESPIPE: i64 = 29;
@@ -26,6 +28,8 @@ pub const fn to_neg_errno(err: HostError) -> i64 {
         HostError::AlreadyExists => -EEXIST,
         HostError::Busy => -ENOTEMPTY,
         HostError::CrossDevice => -EXDEV,
+        HostError::IsDirectory => -EISDIR,
+        HostError::NotDirectory => -ENOTDIR,
         HostError::NoChild => -ECHILD,
         HostError::BadHandle => -EBADF,
         HostError::WouldBlock => -EAGAIN,

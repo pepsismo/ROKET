@@ -14,19 +14,30 @@ const BSD_WRITE: u64 = 4;
 const BSD_OPEN: u64 = 5;
 const BSD_CLOSE: u64 = 6;
 const BSD_WAIT4: u64 = 7;
+const BSD_UNLINK: u64 = 10;
+const BSD_CHDIR: u64 = 12;
 const BSD_GETPID: u64 = 20;
 const BSD_RECVFROM: u64 = 29;
+const BSD_ACCESS: u64 = 33;
+const BSD_DUP: u64 = 41;
 const BSD_EXECVE: u64 = 59;
 const BSD_MUNMAP: u64 = 73;
 const BSD_MPROTECT: u64 = 74;
-const BSD_MMAP: u64 = 197;
-const BSD_LSEEK: u64 = 199;
-const BSD_STAT64: u64 = 338;
-const BSD_FSTAT64: u64 = 339;
+const BSD_DUP2: u64 = 90;
 const BSD_SOCKET: u64 = 97;
 const BSD_CONNECT: u64 = 98;
 const BSD_BIND: u64 = 104;
+const BSD_RENAME: u64 = 128;
 const BSD_SENDTO: u64 = 133;
+const BSD_MKDIR: u64 = 136;
+const BSD_RMDIR: u64 = 137;
+const BSD_MMAP: u64 = 197;
+const BSD_LSEEK: u64 = 199;
+const BSD_TRUNCATE: u64 = 200;
+const BSD_FTRUNCATE: u64 = 201;
+const BSD_STAT64: u64 = 338;
+const BSD_FSTAT64: u64 = 339;
+const BSD_GETDIRENTRIES64: u64 = 344;
 
 // Darwin socket constants (bsd/sys/socket.h, bsd/netinet/in.h)
 const AF_INET: u64 = 2;
@@ -60,10 +71,13 @@ const EBADF: u64 = 9;
 const ENOMEM: u64 = 12;
 const EACCES: u64 = 13;
 const EFAULT: u64 = 14;
-const EBUSY: u64 = 16;
 const EEXIST: u64 = 17;
+const EXDEV: u64 = 18;
+const ENOTDIR: u64 = 20;
+const EISDIR: u64 = 21;
 const EINVAL: u64 = 22;
 const EAGAIN: u64 = 35;
+const ENOTEMPTY: u64 = 66;
 const ENOSYS: u64 = 78;
 const ECHILD: u64 = 10;
 const ESPIPE: u64 = 29;
@@ -105,11 +119,14 @@ fn to_darwin_errno(err: HostError) -> u64 {
         HostError::PermissionDenied => EACCES,
         HostError::NotFound => ENOENT,
         HostError::AlreadyExists => EEXIST,
+        HostError::IsDirectory => EISDIR,
+        HostError::NotDirectory => ENOTDIR,
+        HostError::CrossDevice => EXDEV,
         HostError::WouldBlock => EAGAIN,
         HostError::OutOfMemory => ENOMEM,
         HostError::NotSupported => ENOSYS,
         HostError::IoError => EIO,
-        HostError::Busy => EBUSY,
+        HostError::Busy => ENOTEMPTY,
     }
 }
 
@@ -546,7 +563,7 @@ fn sys_fork(ops: &dyn SyscallHost) -> SyscallOutcome {
     }
 }
 
-fn sys_execve(ops: &dyn SyscallHost, path_ptr: u64, argv_ptr: u64) -> SyscallOutcome {
+fn sys_execve(ops: &dyn SyscallHost, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> SyscallOutcome {
     let mut path_buf = [0u8; MAX_PATH_LEN];
     let plen = match copy_user_cstr(ops, path_ptr, &mut path_buf) {
         Ok(n) if n > 0 => n,
@@ -597,10 +614,250 @@ fn sys_execve(ops: &dyn SyscallHost, path_ptr: u64, argv_ptr: u64) -> SyscallOut
         }
     }
 
-    match ops.exec_path(path, &argv_strs[..argc]) {
+    let mut env_storage = [[0u8; 128]; 12];
+    let mut env_lens = [0usize; 12];
+    let mut envc = 0usize;
+    if envp_ptr != 0 {
+        while envc < 12 {
+            let mut ptr_raw = [0u8; 8];
+            let Some(slot_addr) = envp_ptr.checked_add((envc * 8) as u64) else {
+                return SyscallOutcome::err(EFAULT);
+            };
+            if let Err(e) = ops.copy_from_user(&mut ptr_raw, slot_addr) {
+                return SyscallOutcome::err(to_darwin_errno(e));
+            }
+            let env_uptr = u64::from_le_bytes(ptr_raw);
+            if env_uptr == 0 {
+                break;
+            }
+            let elen = match copy_user_cstr(ops, env_uptr, &mut env_storage[envc]) {
+                Ok(n) => n,
+                Err(e) => return SyscallOutcome::err(e),
+            };
+            env_lens[envc] = elen;
+            envc += 1;
+        }
+    }
+    let mut env_strs: [&str; 12] = [""; 12];
+    for i in 0..envc {
+        let Ok(s) = core::str::from_utf8(&env_storage[i][..env_lens[i]]) else {
+            return SyscallOutcome::err(EINVAL);
+        };
+        env_strs[i] = s;
+    }
+
+    match ops.exec_path(path, &argv_strs[..argc], &env_strs[..envc]) {
         Ok(()) => SyscallOutcome::ok(0),
         Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
     }
+}
+
+fn read_user_path<'a>(ops: &dyn SyscallHost, ptr: u64, buf: &'a mut [u8; MAX_PATH_LEN]) -> Result<&'a str, u64> {
+    let n = copy_user_cstr(ops, ptr, buf)?;
+    if n == 0 {
+        return Err(EINVAL);
+    }
+    core::str::from_utf8(&buf[..n]).map_err(|_| EINVAL)
+}
+
+fn sys_chdir(ops: &dyn SyscallHost, path_ptr: u64) -> SyscallOutcome {
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let path = match read_user_path(ops, path_ptr, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    match ops.set_cwd(path) {
+        Ok(()) => SyscallOutcome::ok(0),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_access(ops: &dyn SyscallHost, path_ptr: u64) -> SyscallOutcome {
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let path = match read_user_path(ops, path_ptr, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    match ops.open_file(
+        path,
+        OpenFlags {
+            read: true,
+            write: false,
+            create: false,
+            truncate: false,
+        },
+    ) {
+        Ok(fd) => {
+            let _ = ops.close_handle(fd);
+            SyscallOutcome::ok(0)
+        }
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_mkdir(ops: &dyn SyscallHost, path_ptr: u64) -> SyscallOutcome {
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let path = match read_user_path(ops, path_ptr, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    match ops.create_dir(path) {
+        Ok(()) => SyscallOutcome::ok(0),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_rmdir(ops: &dyn SyscallHost, path_ptr: u64) -> SyscallOutcome {
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let path = match read_user_path(ops, path_ptr, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    match ops.remove_dir(path) {
+        Ok(()) => SyscallOutcome::ok(0),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_unlink(ops: &dyn SyscallHost, path_ptr: u64) -> SyscallOutcome {
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let path = match read_user_path(ops, path_ptr, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    match ops.remove_file(path) {
+        Ok(()) => SyscallOutcome::ok(0),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_rename(ops: &dyn SyscallHost, old_ptr: u64, new_ptr: u64) -> SyscallOutcome {
+    let mut old_buf = [0u8; MAX_PATH_LEN];
+    let mut new_buf = [0u8; MAX_PATH_LEN];
+    let old_path = match read_user_path(ops, old_ptr, &mut old_buf) {
+        Ok(p) => p,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    let new_path = match read_user_path(ops, new_ptr, &mut new_buf) {
+        Ok(p) => p,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    match ops.rename_path(old_path, new_path) {
+        Ok(()) => SyscallOutcome::ok(0),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_truncate(ops: &dyn SyscallHost, path_ptr: u64, len_raw: u64) -> SyscallOutcome {
+    if (len_raw as i64) < 0 {
+        return SyscallOutcome::err(EINVAL);
+    }
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let path = match read_user_path(ops, path_ptr, &mut buf) {
+        Ok(p) => p,
+        Err(e) => return SyscallOutcome::err(e),
+    };
+    match ops.truncate_path(path, len_raw) {
+        Ok(()) => SyscallOutcome::ok(0),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_ftruncate(ops: &dyn SyscallHost, fd_raw: u64, len_raw: u64) -> SyscallOutcome {
+    if (len_raw as i64) < 0 {
+        return SyscallOutcome::err(EINVAL);
+    }
+    let Some(fd) = parse_fd(fd_raw) else {
+        return SyscallOutcome::err(EBADF);
+    };
+    match ops.truncate_handle(fd, len_raw) {
+        Ok(()) => SyscallOutcome::ok(0),
+        Err(HostError::PermissionDenied) => SyscallOutcome::err(EINVAL),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_dup(ops: &dyn SyscallHost, old_raw: u64) -> SyscallOutcome {
+    let Some(old_fd) = parse_fd(old_raw) else {
+        return SyscallOutcome::err(EBADF);
+    };
+    match ops.dup_handle(old_fd) {
+        Ok(new_fd) => SyscallOutcome::ok(u64::from(new_fd)),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_dup2(ops: &dyn SyscallHost, old_raw: u64, new_raw: u64) -> SyscallOutcome {
+    let (Some(old_fd), Some(new_fd)) = (parse_fd(old_raw), parse_fd(new_raw)) else {
+        return SyscallOutcome::err(EBADF);
+    };
+    match ops.dup_handle_to(old_fd, new_fd) {
+        Ok(()) => SyscallOutcome::ok(u64::from(new_fd)),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_getdirentries64(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    buf_ptr: u64,
+    bufsize_raw: u64,
+    pos_ptr: u64,
+) -> SyscallOutcome {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return SyscallOutcome::err(EBADF);
+    };
+    if buf_ptr == 0 {
+        return SyscallOutcome::err(EFAULT);
+    }
+    let Ok(bufsize) = usize::try_from(bufsize_raw) else {
+        return SyscallOutcome::err(EINVAL);
+    };
+    if bufsize < 32 {
+        return SyscallOutcome::err(EINVAL);
+    }
+
+    let mut written = 0usize;
+    let mut seq = 1u64;
+    let mut name_buf = [0u8; 255];
+
+    while written + 280 <= bufsize || (written == 0 && bufsize >= 32) {
+        let Some((nlen, is_dir)) = (match ops.next_dir_entry(fd, &mut name_buf) {
+            Ok(v) => v,
+            Err(e) => return SyscallOutcome::err(to_darwin_errno(e)),
+        }) else {
+            break;
+        };
+
+        let reclen = (21 + nlen + 1 + 7) & !7;
+        if written + reclen > bufsize {
+            break;
+        }
+
+        let mut rec = [0u8; 288];
+        rec[0..8].copy_from_slice(&(seq + 1).to_le_bytes()); // d_ino
+        rec[8..16].copy_from_slice(&seq.to_le_bytes());      // d_seekoff
+        rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes()); // d_reclen
+        rec[18..20].copy_from_slice(&(nlen as u16).to_le_bytes());   // d_namlen
+        rec[20] = if is_dir { 4 } else { 8 };                        // DT_DIR=4, DT_REG=8
+        rec[21..21 + nlen].copy_from_slice(&name_buf[..nlen]);
+        rec[21 + nlen] = 0;
+
+        let Some(dst) = buf_ptr.checked_add(written as u64) else {
+            return SyscallOutcome::err(EFAULT);
+        };
+        if let Err(e) = ops.copy_to_user(dst, &rec[..reclen]) {
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+
+        written += reclen;
+        seq += 1;
+    }
+
+    if pos_ptr != 0 {
+        let _ = ops.copy_to_user(pos_ptr, &(written as u64).to_le_bytes());
+    }
+    SyscallOutcome::ok(written as u64)
 }
 
 fn sys_wait4(ops: &dyn SyscallHost, pid_raw: u64, status_ptr: u64) -> SyscallOutcome {
@@ -642,18 +899,29 @@ pub fn dispatch(ops: &dyn SyscallHost, raw_nr: u64, args: [u64; 6]) -> SyscallOu
         BSD_OPEN => sys_open(ops, args[0], args[1]),
         BSD_CLOSE => sys_close(ops, args[0]),
         BSD_WAIT4 => sys_wait4(ops, args[0], args[1]),
+        BSD_UNLINK => sys_unlink(ops, args[0]),
+        BSD_CHDIR => sys_chdir(ops, args[0]),
         BSD_GETPID => SyscallOutcome::ok(ops.current_pid()),
-        BSD_EXECVE => sys_execve(ops, args[0], args[1]),
+        BSD_ACCESS => sys_access(ops, args[0]),
+        BSD_DUP => sys_dup(ops, args[0]),
+        BSD_EXECVE => sys_execve(ops, args[0], args[1], args[2]),
         BSD_MUNMAP => sys_munmap(ops, args[0], args[1]),
         BSD_MPROTECT => sys_mprotect(ops, args[0], args[1], args[2]),
+        BSD_DUP2 => sys_dup2(ops, args[0], args[1]),
         BSD_MMAP => sys_mmap(ops, args[0], args[1], args[2], args[3]),
         BSD_LSEEK => sys_lseek(ops, args[0], args[1], args[2]),
+        BSD_TRUNCATE => sys_truncate(ops, args[0], args[1]),
+        BSD_FTRUNCATE => sys_ftruncate(ops, args[0], args[1]),
         BSD_STAT64 => sys_stat64(ops, args[0], args[1]),
         BSD_FSTAT64 => sys_fstat64(ops, args[0], args[1]),
+        BSD_GETDIRENTRIES64 => sys_getdirentries64(ops, args[0], args[1], args[2], args[3]),
         BSD_SOCKET => sys_socket(ops, args[0], args[1], args[2]),
         BSD_CONNECT => sys_connect(ops, args[0], args[1], args[2]),
         BSD_BIND => sys_bind(ops, args[0], args[1], args[2]),
+        BSD_RENAME => sys_rename(ops, args[0], args[1]),
         BSD_SENDTO => sys_sendto(ops, args[0], args[1], args[2], args[4], args[5]),
+        BSD_MKDIR => sys_mkdir(ops, args[0]),
+        BSD_RMDIR => sys_rmdir(ops, args[0]),
         BSD_RECVFROM => sys_recvfrom(ops, args[0], args[1], args[2], args[4], args[5]),
         _ => SyscallOutcome::err(ENOSYS),
     }

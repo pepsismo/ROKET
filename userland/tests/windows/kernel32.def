@@ -18,7 +18,15 @@ EXPORTS
     SetCurrentDirectoryA
     CreateDirectoryA
     DeleteFileA
+    RemoveDirectoryA
     MoveFileA
     SetFilePointer
     SetEndOfFile
+    GetEnvironmentVariableA
+    GetFileAttributesA
+    FindFirstFileA
+    FindNextFileA
+    FindClose
+    CreateProcessA
+    WaitForSingleObject
     ExitProcess

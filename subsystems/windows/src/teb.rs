@@ -42,14 +42,14 @@ pub struct ClientId64 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Teb64 {
-    pub tib: NtTib64,                     // 0x0000
-    pub environment_pointer: u64,         // 0x0038
-    pub client_id: ClientId64,            // 0x0040
-    pub active_rpc_handle: u64,           // 0x0050
-    pub thread_local_storage_ptr: u64,    // 0x0058
-    pub peb: u64,                         // 0x0060 (`gs:[0x60]`)
-    pub last_error_value: u32,            // 0x0068
-    pub count_of_owned_crit_sections: u32,// 0x006C
+    pub tib: NtTib64,                      // 0x0000
+    pub environment_pointer: u64,          // 0x0038
+    pub client_id: ClientId64,             // 0x0040
+    pub active_rpc_handle: u64,            // 0x0050
+    pub thread_local_storage_ptr: u64,     // 0x0058
+    pub peb: u64,                          // 0x0060 (`gs:[0x60]`)
+    pub last_error_value: u32,             // 0x0068
+    pub count_of_owned_crit_sections: u32, // 0x006C
 }
 
 #[repr(C)]
@@ -68,28 +68,30 @@ pub struct CurDir64 {
     pub handle: u64,
 }
 
-/// Minimal verified `RTL_USER_PROCESS_PARAMETERS` (`wine/include/winternl.h` lines 167-182).
+/// Minimal verified `RTL_USER_PROCESS_PARAMETERS` (`wine/include/winternl.h` lines 167-183).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RtlUserProcessParameters64 {
-    pub allocation_size: u32,     // 0x00
-    pub size: u32,                // 0x04
-    pub flags: u32,               // 0x08
-    pub debug_flags: u32,         // 0x0C
-    pub console_handle: u64,      // 0x10
-    pub console_flags: u32,       // 0x18
-    pub _pad0: u32,               // 0x1C
-    pub h_std_input: u64,         // 0x20
-    pub h_std_output: u64,        // 0x28
-    pub h_std_error: u64,         // 0x30
-    pub current_directory: CurDir64, // 0x38..0x50
-    pub dll_path: UnicodeString64,   // 0x50..0x60
+    pub allocation_size: u32,             // 0x00
+    pub size: u32,                        // 0x04
+    pub flags: u32,                       // 0x08
+    pub debug_flags: u32,                 // 0x0C
+    pub console_handle: u64,              // 0x10
+    pub console_flags: u32,               // 0x18
+    pub _pad0: u32,                       // 0x1C
+    pub h_std_input: u64,                 // 0x20
+    pub h_std_output: u64,                // 0x28
+    pub h_std_error: u64,                 // 0x30
+    pub current_directory: CurDir64,      // 0x38..0x50
+    pub dll_path: UnicodeString64,        // 0x50..0x60
     pub image_path_name: UnicodeString64, // 0x60..0x70
     pub command_line: UnicodeString64,    // 0x70..0x80
+    pub environment: u64,                 // 0x80..0x88 (`PWSTR Environment`)
 }
 
 const _: () = assert!(offset_of!(RtlUserProcessParameters64, h_std_output) == 0x28);
 const _: () = assert!(offset_of!(RtlUserProcessParameters64, command_line) == 0x70);
+const _: () = assert!(offset_of!(RtlUserProcessParameters64, environment) == 0x80);
 
 const _: () = assert!(offset_of!(Peb64, image_base_address) == 0x10);
 const _: () = assert!(offset_of!(Peb64, ldr_data) == 0x18);
@@ -103,6 +105,33 @@ const _: () = assert!(offset_of!(Teb64, client_id) == 0x40);
 const _: () = assert!(offset_of!(Teb64, peb) == 0x60);
 const _: () = assert!(offset_of!(Teb64, last_error_value) == 0x68);
 
+const DEFAULT_WIN_ENV: [&str; 6] = [
+    "PATH=C:\\Windows\\System32;Z:\\bin",
+    "SYSTEMROOT=C:\\Windows",
+    "WINDIR=C:\\Windows",
+    "PROGRAMFILES=C:\\Program Files",
+    "USERPROFILE=C:\\Users\\roket",
+    "TEMP=C:\\Temp",
+];
+
+fn append_utf16_env_entry(peb_page: &mut [u8], cursor: &mut usize, limit: usize, entry: &str) {
+    if entry.is_empty() || !entry.contains('=') {
+        return;
+    }
+    let needed_bytes = (entry.len() + 1) * 2;
+    if *cursor + needed_bytes + 2 > limit {
+        return;
+    }
+    for b in entry.bytes() {
+        peb_page[*cursor] = b;
+        peb_page[*cursor + 1] = 0;
+        *cursor += 2;
+    }
+    peb_page[*cursor] = 0;
+    peb_page[*cursor + 1] = 0;
+    *cursor += 2;
+}
+
 pub fn init_teb_peb(
     peb_page: &mut [u8],
     teb_page: &mut [u8],
@@ -114,9 +143,12 @@ pub fn init_teb_peb(
     pid: u64,
     tid: u64,
     command_line: &str,
+    extra_env: &[&str],
 ) -> Result<(), HostError> {
     const PARAMS_OFFSET: usize = 0x200;
     const CMDLINE_OFFSET: usize = 0x300;
+    const ENV_OFFSET: usize = 0x600;
+    const ENV_LIMIT: usize = 0xFE0;
     const MAX_CMD_CHARS: usize = 255;
 
     if peb_page.len() < 4096 || teb_page.len() < size_of::<Teb64>() {
@@ -133,8 +165,20 @@ pub fn init_teb_peb(
     peb_page[nul_off] = 0;
     peb_page[nul_off + 1] = 0;
 
+    // Populate UTF-16LE double-NUL-terminated environment block: caller overrides first, then defaults.
+    let mut env_cursor = ENV_OFFSET;
+    for &e in extra_env {
+        append_utf16_env_entry(peb_page, &mut env_cursor, ENV_LIMIT, e);
+    }
+    for &def in &DEFAULT_WIN_ENV {
+        append_utf16_env_entry(peb_page, &mut env_cursor, ENV_LIMIT, def);
+    }
+    peb_page[env_cursor] = 0;
+    peb_page[env_cursor + 1] = 0;
+
     let params_vaddr = peb_vaddr + PARAMS_OFFSET as u64;
     let cmdline_vaddr = peb_vaddr + CMDLINE_OFFSET as u64;
+    let env_vaddr = peb_vaddr + ENV_OFFSET as u64;
     let zero_us = UnicodeString64 {
         length: 0,
         maximum_length: 0,
@@ -165,6 +209,7 @@ pub fn init_teb_peb(
             _pad: 0,
             buffer: cmdline_vaddr,
         },
+        environment: env_vaddr,
     };
 
     let peb = Peb64 {

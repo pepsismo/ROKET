@@ -22,6 +22,8 @@ pub enum HostError {
     AlreadyExists,
     Busy,
     CrossDevice,
+    IsDirectory,
+    NotDirectory,
     NoChild,
     BadHandle,
     WouldBlock,
@@ -144,6 +146,8 @@ pub trait SyscallHost {
     fn open_file(&self, path: &str, flags: OpenFlags) -> Result<u32, HostError>;
     fn create_dir(&self, path: &str) -> Result<(), HostError>;
     fn remove_path(&self, path: &str) -> Result<(), HostError>;
+    fn remove_file(&self, path: &str) -> Result<(), HostError>;
+    fn remove_dir(&self, path: &str) -> Result<(), HostError>;
     fn rename_path(&self, old_path: &str, new_path: &str, replace: bool) -> Result<(), HostError>;
     fn truncate_path(&self, path: &str, new_len: u64) -> Result<(), HostError>;
     fn truncate_handle(&self, handle: u32, new_len: u64) -> Result<(), HostError>;
@@ -154,6 +158,7 @@ pub trait SyscallHost {
     fn seek_handle(&self, handle: u32, whence: SeekWhence) -> Result<u64, HostError>;
     fn stat_handle(&self, handle: u32) -> Result<HandleStat, HostError>;
     fn poll_handle(&self, handle: u32) -> Result<(bool, bool), HostError>;
+    fn dup_handle(&self, old: u32) -> Result<u32, HostError>;
     fn dup_handle_to(&self, old: u32, new: u32) -> Result<(), HostError>;
     fn next_dir_entry(&self, handle: u32, name_buf: &mut [u8]) -> Result<Option<(usize, bool)>, HostError>;
     fn create_pipe(&self) -> Result<(u32, u32), HostError>;
@@ -169,7 +174,7 @@ pub trait SyscallHost {
     fn unmap_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
     fn brk(&self, new_brk: u64) -> u64;
     fn fork_process(&self) -> Result<u64, HostError>;
-    fn exec_path(&self, path: &str, argv: &[&str]) -> Result<(), HostError>;
+    fn exec_path(&self, path: &str, argv: &[&str], envp: &[&str]) -> Result<(), HostError>;
     fn wait_process(&self, pid: u64) -> Result<(u64, i32), HostError>;
     fn set_tls_base(&self, addr: u64) -> Result<(), HostError>;
     fn get_tls_base(&self) -> u64;

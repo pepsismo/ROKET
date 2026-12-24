@@ -57,7 +57,14 @@ typedef struct {
     int64_t  st_qspare[2];
 } darwin_stat64_t;
 
-__attribute__((used)) static void mac_c_main(void) {
+__attribute__((used)) static void mac_c_main(uint64_t *initial_sp) {
+    /* 0. Verify Darwin x86_64 initial stack: argc, argv, envp */
+    uint64_t argc = initial_sp[0];
+    const char **argv = (const char **)(initial_sp + 1);
+    const char **envp = argv + argc + 1;
+    if (argc < 1 || argv[0] == NULL || argv[0][0] == '\0') bsd_exit(20);
+    if (envp[0] == NULL || envp[0][0] != 'P') bsd_exit(21); /* PATH=... */
+
     /* 1. Verify __DATA and .bss segments are writable and properly initialized */
     if (g_data_magic != 0xCAFEBABE12345678ULL || g_bss_counter != 0) bsd_exit(1);
     g_data_magic ^= 0x1111111111111111ULL;
@@ -127,13 +134,62 @@ __attribute__((used)) static void mac_c_main(void) {
         bsd_exit(17);
     }
 
-    const char msg[] = "[TEST:macos-c] PASS (c-macho64+dylib+data-bss+stat64+lseek+tcp-http+fork-exec-linux)\n";
+    /* 7. Darwin VFS & directory suite on shared /c volume:
+     *    mkdir(136), chdir(12), open+write, ftruncate(201), rename(128),
+     *    dup(41), getdirentries64(344), access(33), unlink(10), rmdir(137) */
+    (void)bsd_call4(10, (uint64_t)(uintptr_t)"/c/Temp/MacSuite/final.cfg", 0, 0, 0);
+    (void)bsd_call4(137, (uint64_t)(uintptr_t)"/c/Temp/MacSuite", 0, 0, 0);
+    r = bsd_call4(136, (uint64_t)(uintptr_t)"/c/Temp/MacSuite", 0755, 0, 0);
+    if (r.err) bsd_exit(22);
+    r = bsd_call4(12, (uint64_t)(uintptr_t)"/c/Temp/MacSuite", 0, 0, 0);
+    if (r.err) bsd_exit(23);
+
+    /* O_RDWR | O_CREAT | O_TRUNC on Darwin = 0x0002 | 0x0200 | 0x0400 = 0x0602 */
+    darwin_ret_t sfd = bsd_call4(5, (uint64_t)(uintptr_t)"stage.cfg", 0x0602, 0644, 0);
+    if (sfd.err) bsd_exit(24);
+    const char raw_mac[] = "mac-hybrid-EXTRA-JUNK";
+    r = bsd_call4(4, sfd.rax, (uint64_t)(uintptr_t)raw_mac, sizeof(raw_mac) - 1, 0);
+    if (r.err) bsd_exit(25);
+    r = bsd_call4(201, sfd.rax, 10, 0, 0); /* ftruncate -> "mac-hybrid" (10 bytes) */
+    if (r.err) bsd_exit(26);
+    bsd_call4(6, sfd.rax, 0, 0, 0);
+
+    r = bsd_call4(128, (uint64_t)(uintptr_t)"stage.cfg", (uint64_t)(uintptr_t)"final.cfg", 0, 0);
+    if (r.err) bsd_exit(27);
+    r = bsd_call4(33, (uint64_t)(uintptr_t)"final.cfg", 0, 0, 0); /* access(F_OK) */
+    if (r.err) bsd_exit(28);
+
+    /* Enumerate "." with getdirentries64(344) and verify "final.cfg" (d_namlen == 9, d_type == 8) */
+    darwin_ret_t dfd = bsd_call4(5, (uint64_t)(uintptr_t)".", 0, 0, 0);
+    if (dfd.err) bsd_exit(29);
+    darwin_ret_t dfd2 = bsd_call4(41, dfd.rax, 0, 0, 0); /* dup(41) */
+    if (dfd2.err) bsd_exit(30);
+    bsd_call4(6, dfd.rax, 0, 0, 0);
+
+    uint8_t dbuf[256];
+    uint64_t basep = 0;
+    r = bsd_call4(344, dfd2.rax, (uint64_t)(uintptr_t)dbuf, sizeof(dbuf), (uint64_t)(uintptr_t)&basep);
+    bsd_call4(6, dfd2.rax, 0, 0, 0);
+    if (r.err || r.rax < 24) bsd_exit(31);
+    uint16_t d_namlen = *(uint16_t *)(dbuf + 18);
+    uint8_t  d_type   = dbuf[20];
+    if (d_namlen != 9 || d_type != 8 || dbuf[21] != 'f' || dbuf[27] != 'c') bsd_exit(32);
+
+    r = bsd_call4(10, (uint64_t)(uintptr_t)"final.cfg", 0, 0, 0); /* unlink */
+    if (r.err) bsd_exit(33);
+    r = bsd_call4(12, (uint64_t)(uintptr_t)"/", 0, 0, 0);
+    if (r.err) bsd_exit(34);
+    r = bsd_call4(137, (uint64_t)(uintptr_t)"/c/Temp/MacSuite", 0, 0, 0); /* rmdir */
+    if (r.err) bsd_exit(35);
+
+    const char msg[] = "[TEST:macos-c] PASS (c-macho64+dylib+envp+dirent64+rename+ftruncate+dup+tcp-http+fork-exec-linux)\n";
     bsd_call4(4, 1, (uint64_t)(uintptr_t)msg, sizeof(msg) - 1, 0);
     bsd_exit(0);
 }
 
 __attribute__((naked)) void _start(void) {
     __asm__ volatile (
+        "movq %rsp, %rdi\n\t"
         "andq $-16, %rsp\n\t"
         "call mac_c_main\n\t"
         "ud2\n\t"

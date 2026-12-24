@@ -327,6 +327,24 @@ struct HandleEntry {
     rights: Rights,
 }
 
+/// Neutral process handle object referencing a child/target `ProcessId`.
+pub struct ProcessObject {
+    pub pid: u64,
+}
+
+impl KernelObject for ProcessObject {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::Process
+    }
+
+    fn meta(&self) -> ObjectMeta {
+        ObjectMeta {
+            kind: ObjectKind::Process,
+            size: self.pid,
+        }
+    }
+}
+
 /// Per-process unified handle / file-descriptor table.
 #[derive(Clone)]
 pub struct ObjectTable {

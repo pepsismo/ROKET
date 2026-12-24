@@ -1222,6 +1222,25 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         fs::remove(&resolved).map_err(map_kernel_err)
     }
 
+    fn remove_file(&self, path: &str) -> Result<(), roket_linux::HostError> {
+        let resolved = resolve_for_current(path);
+        if fs::is_dir(&resolved) {
+            return Err(roket_linux::HostError::IsDirectory);
+        }
+        fs::remove(&resolved).map_err(map_kernel_err)
+    }
+
+    fn remove_dir(&self, path: &str) -> Result<(), roket_linux::HostError> {
+        let resolved = resolve_for_current(path);
+        if !fs::is_dir(&resolved) {
+            if fs::open_file(&resolved, false, false, false).is_ok() {
+                return Err(roket_linux::HostError::NotDirectory);
+            }
+            return Err(roket_linux::HostError::NotFound);
+        }
+        fs::remove(&resolved).map_err(map_kernel_err)
+    }
+
     fn rename_path(
         &self,
         old_path: &str,
@@ -1342,6 +1361,16 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
                 .map_err(map_kernel_err)?
         };
         Ok(obj.poll_status())
+    }
+
+    fn dup_handle(&self, old: u32) -> Result<u32, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let new_h = proc
+            .objects
+            .lock_irqsave()
+            .duplicate(object::HandleId(old), object::Rights::ALL)
+            .map_err(map_kernel_err)?;
+        Ok(new_h.0)
     }
 
     fn dup_handle_to(&self, old: u32, new: u32) -> Result<(), roket_linux::HostError> {
@@ -1536,10 +1565,15 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         Ok(child_pid.0)
     }
 
-    fn exec_path(&self, path: &str, argv: &[&str]) -> Result<(), roket_linux::HostError> {
+    fn exec_path(
+        &self,
+        path: &str,
+        argv: &[&str],
+        envp: &[&str],
+    ) -> Result<(), roket_linux::HostError> {
         let resolved = resolve_for_current(path);
         let image_bytes = fs::read_all(&resolved).map_err(map_kernel_err)?;
-        let loaded = load_binary_image(&image_bytes, argv)
+        let loaded = load_binary_image(&image_bytes, argv, envp)
             .map_err(|_| roket_linux::HostError::InvalidArgument)?;
         task::exec_replace_current(
             task::PersonalityId(loaded.personality_id),
@@ -1714,12 +1748,53 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
         <Self as roket_linux::SyscallHost>::set_cwd(self, path).map_err(map_linux_err_to_win)
     }
 
+    fn open_dir(&self, path: &str) -> Result<u32, roket_windows::HostError> {
+        let resolved = resolve_for_current(path);
+        let dir_obj: Arc<dyn object::KernelObject> =
+            fs::open_dir(&resolved).map_err(map_kernel_err_win)?;
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let handle = proc
+            .objects
+            .lock_irqsave()
+            .insert_from(
+                3,
+                dir_obj,
+                object::Rights::READ | object::Rights::DUP | object::Rights::CLOSE,
+            )
+            .map_err(map_kernel_err_win)?;
+        Ok(handle.0)
+    }
+
+    fn next_dir_entry(
+        &self,
+        handle: u32,
+        name_buf: &mut [u8],
+    ) -> Result<Option<(usize, bool)>, roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::next_dir_entry(self, handle, name_buf)
+            .map_err(map_linux_err_to_win)
+    }
+
+    fn stat_path(&self, path: &str) -> Option<(bool, u64)> {
+        let resolved = resolve_for_current(path);
+        if fs::is_dir(&resolved) {
+            return Some((true, 0));
+        }
+        if let Ok(obj) = fs::open_file(&resolved, false, false, false) {
+            return Some((false, obj.meta().size));
+        }
+        None
+    }
+
     fn create_dir(&self, path: &str) -> Result<(), roket_windows::HostError> {
         <Self as roket_linux::SyscallHost>::create_dir(self, path).map_err(map_linux_err_to_win)
     }
 
     fn remove_path(&self, path: &str) -> Result<(), roket_windows::HostError> {
-        <Self as roket_linux::SyscallHost>::remove_path(self, path).map_err(map_linux_err_to_win)
+        <Self as roket_linux::SyscallHost>::remove_file(self, path).map_err(map_linux_err_to_win)
+    }
+
+    fn remove_dir(&self, path: &str) -> Result<(), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::remove_dir(self, path).map_err(map_linux_err_to_win)
     }
 
     fn rename_path(
@@ -1769,6 +1844,68 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
     fn truncate_handle(&self, handle: u32, new_len: u64) -> Result<(), roket_windows::HostError> {
         <Self as roket_linux::SyscallHost>::truncate_handle(self, handle, new_len)
             .map_err(map_linux_err_to_win)
+    }
+
+    fn dup_handle(&self, handle: u32) -> Result<u32, roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::dup_handle(self, handle).map_err(map_linux_err_to_win)
+    }
+
+    fn spawn_process(
+        &self,
+        path: &str,
+        argv: &[&str],
+        cwd: Option<&str>,
+    ) -> Result<(u64, u32), roket_windows::HostError> {
+        let resolved = resolve_for_current(path);
+        let image_bytes = fs::read_all(&resolved).map_err(map_kernel_err_win)?;
+        let inherited_cwd = match cwd {
+            Some(c) => {
+                let c_res = resolve_for_current(c);
+                if !fs::is_dir(&c_res) {
+                    return Err(roket_windows::HostError::NotFound);
+                }
+                c_res
+            }
+            None => task::current_process()
+                .map(|p| p.cwd.lock_irqsave().clone())
+                .unwrap_or_else(|| String::from("/c")),
+        };
+        let child_pid = spawn_user_binary_module(&image_bytes, argv)
+            .map_err(|_| roket_windows::HostError::InvalidArgument)?;
+        task::set_process_cwd(child_pid, inherited_cwd);
+
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let pobj: Arc<dyn object::KernelObject> =
+            Arc::new(object::ProcessObject { pid: child_pid.0 });
+        let kh = proc
+            .objects
+            .lock_irqsave()
+            .insert_from(
+                3,
+                pobj,
+                object::Rights::READ
+                    | object::Rights::WAIT
+                    | object::Rights::DUP
+                    | object::Rights::CLOSE,
+            )
+            .map_err(map_kernel_err_win)?;
+        Ok((child_pid.0, kh.0))
+    }
+
+    fn wait_process_handle(&self, handle: u32) -> Result<i32, roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::WAIT)
+            .map_err(map_kernel_err_win)?;
+        if obj.kind() != object::ObjectKind::Process {
+            return Err(roket_windows::HostError::InvalidArgument);
+        }
+        let target_pid = obj.meta().size;
+        let (_, code) = <Self as roket_linux::SyscallHost>::wait_process(self, target_pid)
+            .map_err(map_linux_err_to_win)?;
+        Ok(code)
     }
 
     fn close_handle(&self, handle: u32) -> Result<(), roket_windows::HostError> {
@@ -1960,7 +2097,9 @@ fn map_linux_err_to_win(err: roket_linux::HostError) -> roket_windows::HostError
     match err {
         roket_linux::HostError::BadHandle => roket_windows::HostError::BadHandle,
         roket_linux::HostError::BadAddress => roket_windows::HostError::BadAddress,
-        roket_linux::HostError::InvalidArgument => roket_windows::HostError::InvalidArgument,
+        roket_linux::HostError::InvalidArgument
+        | roket_linux::HostError::IsDirectory
+        | roket_linux::HostError::NotDirectory => roket_windows::HostError::InvalidArgument,
         roket_linux::HostError::PermissionDenied => roket_windows::HostError::PermissionDenied,
         roket_linux::HostError::NotFound | roket_linux::HostError::NoChild => {
             roket_windows::HostError::NotFound
@@ -1984,8 +2123,10 @@ fn map_linux_err_to_mac(err: roket_linux::HostError) -> roket_macos::HostError {
         roket_linux::HostError::PermissionDenied => roket_macos::HostError::PermissionDenied,
         roket_linux::HostError::NotFound => roket_macos::HostError::NotFound,
         roket_linux::HostError::AlreadyExists => roket_macos::HostError::AlreadyExists,
+        roket_linux::HostError::IsDirectory => roket_macos::HostError::IsDirectory,
+        roket_linux::HostError::NotDirectory => roket_macos::HostError::NotDirectory,
         roket_linux::HostError::Busy => roket_macos::HostError::Busy,
-        roket_linux::HostError::CrossDevice => roket_macos::HostError::NotSupported,
+        roket_linux::HostError::CrossDevice => roket_macos::HostError::CrossDevice,
         roket_linux::HostError::WouldBlock => roket_macos::HostError::WouldBlock,
         roket_linux::HostError::OutOfMemory => roket_macos::HostError::OutOfMemory,
         roket_linux::HostError::NotSupported => roket_macos::HostError::NotSupported,
@@ -2033,6 +2174,37 @@ impl roket_macos::SyscallHost for NeutralSyscallHost {
             .insert_from(3, obj, rights)
             .map_err(map_kernel_err_mac)?;
         Ok(handle.0)
+    }
+
+    fn create_dir(&self, path: &str) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::create_dir(self, path).map_err(map_linux_err_to_mac)
+    }
+
+    fn remove_file(&self, path: &str) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::remove_file(self, path).map_err(map_linux_err_to_mac)
+    }
+
+    fn remove_dir(&self, path: &str) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::remove_dir(self, path).map_err(map_linux_err_to_mac)
+    }
+
+    fn rename_path(&self, old_path: &str, new_path: &str) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::rename_path(self, old_path, new_path, true)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn truncate_path(&self, path: &str, new_len: u64) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::truncate_path(self, path, new_len)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn truncate_handle(&self, handle: u32, new_len: u64) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::truncate_handle(self, handle, new_len)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn set_cwd(&self, path: &str) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::set_cwd(self, path).map_err(map_linux_err_to_mac)
     }
 
     fn socket_create(
@@ -2128,6 +2300,24 @@ impl roket_macos::SyscallHost for NeutralSyscallHost {
             .map_err(map_linux_err_to_mac)
     }
 
+    fn dup_handle(&self, old: u32) -> Result<u32, roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::dup_handle(self, old).map_err(map_linux_err_to_mac)
+    }
+
+    fn dup_handle_to(&self, old: u32, new: u32) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::dup_handle_to(self, old, new)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn next_dir_entry(
+        &self,
+        handle: u32,
+        name_buf: &mut [u8],
+    ) -> Result<Option<(usize, bool)>, roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::next_dir_entry(self, handle, name_buf)
+            .map_err(map_linux_err_to_mac)
+    }
+
     fn fork_process(&self) -> Result<u64, roket_macos::HostError> {
         let Some(frame_ptr) = self.trap_frame else {
             return Err(roket_macos::HostError::NotSupported);
@@ -2139,8 +2329,13 @@ impl roket_macos::SyscallHost for NeutralSyscallHost {
         Ok(child_pid.0)
     }
 
-    fn exec_path(&self, path: &str, argv: &[&str]) -> Result<(), roket_macos::HostError> {
-        <Self as roket_linux::SyscallHost>::exec_path(self, path, argv)
+    fn exec_path(
+        &self,
+        path: &str,
+        argv: &[&str],
+        envp: &[&str],
+    ) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::exec_path(self, path, argv, envp)
             .map_err(map_linux_err_to_mac)
     }
 
@@ -2314,7 +2509,11 @@ struct LoadedBinary {
     brk_start: u64,
 }
 
-fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'static str> {
+fn load_binary_image(
+    image: &[u8],
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<LoadedBinary, &'static str> {
     use mm::paging::PageFlags;
 
     let user_pml4 = mm::paging::create_user_pml4().map_err(|_| "create_user_pml4 failed")?;
@@ -2443,6 +2642,21 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
                 (parsed.entry_ip, 0)
             };
 
+            let default_unix_env: [&[u8]; 4] = [
+                b"PATH=/bin:/c/Windows/System32",
+                b"HOME=/home/roket",
+                b"LD_LIBRARY_PATH=/lib:/usr/lib",
+                b"TMPDIR=/tmp",
+            ];
+            let mut env_bytes: Vec<&[u8]> = Vec::new();
+            if envp.is_empty() {
+                env_bytes.extend_from_slice(&default_unix_env);
+            } else {
+                for &e in envp {
+                    env_bytes.push(e.as_bytes());
+                }
+            }
+
             let rsp = roket_linux::build_initial_stack_with_aux(
                 top_page_slice,
                 stack_top_vaddr,
@@ -2454,11 +2668,7 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
                     entry_ip: parsed.entry_ip,
                 },
                 &argv_bytes,
-                &[
-                    b"PATH=/bin:/c/Windows/System32",
-                    b"HOME=/home/roket",
-                    b"LD_LIBRARY_PATH=/lib:/usr/lib",
-                ],
+                &env_bytes,
             )
             .map_err(|_| "build_initial_stack failed")?;
 
@@ -2618,6 +2828,7 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
                 1,
                 1,
                 &cmdline,
+                envp,
             )
             .map_err(|_| "init_runtime_blocks failed")?;
 
@@ -2725,6 +2936,42 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
                 )
                 .map_err(|_| "bind Mach-O dylib imports failed")?;
             }
+            let top_stack_hhdm =
+                mm::phys_to_virt(top_stack_frame).map_err(|_| "phys_to_virt stack failed")?;
+            // SAFETY: `top_stack_frame` is a freshly allocated, exclusively owned 4 KiB page.
+            let top_page_slice = unsafe {
+                core::slice::from_raw_parts_mut(top_stack_hhdm.as_mut_ptr::<u8>(), mm::PAGE_SIZE)
+            };
+            let mut argv_bytes: Vec<&[u8]> = Vec::with_capacity(argv.len().max(1));
+            if argv.is_empty() {
+                argv_bytes.push(b"/bin/app.macho");
+            } else {
+                for &a in argv {
+                    argv_bytes.push(a.as_bytes());
+                }
+            }
+            let default_mac_env: [&[u8]; 4] = [
+                b"PATH=/bin:/c/Windows/System32",
+                b"HOME=/home/roket",
+                b"DYLD_LIBRARY_PATH=/usr/lib:/lib",
+                b"TMPDIR=/tmp",
+            ];
+            let mut env_bytes: Vec<&[u8]> = Vec::new();
+            if envp.is_empty() {
+                env_bytes.extend_from_slice(&default_mac_env);
+            } else {
+                for &e in envp {
+                    env_bytes.push(e.as_bytes());
+                }
+            }
+            let mac_rsp = roket_macos::build_initial_stack(
+                top_page_slice,
+                stack_top_vaddr,
+                &argv_bytes,
+                &env_bytes,
+            )
+            .map_err(|_| "build_initial_stack macos failed")?;
+
             if !arch::x86_64::syscall::register_handler(
                 roket_macos::PERSONALITY_ID,
                 personality_syscall_bridge_macos,
@@ -2739,7 +2986,7 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
             (
                 roket_macos::PERSONALITY_ID,
                 parsed.entry_ip,
-                stack_top_vaddr - 8,
+                mac_rsp,
                 0u64,
                 0u64,
             )
@@ -2761,7 +3008,7 @@ fn spawn_user_binary_module(
     image: &[u8],
     argv: &[&str],
 ) -> Result<task::ProcessId, &'static str> {
-    let loaded = load_binary_image(image, argv)?;
+    let loaded = load_binary_image(image, argv, &[])?;
 
     // Prepare neutral object table with handles 0 (stdin), 1 (stdout), 2 (stderr) bound to ConsoleObject.
     let mut table = object::ObjectTable::new(64);

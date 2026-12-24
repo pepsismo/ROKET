@@ -255,7 +255,22 @@ static int run_c_tests(void) {
     if (syscall3(4, (long)(uintptr_t)lfn_final, (long)(uintptr_t)lfn_st, 0) != 0 || *(int64_t *)(lfn_st + 48) != 16) return 71;
     if (syscall3(76, (long)(uintptr_t)lfn_final, 12, 0) != 0) return 72;
 
-    /* Cross-personality hybrid test: Linux fork() -> child execve("/c/Windows/System32/hello_win.exe", "--hybrid") */
+    /* Test traditional POSIX dup(32), mkdir(83), unlink(87 -> -EISDIR), rmdir(84 -> -ENOTDIR) */
+    if (syscall3(83, (long)(uintptr_t)"/tmp/linux_dir_ops", 0755, 0) != 0) return 73;
+    if (syscall3(87, (long)(uintptr_t)"/tmp/linux_dir_ops", 0, 0) != -21) return 74; /* -EISDIR */
+    if (syscall3(84, (long)(uintptr_t)shared_path, 0, 0) != -20) return 75;          /* -ENOTDIR */
+    if (syscall3(84, (long)(uintptr_t)"/tmp/linux_dir_ops", 0, 0) != 0) return 76;
+
+    long ro_fd = syscall6(257, -100, (long)(uintptr_t)shared_path, 0, 0, 0, 0);
+    if (ro_fd < 3) return 77;
+    long dup_fd = syscall3(32, ro_fd, 0, 0);
+    if (dup_fd < 3 || dup_fd == ro_fd) return 78;
+    syscall3(3, ro_fd, 0, 0);
+    char dbuf[8];
+    if (syscall3(0, dup_fd, (long)(uintptr_t)dbuf, 4) != 4 || dbuf[0] != 'f') return 79;
+    syscall3(3, dup_fd, 0, 0);
+
+    /* Cross-personality hybrid test: Linux fork() -> child execve("/c/Windows/System32/hello_win.exe", "--hybrid", envp) */
     long child_pid = syscall3(57, 0, 0, 0);
     if (child_pid < 0) {
         return 26;
@@ -263,7 +278,8 @@ static int run_c_tests(void) {
     if (child_pid == 0) {
         const char *win_path = "/c/Windows/System32/hello_win.exe";
         const char *win_argv[3] = { win_path, "--hybrid", NULL };
-        syscall3(59, (long)(uintptr_t)win_path, (long)(uintptr_t)win_argv, 0);
+        const char *win_envp[2] = { "ROKET_CROSS_ENV=linux-to-win-ok", NULL };
+        syscall3(59, (long)(uintptr_t)win_path, (long)(uintptr_t)win_argv, (long)(uintptr_t)win_envp);
         sys_exit_group(99);
     }
     int32_t wstatus = -1;

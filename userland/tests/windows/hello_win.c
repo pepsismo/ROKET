@@ -286,6 +286,12 @@ static NTSTATUS run_win_tests(void) {
             return 18;
         }
         NtClose(hhyb);
+
+        /* Verify Linux execve envp ("ROKET_CROSS_ENV=linux-to-win-ok") arrived in PEB->ProcessParameters->Environment (+0x80)! */
+        const uint16_t *env_w = *(const uint16_t * const *)(uintptr_t)(proc_params + 0x80);
+        if (env_w == NULL || env_w[0] != 'R' || env_w[15] != '=' || env_w[16] != 'l') {
+            return 19;
+        }
     }
 
     /* 4. Emit PASS marker using relocated pointer + NtWriteFile via IAT */

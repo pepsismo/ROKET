@@ -22,6 +22,7 @@ const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_IOCTL: u64 = 16;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
+const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
@@ -44,6 +45,9 @@ const SYS_FTRUNCATE: u64 = 77;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
 const SYS_RENAME: u64 = 82;
+const SYS_MKDIR: u64 = 83;
+const SYS_RMDIR: u64 = 84;
+const SYS_UNLINK: u64 = 87;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
 const SYS_GETDENTS64: u64 = 217;
@@ -505,8 +509,23 @@ fn sys_unlinkat(ops: &dyn SyscallHost, dirfd_raw: u64, path_ptr: u64, flags: u64
     if !path.starts_with('/') && dirfd != AT_FDCWD {
         return -EBADF;
     }
-    match ops.remove_path(path) {
+    let res = if (flags & AT_REMOVEDIR) != 0 {
+        ops.remove_dir(path)
+    } else {
+        ops.remove_file(path)
+    };
+    match res {
         Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_dup(ops: &dyn SyscallHost, old_raw: u64) -> i64 {
+    let Some(old_fd) = parse_fd(old_raw) else {
+        return -EBADF;
+    };
+    match ops.dup_handle(old_fd) {
+        Ok(new_fd) => i64::from(new_fd),
         Err(err) => to_neg_errno(err),
     }
 }
@@ -790,7 +809,7 @@ fn copy_user_cstr(ops: &dyn SyscallHost, ptr: u64, out: &mut [u8]) -> Result<usi
     Err(-EINVAL)
 }
 
-fn sys_execve(ops: &dyn SyscallHost, path_ptr: u64, argv_ptr: u64) -> i64 {
+fn sys_execve(ops: &dyn SyscallHost, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
     let mut path_buf = [0u8; MAX_PATH_LEN];
     let path_len = match copy_user_cstr(ops, path_ptr, &mut path_buf) {
         Ok(n) if n > 0 => n,
@@ -842,7 +861,41 @@ fn sys_execve(ops: &dyn SyscallHost, path_ptr: u64, argv_ptr: u64) -> i64 {
         }
     }
 
-    match ops.exec_path(path, &arg_refs[..argc]) {
+    // Copy up to 12 envp `KEY=VALUE` strings from user space (128 bytes each).
+    let mut env_storage = [[0u8; 128]; 12];
+    let mut env_lens = [0usize; 12];
+    let mut envc = 0usize;
+    if envp_ptr != 0 {
+        for i in 0..12usize {
+            let Some(slot_addr) = envp_ptr.checked_add((i * 8) as u64) else {
+                return -EFAULT;
+            };
+            let mut raw = [0u8; 8];
+            if let Err(err) = ops.copy_from_user(&mut raw, slot_addr) {
+                return to_neg_errno(err);
+            }
+            let str_ptr = u64::from_le_bytes(raw);
+            if str_ptr == 0 {
+                break;
+            }
+            match copy_user_cstr(ops, str_ptr, &mut env_storage[i]) {
+                Ok(n) => {
+                    env_lens[i] = n;
+                    envc += 1;
+                }
+                Err(e) => return e,
+            }
+        }
+    }
+    let mut env_refs: [&str; 12] = [""; 12];
+    for i in 0..envc {
+        let Ok(s) = core::str::from_utf8(&env_storage[i][..env_lens[i]]) else {
+            return -EINVAL;
+        };
+        env_refs[i] = s;
+    }
+
+    match ops.exec_path(path, &arg_refs[..argc], &env_refs[..envc]) {
         Ok(()) => 0,
         Err(err) => to_neg_errno(err),
     }
@@ -1613,6 +1666,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_IOCTL => sys_ioctl(ops, args[0], args[1], args[2]),
         SYS_WRITEV => sys_writev(ops, args[0], args[1], args[2]),
         SYS_ACCESS => sys_faccessat(ops, AT_FDCWD as i64 as u64, args[0], args[1]),
+        SYS_DUP => sys_dup(ops, args[0]),
         SYS_DUP2 => sys_dup2(ops, args[0], args[1]),
         SYS_NANOSLEEP => sys_nanosleep(ops, args[0], args[1]),
         SYS_GETPID => ops.current_pid() as i64,
@@ -1625,7 +1679,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_GETPEERNAME => sys_getpeername(ops, args[0], args[1], args[2]),
         SYS_SHUTDOWN => sys_shutdown(ops, args[0], args[1]),
         SYS_FORK => sys_fork(ops),
-        SYS_EXECVE => sys_execve(ops, args[0], args[1]),
+        SYS_EXECVE => sys_execve(ops, args[0], args[1], args[2]),
         SYS_WAIT4 => sys_wait4(ops, args[0], args[1]),
         SYS_KILL => sys_kill(ops, args[0], args[1]),
         SYS_TGKILL => sys_kill(ops, args[0], args[2]),
@@ -1642,6 +1696,9 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
             args[1],
             0,
         ),
+        SYS_MKDIR => sys_mkdirat(ops, AT_FDCWD as i64 as u64, args[0]),
+        SYS_RMDIR => sys_unlinkat(ops, AT_FDCWD as i64 as u64, args[0], AT_REMOVEDIR),
+        SYS_UNLINK => sys_unlinkat(ops, AT_FDCWD as i64 as u64, args[0], 0),
         SYS_ARCH_PRCTL => sys_arch_prctl(ops, args[0], args[1]),
         SYS_GETTID | SYS_SET_TID_ADDRESS => ops.current_tid() as i64,
         SYS_GETDENTS64 => sys_getdents64(ops, args[0], args[1], args[2]),
