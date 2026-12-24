@@ -39,8 +39,11 @@ const SYS_EXIT: u64 = 60;
 const SYS_WAIT4: u64 = 61;
 const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
+const SYS_TRUNCATE: u64 = 76;
+const SYS_FTRUNCATE: u64 = 77;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
+const SYS_RENAME: u64 = 82;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
 const SYS_GETDENTS64: u64 = 217;
@@ -53,13 +56,17 @@ const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_UNLINKAT: u64 = 263;
+const SYS_RENAMEAT: u64 = 264;
 const SYS_FACCESSAT: u64 = 269;
 const SYS_PPOLL: u64 = 271;
 const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_PIPE2: u64 = 293;
 const SYS_PRLIMIT64: u64 = 302;
+const SYS_RENAMEAT2: u64 = 316;
 const SYS_GETRANDOM: u64 = 318;
 const SYS_RSEQ: u64 = 334;
+
+const RENAME_NOREPLACE: u64 = 1;
 
 const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
@@ -1510,6 +1517,84 @@ fn sys_kill(ops: &dyn SyscallHost, pid_raw: u64, sig_raw: u64) -> i64 {
     }
 }
 
+fn sys_truncate(ops: &dyn SyscallHost, path_ptr: u64, len_raw: u64) -> i64 {
+    if (len_raw as i64) < 0 {
+        return -EINVAL;
+    }
+    let mut buf = [0u8; MAX_PATH_LEN];
+    let len = match copy_user_cstr(ops, path_ptr, &mut buf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => return -EINVAL,
+        Err(e) => return e,
+    };
+    let Ok(path) = core::str::from_utf8(&buf[..len]) else {
+        return -EINVAL;
+    };
+    match ops.truncate_path(path, len_raw) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_ftruncate(ops: &dyn SyscallHost, fd_raw: u64, len_raw: u64) -> i64 {
+    if (len_raw as i64) < 0 {
+        return -EINVAL;
+    }
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    match ops.truncate_handle(fd, len_raw) {
+        Ok(()) => 0,
+        Err(HostError::PermissionDenied) => -EINVAL,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_renameat2(
+    ops: &dyn SyscallHost,
+    old_dfd_raw: u64,
+    old_ptr: u64,
+    new_dfd_raw: u64,
+    new_ptr: u64,
+    flags: u64,
+) -> i64 {
+    if (flags & !RENAME_NOREPLACE) != 0 {
+        return -EINVAL;
+    }
+    let replace = (flags & RENAME_NOREPLACE) == 0;
+
+    let mut old_buf = [0u8; MAX_PATH_LEN];
+    let old_len = match copy_user_cstr(ops, old_ptr, &mut old_buf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => return -EINVAL,
+        Err(e) => return e,
+    };
+    let Ok(old_path) = core::str::from_utf8(&old_buf[..old_len]) else {
+        return -EINVAL;
+    };
+    if !old_path.starts_with('/') && (old_dfd_raw as i32) != AT_FDCWD {
+        return -EBADF;
+    }
+
+    let mut new_buf = [0u8; MAX_PATH_LEN];
+    let new_len = match copy_user_cstr(ops, new_ptr, &mut new_buf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => return -EINVAL,
+        Err(e) => return e,
+    };
+    let Ok(new_path) = core::str::from_utf8(&new_buf[..new_len]) else {
+        return -EINVAL;
+    };
+    if !new_path.starts_with('/') && (new_dfd_raw as i32) != AT_FDCWD {
+        return -EBADF;
+    }
+
+    match ops.rename_path(old_path, new_path, replace) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
 pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
     match nr {
         SYS_READ => sys_read(ops, args[0], args[1], args[2]),
@@ -1545,8 +1630,18 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_KILL => sys_kill(ops, args[0], args[1]),
         SYS_TGKILL => sys_kill(ops, args[0], args[2]),
         SYS_UNAME => sys_uname(ops, args[0]),
+        SYS_TRUNCATE => sys_truncate(ops, args[0], args[1]),
+        SYS_FTRUNCATE => sys_ftruncate(ops, args[0], args[1]),
         SYS_GETCWD => sys_getcwd(ops, args[0], args[1]),
         SYS_CHDIR => sys_chdir(ops, args[0]),
+        SYS_RENAME => sys_renameat2(
+            ops,
+            AT_FDCWD as i64 as u64,
+            args[0],
+            AT_FDCWD as i64 as u64,
+            args[1],
+            0,
+        ),
         SYS_ARCH_PRCTL => sys_arch_prctl(ops, args[0], args[1]),
         SYS_GETTID | SYS_SET_TID_ADDRESS => ops.current_tid() as i64,
         SYS_GETDENTS64 => sys_getdents64(ops, args[0], args[1], args[2]),
@@ -1556,11 +1651,13 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_MKDIRAT => sys_mkdirat(ops, args[0], args[1]),
         SYS_NEWFSTATAT => sys_newfstatat(ops, args[0], args[1], args[2], args[3]),
         SYS_UNLINKAT => sys_unlinkat(ops, args[0], args[1], args[2]),
+        SYS_RENAMEAT => sys_renameat2(ops, args[0], args[1], args[2], args[3], 0),
         SYS_FACCESSAT => sys_faccessat(ops, args[0], args[1], args[2]),
         SYS_PPOLL => sys_ppoll(ops, args[0], args[1], args[2]),
         SYS_SET_ROBUST_LIST => sys_set_robust_list(args[1]),
         SYS_PIPE2 => sys_pipe2(ops, args[0]),
         SYS_PRLIMIT64 => sys_prlimit64(ops, args[1], args[3]),
+        SYS_RENAMEAT2 => sys_renameat2(ops, args[0], args[1], args[2], args[3], args[4]),
         SYS_GETRANDOM => sys_getrandom(ops, args[0], args[1]),
         SYS_RSEQ => -ENOSYS,
         SYS_EXIT | SYS_EXIT_GROUP => {

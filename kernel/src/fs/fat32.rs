@@ -12,6 +12,8 @@ const ATTR_LFN: u8 = 0x0F;
 const FAT32_EOC: u32 = 0x0FFF_FFF8;
 const FAT32_EOC_MARK: u32 = 0x0FFF_FFFF;
 
+const LFN_CHAR_OFFSETS: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct Fat32Volume {
@@ -31,11 +33,12 @@ pub struct Fat32Volume {
 struct DirEntry {
     first_cluster: u32,
     size: u32,
+    attr: u8,
     is_dir: bool,
-    /// Cluster containing the 32-byte 8.3 directory entry.
-    entry_cluster: u32,
-    /// Byte offset (multiple of 32) inside `entry_cluster`.
-    entry_offset: usize,
+    /// First 32-byte slot index in the flattened directory table (first LFN slot if LFN exists, else `short_slot`).
+    first_slot: usize,
+    /// 32-byte slot index of the 8.3 directory entry in the flattened directory table.
+    short_slot: usize,
 }
 
 static ROOT_VOLUME: SpinLock<Option<Fat32Volume>> = SpinLock::new(None);
@@ -60,6 +63,41 @@ fn write_le_u32(b: &mut [u8], off: usize, val: u32) {
     b[off + 1] = bytes[1];
     b[off + 2] = bytes[2];
     b[off + 3] = bytes[3];
+}
+
+/// Computes the standard VFAT 8.3 alias checksum (`linux/fs/fat/fat.h:fat_checksum`).
+pub fn fat_checksum(short_name: &[u8; 11]) -> u8 {
+    let mut sum = 0u8;
+    for &b in short_name {
+        sum = sum.rotate_right(1).wrapping_add(b);
+    }
+    sum
+}
+
+/// Self-checks VFAT `fat_checksum` against Linux KUnit vectors and LFN slot layout at boot.
+pub fn verify_lfn_invariants() -> Result<(), &'static str> {
+    if fat_checksum(b"VMLINUX    ") != 44
+        || fat_checksum(b"README  TXT") != 115
+        || fat_checksum(b"ABCDEFGHA  ") != 98
+    {
+        return Err("fat_checksum KUnit vector mismatch");
+    }
+    let slots = build_dir_entry_slots("config.json.tmp", &[], ATTR_ARCHIVE, 42, 19)
+        .map_err(|_| "build_dir_entry_slots failed")?;
+    // "config.json.tmp" = 15 chars -> ceil(15/13) = 2 LFN slots + 1 short 8.3 slot = 3 slots.
+    if slots.len() != 3 || slots[0][0] != (0x40 | 2) || slots[1][0] != 1 {
+        return Err("LFN slot count or sequence header mismatch");
+    }
+    if slots[0][11] != ATTR_LFN || slots[1][11] != ATTR_LFN {
+        return Err("LFN attribute mismatch");
+    }
+    let mut short_arr = [0u8; 11];
+    short_arr.copy_from_slice(&slots[2][0..11]);
+    let cksum = fat_checksum(&short_arr);
+    if slots[0][13] != cksum || slots[1][13] != cksum {
+        return Err("LFN alias checksum mismatch");
+    }
+    Ok(())
 }
 
 fn parse_bpb(sector: &[u8; SECTOR_SIZE], part_lba: u64) -> Option<Fat32Volume> {
@@ -126,7 +164,6 @@ pub fn mount_root() -> Result<Fat32Volume, KernelError> {
         return Ok(vol);
     }
 
-    // Check MBR partition table entries at offset 446.
     if read_le_u16(&sector0, 510) == 0xAA55 {
         for i in 0..4 {
             let off = 446 + i * 16;
@@ -256,87 +293,150 @@ impl Fat32Volume {
         }
     }
 
-    fn find_in_dir(&self, dir_cluster: u32, target: &str) -> Result<DirEntry, KernelError> {
-        let mut cluster = dir_cluster;
-        let mut buf = vec![0u8; self.cluster_size_bytes()];
-        let mut lfn_parts: Vec<String> = Vec::new();
+    fn read_dir_table(&self, dir_cluster: u32) -> Result<(Vec<u32>, Vec<u8>), KernelError> {
+        let csize = self.cluster_size_bytes();
+        let mut clusters: Vec<u32> = Vec::new();
+        let mut table: Vec<u8> = Vec::new();
+        let mut cur = dir_cluster;
+        let mut buf = vec![0u8; csize];
 
         for _ in 0..1024 {
-            self.read_cluster(cluster, &mut buf)?;
+            self.read_cluster(cur, &mut buf)?;
+            clusters.push(cur);
+            table.extend_from_slice(&buf);
+            match self.next_cluster(cur)? {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        Ok((clusters, table))
+    }
 
-            for (idx, chunk) in buf.chunks_exact(32).enumerate() {
-                let first = chunk[0];
-                if first == 0x00 {
-                    return Err(KernelError::NotFound);
-                }
-                if first == 0xE5 {
-                    lfn_parts.clear();
-                    continue;
-                }
+    fn flush_dir_slots(
+        &self,
+        clusters: &[u32],
+        table: &[u8],
+        start_slot: usize,
+        end_slot_inclusive: usize,
+    ) -> Result<(), KernelError> {
+        let csize = self.cluster_size_bytes();
+        let slots_per_cluster = csize / 32;
+        if slots_per_cluster == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let first_c_idx = start_slot / slots_per_cluster;
+        let last_c_idx = end_slot_inclusive / slots_per_cluster;
+        for c_idx in first_c_idx..=last_c_idx {
+            let Some(&cluster) = clusters.get(c_idx) else {
+                return Err(KernelError::InvalidArgument);
+            };
+            let byte_off = c_idx * csize;
+            self.write_cluster(cluster, &table[byte_off..byte_off + csize])?;
+        }
+        Ok(())
+    }
 
-                let attr = chunk[11];
-                if attr == ATTR_LFN {
-                    let mut part = String::new();
-                    let offsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
-                    for &o in &offsets {
-                        let ch = read_le_u16(chunk, o);
-                        if ch == 0x0000 || ch == 0xFFFF {
-                            break;
-                        }
-                        if ch < 0x80 {
-                            part.push(ch as u8 as char);
-                        }
-                    }
-                    lfn_parts.push(part);
-                    continue;
-                }
+    fn find_in_table(table: &[u8], target: &str) -> Result<DirEntry, KernelError> {
+        let mut lfn_parts: Vec<String> = Vec::new();
+        let mut lfn_start_slot: Option<usize> = None;
+        let mut lfn_cksum: Option<u8> = None;
 
-                // Skip volume labels.
-                if (attr & 0x08) != 0 {
-                    lfn_parts.clear();
-                    continue;
-                }
-
-                // Reconstruct LFN (stored in reverse order) if present.
-                let lfn_name = if !lfn_parts.is_empty() {
-                    let mut full = String::new();
-                    for p in lfn_parts.iter().rev() {
-                        full.push_str(p);
-                    }
-                    lfn_parts.clear();
-                    Some(full)
-                } else {
-                    None
-                };
-
-                let short_name = decode_short_name(&chunk[0..11]);
-                let matched = lfn_name
-                    .as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(target))
-                    || short_name.eq_ignore_ascii_case(target);
-
-                if matched {
-                    let hi = u32::from(read_le_u16(chunk, 20));
-                    let lo = u32::from(read_le_u16(chunk, 26));
-                    let first_cluster = (hi << 16) | lo;
-                    let size = read_le_u32(chunk, 28);
-                    return Ok(DirEntry {
-                        first_cluster,
-                        size,
-                        is_dir: (attr & ATTR_DIRECTORY) != 0,
-                        entry_cluster: cluster,
-                        entry_offset: idx * 32,
-                    });
-                }
+        for (slot_idx, chunk) in table.chunks_exact(32).enumerate() {
+            let first = chunk[0];
+            if first == 0x00 {
+                return Err(KernelError::NotFound);
+            }
+            if first == 0xE5 {
+                lfn_parts.clear();
+                lfn_start_slot = None;
+                lfn_cksum = None;
+                continue;
             }
 
-            match self.next_cluster(cluster)? {
-                Some(next) => cluster = next,
-                None => break,
+            let attr = chunk[11];
+            if attr == ATTR_LFN {
+                if (first & 0x40) != 0 || lfn_start_slot.is_none() {
+                    lfn_parts.clear();
+                    lfn_start_slot = Some(slot_idx);
+                    lfn_cksum = Some(chunk[13]);
+                } else if lfn_cksum != Some(chunk[13]) {
+                    lfn_parts.clear();
+                    lfn_start_slot = None;
+                    lfn_cksum = None;
+                    continue;
+                }
+                let mut part = String::new();
+                for &o in &LFN_CHAR_OFFSETS {
+                    let ch = read_le_u16(chunk, o);
+                    if ch == 0x0000 || ch == 0xFFFF {
+                        break;
+                    }
+                    if let Some(c) = char::from_u32(u32::from(ch)) {
+                        part.push(c);
+                    }
+                }
+                lfn_parts.push(part);
+                continue;
+            }
+
+            if (attr & 0x08) != 0 {
+                lfn_parts.clear();
+                lfn_start_slot = None;
+                lfn_cksum = None;
+                continue;
+            }
+
+            let mut short_arr = [0u8; 11];
+            short_arr.copy_from_slice(&chunk[0..11]);
+            let valid_lfn =
+                !lfn_parts.is_empty() && lfn_cksum == Some(fat_checksum(&short_arr));
+            let first_slot = if valid_lfn {
+                lfn_start_slot.unwrap_or(slot_idx)
+            } else {
+                slot_idx
+            };
+
+            let lfn_name = if valid_lfn {
+                let mut full = String::new();
+                for p in lfn_parts.iter().rev() {
+                    full.push_str(p);
+                }
+                Some(full)
+            } else {
+                None
+            };
+            lfn_parts.clear();
+            lfn_start_slot = None;
+            lfn_cksum = None;
+
+            let short_name = decode_short_name(&short_arr);
+            let matched = lfn_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(target))
+                || short_name.eq_ignore_ascii_case(target);
+
+            if matched {
+                let hi = u32::from(read_le_u16(chunk, 20));
+                let lo = u32::from(read_le_u16(chunk, 26));
+                let first_cluster = (hi << 16) | lo;
+                let size = read_le_u32(chunk, 28);
+                return Ok(DirEntry {
+                    first_cluster,
+                    size,
+                    attr,
+                    is_dir: (attr & ATTR_DIRECTORY) != 0,
+                    first_slot,
+                    short_slot: slot_idx,
+                });
             }
         }
 
         Err(KernelError::NotFound)
+    }
+
+    fn find_in_dir(&self, dir_cluster: u32, target: &str) -> Result<DirEntry, KernelError> {
+        let (_clusters, table) = self.read_dir_table(dir_cluster)?;
+        Self::find_in_table(&table, target)
     }
 
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, KernelError> {
@@ -387,74 +487,72 @@ impl Fat32Volume {
     }
 
     pub fn list_dir(&self, path: &str) -> Result<Vec<(String, bool)>, KernelError> {
-        let mut dir_cluster = self.root_cluster;
-        for component in path.split('/').filter(|s| !s.is_empty()) {
-            let found = self.find_in_dir(dir_cluster, component)?;
-            if !found.is_dir {
-                return Err(KernelError::InvalidArgument);
-            }
-            dir_cluster = found.first_cluster;
-        }
+        let dir_cluster = self.resolve_dir(path)?;
+        let (_clusters, table) = self.read_dir_table(dir_cluster)?;
 
         let mut results: Vec<(String, bool)> = Vec::new();
-        let mut cluster = dir_cluster;
-        let mut buf = vec![0u8; self.cluster_size_bytes()];
         let mut lfn_parts: Vec<String> = Vec::new();
+        let mut lfn_cksum: Option<u8> = None;
 
-        for _ in 0..1024 {
-            self.read_cluster(cluster, &mut buf)?;
-
-            for chunk in buf.chunks_exact(32) {
-                let first = chunk[0];
-                if first == 0x00 {
-                    return Ok(results);
-                }
-                if first == 0xE5 {
-                    lfn_parts.clear();
-                    continue;
-                }
-
-                let attr = chunk[11];
-                if attr == ATTR_LFN {
-                    let mut part = String::new();
-                    let offsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
-                    for &o in &offsets {
-                        let ch = read_le_u16(chunk, o);
-                        if ch == 0x0000 || ch == 0xFFFF {
-                            break;
-                        }
-                        if ch < 0x80 {
-                            part.push(ch as u8 as char);
-                        }
-                    }
-                    lfn_parts.push(part);
-                    continue;
-                }
-
-                if (attr & 0x08) != 0 {
-                    lfn_parts.clear();
-                    continue;
-                }
-
-                let name = if !lfn_parts.is_empty() {
-                    let mut full = String::new();
-                    for p in lfn_parts.iter().rev() {
-                        full.push_str(p);
-                    }
-                    lfn_parts.clear();
-                    full
-                } else {
-                    decode_short_name(&chunk[0..11])
-                };
-
-                if name != "." && name != ".." {
-                    results.push((name, (attr & ATTR_DIRECTORY) != 0));
-                }
+        for chunk in table.chunks_exact(32) {
+            let first = chunk[0];
+            if first == 0x00 {
+                break;
+            }
+            if first == 0xE5 {
+                lfn_parts.clear();
+                lfn_cksum = None;
+                continue;
             }
 
-            match self.next_cluster(cluster)? {
-                Some(next) => cluster = next,
-                None => break,
+            let attr = chunk[11];
+            if attr == ATTR_LFN {
+                if (first & 0x40) != 0 || lfn_cksum.is_none() {
+                    lfn_parts.clear();
+                    lfn_cksum = Some(chunk[13]);
+                } else if lfn_cksum != Some(chunk[13]) {
+                    lfn_parts.clear();
+                    lfn_cksum = None;
+                    continue;
+                }
+                let mut part = String::new();
+                for &o in &LFN_CHAR_OFFSETS {
+                    let ch = read_le_u16(chunk, o);
+                    if ch == 0x0000 || ch == 0xFFFF {
+                        break;
+                    }
+                    if let Some(c) = char::from_u32(u32::from(ch)) {
+                        part.push(c);
+                    }
+                }
+                lfn_parts.push(part);
+                continue;
+            }
+
+            if (attr & 0x08) != 0 {
+                lfn_parts.clear();
+                lfn_cksum = None;
+                continue;
+            }
+
+            let mut short_arr = [0u8; 11];
+            short_arr.copy_from_slice(&chunk[0..11]);
+            let valid_lfn =
+                !lfn_parts.is_empty() && lfn_cksum == Some(fat_checksum(&short_arr));
+            let name = if valid_lfn {
+                let mut full = String::new();
+                for p in lfn_parts.iter().rev() {
+                    full.push_str(p);
+                }
+                full
+            } else {
+                decode_short_name(&short_arr)
+            };
+            lfn_parts.clear();
+            lfn_cksum = None;
+
+            if name != "." && name != ".." {
+                results.push((name, (attr & ATTR_DIRECTORY) != 0));
             }
         }
 
@@ -501,56 +599,45 @@ impl Fat32Volume {
         Ok(first)
     }
 
-    fn insert_dir_entry(
+    fn insert_named_entry(
         &self,
         dir_cluster: u32,
-        short_name: &[u8; 11],
+        leaf_name: &str,
         attr: u8,
         first_cluster: u32,
         size: u32,
     ) -> Result<(), KernelError> {
-        let mut entry = [0u8; 32];
-        entry[0..11].copy_from_slice(short_name);
-        entry[11] = attr;
-        write_le_u16(&mut entry, 20, ((first_cluster >> 16) & 0xFFFF) as u16);
-        write_le_u16(&mut entry, 26, (first_cluster & 0xFFFF) as u16);
-        write_le_u32(&mut entry, 28, size);
-
         let csize = self.cluster_size_bytes();
-        let mut buf = vec![0u8; csize];
-        let mut cluster = dir_cluster;
+        let (mut clusters, mut table) = self.read_dir_table(dir_cluster)?;
+        let slots = build_dir_entry_slots(leaf_name, &table, attr, first_cluster, size)?;
+        let needed = slots.len();
 
-        for _ in 0..1024 {
-            self.read_cluster(cluster, &mut buf)?;
-            for off in (0..csize).step_by(32) {
-                let first = buf[off];
-                if first == 0x00 || first == 0xE5 {
-                    buf[off..off + 32].copy_from_slice(&entry);
-                    self.write_cluster(cluster, &buf)?;
-                    return Ok(());
-                }
+        let start_slot = loop {
+            if let Some(pos) = find_contiguous_free_slots(&table, needed) {
+                break pos;
             }
-            match self.next_cluster(cluster)? {
-                Some(next) => cluster = next,
-                None => {
-                    let new_c = self.alloc_cluster()?;
-                    self.set_fat_entry(cluster, new_c)?;
-                    buf.fill(0);
-                    buf[0..32].copy_from_slice(&entry);
-                    self.write_cluster(new_c, &buf)?;
-                    return Ok(());
-                }
-            }
+            let last_cluster = *clusters.last().ok_or(KernelError::InvalidArgument)?;
+            let new_c = self.alloc_cluster()?;
+            self.set_fat_entry(last_cluster, new_c)?;
+            clusters.push(new_c);
+            table.resize(table.len() + csize, 0);
+        };
+
+        for (i, slot) in slots.iter().enumerate() {
+            let off = (start_slot + i) * 32;
+            table[off..off + 32].copy_from_slice(slot);
         }
-        Err(KernelError::OutOfMemory)
+
+        self.flush_dir_slots(&clusters, &table, start_slot, start_slot + needed - 1)
     }
 
     pub fn write_file(&self, path: &str, data: &[u8]) -> Result<(), KernelError> {
         let (parent, leaf) = split_parent_leaf(path)?;
         let dir_cluster = self.resolve_dir(parent)?;
         let size_u32 = u32::try_from(data.len()).map_err(|_| KernelError::OutOfMemory)?;
+        let (clusters, mut table) = self.read_dir_table(dir_cluster)?;
 
-        match self.find_in_dir(dir_cluster, leaf) {
+        match Self::find_in_table(&table, leaf) {
             Ok(existing) => {
                 if existing.is_dir {
                     return Err(KernelError::InvalidArgument);
@@ -559,22 +646,26 @@ impl Fat32Volume {
                     self.free_chain(existing.first_cluster)?;
                 }
                 let new_first = self.write_data_chain(data)?;
-                let mut buf = vec![0u8; self.cluster_size_bytes()];
-                self.read_cluster(existing.entry_cluster, &mut buf)?;
-                let off = existing.entry_offset;
-                write_le_u16(&mut buf, off + 20, ((new_first >> 16) & 0xFFFF) as u16);
-                write_le_u16(&mut buf, off + 26, (new_first & 0xFFFF) as u16);
-                write_le_u32(&mut buf, off + 28, size_u32);
-                self.write_cluster(existing.entry_cluster, &buf)?;
-                Ok(())
+                let off = existing.short_slot * 32;
+                write_le_u16(&mut table, off + 20, ((new_first >> 16) & 0xFFFF) as u16);
+                write_le_u16(&mut table, off + 26, (new_first & 0xFFFF) as u16);
+                write_le_u32(&mut table, off + 28, size_u32);
+                self.flush_dir_slots(&clusters, &table, existing.short_slot, existing.short_slot)
             }
             Err(KernelError::NotFound) => {
-                let short = encode_short_name(leaf)?;
                 let first_cluster = self.write_data_chain(data)?;
-                self.insert_dir_entry(dir_cluster, &short, ATTR_ARCHIVE, first_cluster, size_u32)
+                self.insert_named_entry(dir_cluster, leaf, ATTR_ARCHIVE, first_cluster, size_u32)
             }
             Err(e) => Err(e),
         }
+    }
+
+    pub fn truncate_file(&self, path: &str, new_len: u64) -> Result<(), KernelError> {
+        let target_len = usize::try_from(new_len).map_err(|_| KernelError::OutOfMemory)?;
+        let _ = u32::try_from(target_len).map_err(|_| KernelError::OutOfMemory)?;
+        let mut data = self.read_file(path)?;
+        data.resize(target_len, 0);
+        self.write_file(path, &data)
     }
 
     pub fn create_dir(&self, path: &str) -> Result<(), KernelError> {
@@ -583,10 +674,9 @@ impl Fat32Volume {
         if self.find_in_dir(parent_cluster, leaf).is_ok() {
             return Err(KernelError::AlreadyExists);
         }
-        let short = encode_short_name(leaf)?;
+        validate_vfat_name(leaf)?;
         let new_cluster = self.alloc_cluster()?;
 
-        // Initialize mandatory '.' and '..' entries in the new directory cluster.
         let mut dir_buf = vec![0u8; self.cluster_size_bytes()];
         let dot: [u8; 11] = *b".          ";
         let dotdot: [u8; 11] = *b"..         ";
@@ -606,13 +696,14 @@ impl Fat32Volume {
         write_le_u16(&mut dir_buf, 58, (parent_ref & 0xFFFF) as u16);
         self.write_cluster(new_cluster, &dir_buf)?;
 
-        self.insert_dir_entry(parent_cluster, &short, ATTR_DIRECTORY, new_cluster, 0)
+        self.insert_named_entry(parent_cluster, leaf, ATTR_DIRECTORY, new_cluster, 0)
     }
 
     pub fn remove_entry(&self, path: &str) -> Result<(), KernelError> {
         let (parent, leaf) = split_parent_leaf(path)?;
         let parent_cluster = self.resolve_dir(parent)?;
-        let found = self.find_in_dir(parent_cluster, leaf)?;
+        let (clusters, mut table) = self.read_dir_table(parent_cluster)?;
+        let found = Self::find_in_table(&table, leaf)?;
 
         if found.is_dir {
             let children = self.list_dir(path)?;
@@ -621,26 +712,123 @@ impl Fat32Volume {
             }
         }
 
-        // Mark 8.3 entry (and immediately preceding LFN entries in the same cluster) deleted.
-        let mut buf = vec![0u8; self.cluster_size_bytes()];
-        self.read_cluster(found.entry_cluster, &mut buf)?;
-        buf[found.entry_offset] = 0xE5;
-        let mut back = found.entry_offset;
-        while back >= 32 {
-            back -= 32;
-            if buf[back + 11] == ATTR_LFN && buf[back] != 0xE5 {
-                buf[back] = 0xE5;
-            } else {
-                break;
-            }
+        for s in found.first_slot..=found.short_slot {
+            table[s * 32] = 0xE5;
         }
-        self.write_cluster(found.entry_cluster, &buf)?;
+        self.flush_dir_slots(&clusters, &table, found.first_slot, found.short_slot)?;
 
         if found.first_cluster >= 2 {
             self.free_chain(found.first_cluster)?;
         }
         Ok(())
     }
+
+    pub fn rename_entry(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        replace_existing: bool,
+    ) -> Result<(), KernelError> {
+        let (old_parent, old_leaf) = split_parent_leaf(old_path)?;
+        let (new_parent, new_leaf) = split_parent_leaf(new_path)?;
+        validate_vfat_name(new_leaf)?;
+
+        let old_p_cluster = self.resolve_dir(old_parent)?;
+        let new_p_cluster = self.resolve_dir(new_parent)?;
+
+        let (_old_clusters_initial, old_table_initial) = self.read_dir_table(old_p_cluster)?;
+        let old_entry = Self::find_in_table(&old_table_initial, old_leaf)?;
+
+        let (_new_clusters_check, new_table_check) = self.read_dir_table(new_p_cluster)?;
+        if let Ok(dst_entry) = Self::find_in_table(&new_table_check, new_leaf) {
+            let same_physical_entry =
+                old_p_cluster == new_p_cluster && dst_entry.short_slot == old_entry.short_slot;
+            if same_physical_entry {
+                if old_leaf == new_leaf {
+                    return Ok(());
+                }
+                // Case-only rename in the same directory: delete old slots (preserving clusters) and insert new casing.
+                let (clusters, mut table) = self.read_dir_table(old_p_cluster)?;
+                for s in old_entry.first_slot..=old_entry.short_slot {
+                    table[s * 32] = 0xE5;
+                }
+                self.flush_dir_slots(&clusters, &table, old_entry.first_slot, old_entry.short_slot)?;
+                return self.insert_named_entry(
+                    new_p_cluster,
+                    new_leaf,
+                    old_entry.attr,
+                    old_entry.first_cluster,
+                    old_entry.size,
+                );
+            }
+            if !replace_existing {
+                return Err(KernelError::AlreadyExists);
+            }
+            if old_entry.is_dir != dst_entry.is_dir {
+                return Err(KernelError::InvalidArgument);
+            }
+            self.remove_entry(new_path)?;
+        }
+
+        // Insert new directory entry referencing the exact same `first_cluster` and `size` (O(1) data-preserving move).
+        self.insert_named_entry(
+            new_p_cluster,
+            new_leaf,
+            old_entry.attr,
+            old_entry.first_cluster,
+            old_entry.size,
+        )?;
+
+        // Mark ONLY the old directory slots deleted (`0xE5`), without freeing `old_entry.first_cluster`.
+        let (old_clusters, mut old_table) = self.read_dir_table(old_p_cluster)?;
+        for s in old_entry.first_slot..=old_entry.short_slot {
+            old_table[s * 32] = 0xE5;
+        }
+        self.flush_dir_slots(
+            &old_clusters,
+            &old_table,
+            old_entry.first_slot,
+            old_entry.short_slot,
+        )?;
+
+        // If a directory moved to a different parent directory, update its `..` entry.
+        if old_entry.is_dir && old_p_cluster != new_p_cluster && old_entry.first_cluster >= 2 {
+            let mut dir_buf = vec![0u8; self.cluster_size_bytes()];
+            self.read_cluster(old_entry.first_cluster, &mut dir_buf)?;
+            let parent_ref = if new_p_cluster == self.root_cluster {
+                0
+            } else {
+                new_p_cluster
+            };
+            write_le_u16(&mut dir_buf, 52, ((parent_ref >> 16) & 0xFFFF) as u16);
+            write_le_u16(&mut dir_buf, 58, (parent_ref & 0xFFFF) as u16);
+            self.write_cluster(old_entry.first_cluster, &dir_buf)?;
+        }
+
+        Ok(())
+    }
+}
+
+fn find_contiguous_free_slots(table: &[u8], needed: usize) -> Option<usize> {
+    if needed == 0 {
+        return Some(0);
+    }
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
+    for (idx, chunk) in table.chunks_exact(32).enumerate() {
+        if chunk[0] == 0x00 || chunk[0] == 0xE5 {
+            if run_len == 0 {
+                run_start = idx;
+            }
+            run_len += 1;
+            if run_len >= needed {
+                return Some(run_start);
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    None
 }
 
 fn split_parent_leaf(path: &str) -> Result<(&str, &str), KernelError> {
@@ -666,33 +854,238 @@ fn split_parent_leaf(path: &str) -> Result<(&str, &str), KernelError> {
     }
 }
 
-fn encode_short_name(name: &str) -> Result<[u8; 11], KernelError> {
-    if name.is_empty() || name.starts_with('.') {
+fn validate_vfat_name(name: &str) -> Result<(), KernelError> {
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(' ') || name.ends_with('.')
+    {
         return Err(KernelError::InvalidArgument);
     }
-    let mut out = [b' '; 11];
-    let (base, ext) = match name.rfind('.') {
-        Some(dot) => (&name[..dot], &name[dot + 1..]),
+    let mut count = 0usize;
+    for c in name.chars() {
+        count += 1;
+        if count > 255 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let cp = c as u32;
+        if cp < 0x20 || cp > 0xFFFF {
+            return Err(KernelError::InvalidArgument);
+        }
+        if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            return Err(KernelError::InvalidArgument);
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_strict_83_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b'_'
+            | b'-'
+            | b'~'
+            | b'!'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'@'
+            | b'^'
+            | b'`'
+            | b'{'
+            | b'}'
+    )
+}
+
+fn try_encode_strict_upper_83(name: &str) -> Option<[u8; 11]> {
+    if name.is_empty() || name.starts_with('.') {
+        return None;
+    }
+    let mut dot_count = 0usize;
+    let mut dot_pos = None;
+    for (i, b) in name.bytes().enumerate() {
+        if b == b'.' {
+            dot_count += 1;
+            if dot_count > 1 {
+                return None;
+            }
+            dot_pos = Some(i);
+        } else if !is_valid_strict_83_byte(b) {
+            return None;
+        }
+    }
+    let (base, ext) = match dot_pos {
+        Some(d) => (&name[..d], &name[d + 1..]),
         None => (name, ""),
     };
     if base.is_empty() || base.len() > 8 || ext.len() > 3 {
-        return Err(KernelError::InvalidArgument);
+        return None;
     }
-    for (i, b) in base.bytes().enumerate() {
-        out[i] = sanitize_short_char(b)?;
-    }
-    for (i, b) in ext.bytes().enumerate() {
-        out[8 + i] = sanitize_short_char(b)?;
-    }
-    Ok(out)
+    let mut out = [b' '; 11];
+    out[..base.len()].copy_from_slice(base.as_bytes());
+    out[8..8 + ext.len()].copy_from_slice(ext.as_bytes());
+    Some(out)
 }
 
-fn sanitize_short_char(b: u8) -> Result<u8, KernelError> {
-    match b {
-        b'a'..=b'z' => Ok(b - b'a' + b'A'),
-        b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'~' | b'!' | b'#' | b'$' => Ok(b),
-        _ => Err(KernelError::InvalidArgument),
+fn short_alias_exists_in_table(table: &[u8], candidate: &[u8; 11]) -> bool {
+    for chunk in table.chunks_exact(32) {
+        let first = chunk[0];
+        if first == 0x00 {
+            break;
+        }
+        if first == 0xE5 || chunk[11] == ATTR_LFN || (chunk[11] & 0x08) != 0 {
+            continue;
+        }
+        if &chunk[0..11] == candidate {
+            return true;
+        }
     }
+    false
+}
+
+fn sanitize_alias_char(c: char) -> Option<u8> {
+    if c.is_ascii() {
+        let b = (c as u8).to_ascii_uppercase();
+        if is_valid_strict_83_byte(b) {
+            return Some(b);
+        }
+        if b == b' ' || b == b'.' {
+            return None;
+        }
+    }
+    Some(b'_')
+}
+
+fn generate_unique_short_alias(name: &str, dir_table: &[u8]) -> Result<[u8; 11], KernelError> {
+    let trimmed = name.trim_start_matches(['.', ' ']);
+    let (raw_base, raw_ext) = match trimmed.rfind('.') {
+        Some(dot) if dot > 0 => (&trimmed[..dot], &trimmed[dot + 1..]),
+        _ => (trimmed, ""),
+    };
+
+    let mut base_clean: Vec<u8> = Vec::new();
+    for c in raw_base.chars() {
+        if let Some(b) = sanitize_alias_char(c) {
+            base_clean.push(b);
+            if base_clean.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if base_clean.is_empty() {
+        base_clean.extend_from_slice(b"FILE");
+    }
+
+    let mut ext_clean: Vec<u8> = Vec::new();
+    for c in raw_ext.chars() {
+        if let Some(b) = sanitize_alias_char(c) {
+            ext_clean.push(b);
+            if ext_clean.len() >= 3 {
+                break;
+            }
+        }
+    }
+
+    for tail in 1u32..=999 {
+        let mut suffix = [0u8; 4];
+        let suffix_len = if tail < 10 {
+            suffix[0] = b'~';
+            suffix[1] = b'0' + (tail as u8);
+            2
+        } else if tail < 100 {
+            suffix[0] = b'~';
+            suffix[1] = b'0' + ((tail / 10) as u8);
+            suffix[2] = b'0' + ((tail % 10) as u8);
+            3
+        } else {
+            suffix[0] = b'~';
+            suffix[1] = b'0' + ((tail / 100) as u8);
+            suffix[2] = b'0' + (((tail / 10) % 10) as u8);
+            suffix[3] = b'0' + ((tail % 10) as u8);
+            4
+        };
+
+        let prefix_len = base_clean.len().min(8 - suffix_len);
+        let mut candidate = [b' '; 11];
+        candidate[..prefix_len].copy_from_slice(&base_clean[..prefix_len]);
+        candidate[prefix_len..prefix_len + suffix_len].copy_from_slice(&suffix[..suffix_len]);
+        candidate[8..8 + ext_clean.len()].copy_from_slice(&ext_clean);
+
+        if !short_alias_exists_in_table(dir_table, &candidate) {
+            return Ok(candidate);
+        }
+    }
+
+    Err(KernelError::AlreadyExists)
+}
+
+fn make_short_dir_slot(
+    short_name: &[u8; 11],
+    attr: u8,
+    first_cluster: u32,
+    size: u32,
+) -> [u8; 32] {
+    let mut entry = [0u8; 32];
+    entry[0..11].copy_from_slice(short_name);
+    entry[11] = attr;
+    write_le_u16(&mut entry, 20, ((first_cluster >> 16) & 0xFFFF) as u16);
+    write_le_u16(&mut entry, 26, (first_cluster & 0xFFFF) as u16);
+    write_le_u32(&mut entry, 28, size);
+    entry
+}
+
+fn build_dir_entry_slots(
+    name: &str,
+    dir_table: &[u8],
+    attr: u8,
+    first_cluster: u32,
+    size: u32,
+) -> Result<Vec<[u8; 32]>, KernelError> {
+    validate_vfat_name(name)?;
+
+    if let Some(short) = try_encode_strict_upper_83(name)
+        && !short_alias_exists_in_table(dir_table, &short)
+    {
+        return Ok(vec![make_short_dir_slot(&short, attr, first_cluster, size)]);
+    }
+
+    let alias = generate_unique_short_alias(name, dir_table)?;
+    let cksum = fat_checksum(&alias);
+    let utf16: Vec<u16> = name.chars().map(|c| c as u16).collect();
+    let nr_lfn = utf16.len().div_ceil(13);
+    if nr_lfn == 0 || nr_lfn > 20 {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    let mut slots = Vec::with_capacity(nr_lfn + 1);
+    for seq in (1..=nr_lfn).rev() {
+        let mut slot = [0u8; 32];
+        slot[0] = (seq as u8) | if seq == nr_lfn { 0x40 } else { 0 };
+        slot[11] = ATTR_LFN;
+        slot[12] = 0;
+        slot[13] = cksum;
+        write_le_u16(&mut slot, 26, 0);
+
+        let base_idx = (seq - 1) * 13;
+        for (k, &off) in LFN_CHAR_OFFSETS.iter().enumerate() {
+            let u_idx = base_idx + k;
+            let word = if u_idx < utf16.len() {
+                utf16[u_idx]
+            } else if u_idx == utf16.len() {
+                0x0000
+            } else {
+                0xFFFF
+            };
+            write_le_u16(&mut slot, off, word);
+        }
+        slots.push(slot);
+    }
+
+    slots.push(make_short_dir_slot(&alias, attr, first_cluster, size));
+    Ok(slots)
 }
 
 fn decode_short_name(raw: &[u8]) -> String {
@@ -728,7 +1121,14 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<(), KernelError> {
     vol.write_file(path, data)
 }
 
-/// Creates a new directory on the mounted root FAT32 volume.
+/// Truncates or zero-extends an existing file on the mounted root FAT32 volume.
+pub fn truncate_file(path: &str, new_len: u64) -> Result<(), KernelError> {
+    let guard = ROOT_VOLUME.lock_irqsave();
+    let vol = guard.as_ref().ok_or(KernelError::NotFound)?;
+    vol.truncate_file(path, new_len)
+}
+
+/// Creates a new directory on the mounted root FAT32 volume (with VFAT LFN support).
 pub fn create_dir(path: &str) -> Result<(), KernelError> {
     let guard = ROOT_VOLUME.lock_irqsave();
     let vol = guard.as_ref().ok_or(KernelError::NotFound)?;
@@ -740,4 +1140,15 @@ pub fn remove_entry(path: &str) -> Result<(), KernelError> {
     let guard = ROOT_VOLUME.lock_irqsave();
     let vol = guard.as_ref().ok_or(KernelError::NotFound)?;
     vol.remove_entry(path)
+}
+
+/// Renames or moves a file or directory on the mounted root FAT32 volume without copying data clusters.
+pub fn rename_entry(
+    old_path: &str,
+    new_path: &str,
+    replace_existing: bool,
+) -> Result<(), KernelError> {
+    let guard = ROOT_VOLUME.lock_irqsave();
+    let vol = guard.as_ref().ok_or(KernelError::NotFound)?;
+    vol.rename_entry(old_path, new_path, replace_existing)
 }

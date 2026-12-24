@@ -54,6 +54,11 @@ __declspec(dllimport) BOOL WriteFile(
 __declspec(dllimport) BOOL CloseHandle(HANDLE hObject);
 __declspec(dllimport) DWORD GetCurrentDirectoryA(DWORD nBufferLength, char *lpBuffer);
 __declspec(dllimport) BOOL SetCurrentDirectoryA(LPCSTR lpPathName);
+__declspec(dllimport) BOOL CreateDirectoryA(LPCSTR lpPathName, void *lpSecurityAttributes);
+__declspec(dllimport) BOOL DeleteFileA(LPCSTR lpFileName);
+__declspec(dllimport) BOOL MoveFileA(LPCSTR lpExistingFileName, LPCSTR lpNewFileName);
+__declspec(dllimport) DWORD SetFilePointer(HANDLE hFile, int32_t lDistanceToMove, int32_t *lpDistanceToMoveHigh, DWORD dwMoveMethod);
+__declspec(dllimport) BOOL SetEndOfFile(HANDLE hFile);
 __declspec(dllimport) __attribute__((noreturn)) void ExitProcess(uint32_t uExitCode);
 __declspec(dllimport) uint64_t roket_dll_mix(uint64_t a, uint64_t b);
 
@@ -131,6 +136,42 @@ __attribute__((used)) static void win32_main(void) {
     if (!WriteFile(hOutTxt, note, 17, &nwritten, NULL) || nwritten != 17) ExitProcess(20);
     if (!CloseHandle(hOutTxt)) ExitProcess(21);
 
+    /* 3c. Installer pattern on C:\Program Files\RoketDemo (VFAT LFN + SetEndOfFile + MoveFileA)! */
+    (void)CreateDirectoryA("C:\\Program Files\\RoketDemo", NULL);
+    if (!SetCurrentDirectoryA("C:\\Program Files\\RoketDemo")) ExitProcess(22);
+    (void)DeleteFileA("config.json");
+    HANDLE hStage = CreateFileA(
+        "config.json.tmp",
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        NULL,
+        CREATE_ALWAYS,
+        0,
+        NULL
+    );
+    if (hStage == INVALID_HANDLE_VALUE) ExitProcess(23);
+    const char *raw_cfg = "{\"app\":\"roket-v1\"}\nTRAILING_EXTRA_BYTES";
+    if (!WriteFile(hStage, raw_cfg, 39, &nwritten, NULL) || nwritten != 39) ExitProcess(24);
+    if (SetFilePointer(hStage, 19, NULL, 0 /* FILE_BEGIN */) != 19) ExitProcess(25);
+    if (!SetEndOfFile(hStage)) ExitProcess(26);
+    if (!CloseHandle(hStage)) ExitProcess(27);
+
+    if (!MoveFileA("config.json.tmp", "config.json")) ExitProcess(28);
+    /* MoveFileA onto an existing target without replace must fail (0) */
+    HANDLE hDup = CreateFileA("dup.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (hDup == INVALID_HANDLE_VALUE) ExitProcess(29);
+    CloseHandle(hDup);
+    if (MoveFileA("dup.tmp", "config.json") != 0) ExitProcess(30);
+    if (!DeleteFileA("dup.tmp")) ExitProcess(31);
+
+    HANDLE hCheck = CreateFileA("config.json", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (hCheck == INVALID_HANDLE_VALUE) ExitProcess(32);
+    nread = 0;
+    if (!ReadFile(hCheck, buf, 64, &nread, NULL) || nread != 19 || buf[0] != '{' || buf[17] != '}') {
+        ExitProcess(33);
+    }
+    CloseHandle(hCheck);
+
     if (!HeapFree(hHeap, 0, buf)) ExitProcess(10);
 
     /* 4. GetTickCount64 + Sleep(12) */
@@ -142,7 +183,7 @@ __attribute__((used)) static void win32_main(void) {
     /* 5. Call real external PE32+ roket_ext.dll loaded dynamically from FAT32! */
     if (roket_dll_mix(10, 32) != 1039ULL) ExitProcess(13);
 
-    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll C:+Z:+cwd+Heap+Sleep+DLL)\n";
+    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll C:+Z:+LFN+MoveFileA+SetEndOfFile+DLL)\n";
     DWORD len = c_strlen(msg);
     DWORD written = 0;
     if (!WriteFile(hOut, msg, len, &written, NULL) || written != len) {

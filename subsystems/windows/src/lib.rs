@@ -11,12 +11,21 @@ pub const PERSONALITY_ID: u8 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostError {
     NotFound,
+    AlreadyExists,
+    Busy,
     BadHandle,
     OutOfMemory,
     PermissionDenied,
     BadAddress,
     InvalidArgument,
     NotSupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekWhence {
+    Start(u64),
+    Current(i64),
+    End(i64),
 }
 
 /// Neutral segment descriptor returned by the PE32+ loader to `kernel/`.
@@ -88,10 +97,15 @@ pub trait SyscallHost {
     fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), HostError>;
     fn open_file(&self, path: &str, create: bool, truncate: bool, writable: bool)
         -> Result<u32, HostError>;
+    fn create_dir(&self, path: &str) -> Result<(), HostError>;
+    fn remove_path(&self, path: &str) -> Result<(), HostError>;
+    fn rename_path(&self, old_path: &str, new_path: &str, replace: bool) -> Result<(), HostError>;
     fn get_cwd(&self, buf: &mut [u8]) -> Result<usize, HostError>;
     fn set_cwd(&self, path: &str) -> Result<(), HostError>;
     fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, HostError>;
     fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, HostError>;
+    fn seek_handle(&self, handle: u32, whence: SeekWhence) -> Result<u64, HostError>;
+    fn truncate_handle(&self, handle: u32, new_len: u64) -> Result<(), HostError>;
     fn close_handle(&self, handle: u32) -> Result<(), HostError>;
     fn reserve_memory(&self, hint: Option<u64>, len: usize, perms: MapPerms) -> Result<u64, HostError>;
     fn commit_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;

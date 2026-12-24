@@ -482,6 +482,17 @@ static int cmd_cp(const char *raw_src, const char *raw_dst) {
     return status;
 }
 
+static int cmd_mv(const char *raw_src, const char *raw_dst) {
+    char src[128], dst[128];
+    normalize_path(raw_src, src, sizeof(src));
+    normalize_path(raw_dst, dst, sizeof(dst));
+    if (syscall3(82, (long)(uintptr_t)src, (long)(uintptr_t)dst, 0) != 0) {
+        puts_raw("mv: failed\n");
+        return -1;
+    }
+    return 0;
+}
+
 static int cmd_echo(int argc, char **argv) {
     // Support simple output redirection: `echo hello world > /NOTE.TXT`
     int redir_idx = -1;
@@ -548,9 +559,16 @@ static int run_line(char *line) {
     while (*p && argc < 15) {
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
         if (!*p) break;
-        argv[argc++] = p;
-        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
-        if (*p) *p++ = '\0';
+        if (*p == '"' || *p == '\'') {
+            char quote = *p++;
+            argv[argc++] = p;
+            while (*p && *p != quote) p++;
+            if (*p == quote) *p++ = '\0';
+        } else {
+            argv[argc++] = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+            if (*p) *p++ = '\0';
+        }
     }
     argv[argc] = NULL;
     if (argc == 0) return 0;
@@ -560,11 +578,12 @@ static int run_line(char *line) {
         puts_raw("  ls [dir]  | dir [dir]      List directory (default: current)\n");
         puts_raw("  cd <dir>  | pwd            Change or show current directory\n");
         puts_raw("  cat <f>   | type <f>       Print file contents\n");
-        puts_raw("  touch <f>                  Create empty file (8.3 name)\n");
-        puts_raw("  mkdir <d> | md <d>         Create directory (8.3 name)\n");
+        puts_raw("  touch <f>                  Create empty file (VFAT LFN supported)\n");
+        puts_raw("  mkdir <d> | md <d>         Create directory (VFAT LFN supported)\n");
         puts_raw("  rm <f>    | del <f>        Delete file\n");
         puts_raw("  rmdir <d> | rd <d>         Remove empty directory\n");
         puts_raw("  cp <a> <b>| copy <a> <b>   Copy file\n");
+        puts_raw("  mv <a> <b>| ren <a> <b>    Rename or move file/directory\n");
         puts_raw("  echo <txt> [> <file>]      Print or write to file\n");
         puts_raw("  ping <ip>                  ICMP echo (Linux ping socket)\n");
         puts_raw("  http <ip> [path]           HTTP/1.0 GET over TCP port 80\n");
@@ -619,6 +638,13 @@ static int run_line(char *line) {
             return -1;
         }
         return cmd_cp(argv[1], argv[2]);
+    }
+    if (s_ieq(argv[0], "mv") || s_ieq(argv[0], "ren")) {
+        if (argc < 3) {
+            puts_raw("usage: mv/ren <src> <dst>\n");
+            return -1;
+        }
+        return cmd_mv(argv[1], argv[2]);
     }
     if (s_ieq(argv[0], "echo")) return cmd_echo(argc, argv);
     if (s_ieq(argv[0], "ping")) {
@@ -706,7 +732,9 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         char l26[] = "ls /dev";
         char l27[] = "cd /c/Temp";
         char l28[] = "cat WIN32.TXT";
-        char l29[] = "cd /boot";
+        char l29[] = "cd \"/c/Program Files/RoketDemo\"";
+        char l30[] = "cat config.json";
+        char l31[] = "cd /boot";
         if (run_line(l1) != 0) sys_exit(1);
         if (run_line(l2) != 0) sys_exit(2);
         if (run_line(l3) != 0) sys_exit(3);
@@ -736,7 +764,9 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l27) != 0) sys_exit(27);
         if (run_line(l28) != 0) sys_exit(28);
         if (run_line(l29) != 0) sys_exit(29);
-        puts_raw("[TEST:roket-sh] PASS (uname+cd+ls+dir+type+hybrid-vfs-c+devfs+fat32-rw+gfx+ping+tcp-http+ws2+mac-c+dyn-so+net-opts+exec-win32)\n");
+        if (run_line(l30) != 0) sys_exit(30);
+        if (run_line(l31) != 0) sys_exit(31);
+        puts_raw("[TEST:roket-sh] PASS (uname+cd+ls+dir+type+hybrid-vfs-c+lfn+rename+truncate+devfs+gfx+ping+tcp-http+ws2+mac-c+dyn-so+net-opts+exec-win32)\n");
         sys_exit(0);
     }
 

@@ -19,6 +19,9 @@ const PAGE_SIZE: u64 = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostError {
     NotFound,
+    AlreadyExists,
+    Busy,
+    CrossDevice,
     NoChild,
     BadHandle,
     WouldBlock,
@@ -141,6 +144,9 @@ pub trait SyscallHost {
     fn open_file(&self, path: &str, flags: OpenFlags) -> Result<u32, HostError>;
     fn create_dir(&self, path: &str) -> Result<(), HostError>;
     fn remove_path(&self, path: &str) -> Result<(), HostError>;
+    fn rename_path(&self, old_path: &str, new_path: &str, replace: bool) -> Result<(), HostError>;
+    fn truncate_path(&self, path: &str, new_len: u64) -> Result<(), HostError>;
+    fn truncate_handle(&self, handle: u32, new_len: u64) -> Result<(), HostError>;
     fn get_cwd(&self, buf: &mut [u8]) -> Result<usize, HostError>;
     fn set_cwd(&self, path: &str) -> Result<(), HostError>;
     fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, HostError>;

@@ -310,6 +310,124 @@ pub fn remove(path: &str) -> Result<(), KernelError> {
     }
 }
 
+/// Renames or moves a file or directory within the same mounted backing store.
+pub fn rename(old_path: &str, new_path: &str, replace_existing: bool) -> Result<(), KernelError> {
+    let old_norm = normalize_path(old_path);
+    let new_norm = normalize_path(new_path);
+    if is_mount_root(&old_norm) || is_mount_root(&new_norm) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut old_dir_prefix = old_norm.clone();
+    old_dir_prefix.push('/');
+    if new_norm.starts_with(&old_dir_prefix) {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    match (resolve_mount(&old_norm), resolve_mount(&new_norm)) {
+        ((MountBackend::DevFs, _), _) | (_, (MountBackend::DevFs, _)) => {
+            Err(KernelError::PermissionDenied)
+        }
+        ((MountBackend::TmpFs, old_rel), (MountBackend::TmpFs, new_rel)) => {
+            let mut tmp = TMPFS.lock_irqsave();
+            if old_rel == new_rel {
+                if tmp.is_dir(old_rel) || tmp.files.iter().any(|(p, _)| p == old_rel) {
+                    return Ok(());
+                }
+                return Err(KernelError::NotFound);
+            }
+            if !tmp.parent_is_dir(new_rel) {
+                return Err(KernelError::NotFound);
+            }
+            let old_is_file = tmp.files.iter().position(|(p, _)| p == old_rel);
+            let old_is_dir = tmp.dirs.iter().position(|d| d == old_rel);
+            if old_is_file.is_none() && old_is_dir.is_none() {
+                return Err(KernelError::NotFound);
+            }
+
+            let dst_file = tmp.files.iter().position(|(p, _)| p == new_rel);
+            let dst_dir = tmp.dirs.iter().position(|d| d == new_rel);
+            if dst_file.is_some() || dst_dir.is_some() {
+                if !replace_existing {
+                    return Err(KernelError::AlreadyExists);
+                }
+                if old_is_file.is_some() != dst_file.is_some() {
+                    return Err(KernelError::InvalidArgument);
+                }
+                if let Some(d_idx) = dst_dir {
+                    let mut cpref = String::from(new_rel);
+                    cpref.push('/');
+                    let non_empty = tmp.dirs.iter().any(|d| d.starts_with(&cpref))
+                        || tmp.files.iter().any(|(f, _)| f.starts_with(&cpref));
+                    if non_empty {
+                        return Err(KernelError::Busy);
+                    }
+                    tmp.dirs.remove(d_idx);
+                } else if let Some(f_idx) = dst_file {
+                    tmp.files.remove(f_idx);
+                }
+            }
+
+            if let Some(src_f_idx) = tmp.files.iter().position(|(p, _)| p == old_rel) {
+                tmp.files[src_f_idx].0 = String::from(new_rel);
+                return Ok(());
+            }
+            if let Some(src_d_idx) = tmp.dirs.iter().position(|d| d == old_rel) {
+                let mut old_pref = String::from(old_rel);
+                old_pref.push('/');
+                let mut new_pref = String::from(new_rel);
+                new_pref.push('/');
+                tmp.dirs[src_d_idx] = String::from(new_rel);
+                for d in &mut tmp.dirs {
+                    if let Some(rest) = d.strip_prefix(&old_pref) {
+                        let mut updated = new_pref.clone();
+                        updated.push_str(rest);
+                        *d = updated;
+                    }
+                }
+                for (f, _) in &mut tmp.files {
+                    if let Some(rest) = f.strip_prefix(&old_pref) {
+                        let mut updated = new_pref.clone();
+                        updated.push_str(rest);
+                        *f = updated;
+                    }
+                }
+                return Ok(());
+            }
+            Err(KernelError::NotFound)
+        }
+        (
+            (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _),
+            (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _),
+        ) => fat32::rename_entry(&old_norm, &new_norm, replace_existing),
+        _ => Err(KernelError::CrossDevice),
+    }
+}
+
+/// Truncates or zero-extends a regular file by path to `new_len` bytes.
+pub fn truncate_path(path: &str, new_len: u64) -> Result<(), KernelError> {
+    let norm = normalize_path(path);
+    let target_len = usize::try_from(new_len).map_err(|_| KernelError::OutOfMemory)?;
+    match resolve_mount(&norm) {
+        (MountBackend::DevFs, _) => Err(KernelError::InvalidArgument),
+        (MountBackend::TmpFs, rel) => {
+            let tmp = TMPFS.lock_irqsave();
+            if tmp.is_dir(rel) {
+                return Err(KernelError::InvalidArgument);
+            }
+            let (_, backing) = tmp
+                .files
+                .iter()
+                .find(|(p, _)| p == rel)
+                .ok_or(KernelError::NotFound)?;
+            backing.lock_irqsave().resize(target_len, 0);
+            Ok(())
+        }
+        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => {
+            fat32::truncate_file(&norm, new_len)
+        }
+    }
+}
+
 fn list_tmpfs_dir(rel: &str) -> Result<Vec<(String, bool)>, KernelError> {
     let tmp = TMPFS.lock_irqsave();
     if !tmp.is_dir(rel) {
@@ -497,6 +615,22 @@ impl KernelObject for FileObject {
         }
         *cur = next as usize;
         Ok(next as u64)
+    }
+
+    fn truncate(&self, new_len: u64) -> Result<(), KernelError> {
+        if !self.writable {
+            return Err(KernelError::PermissionDenied);
+        }
+        let target_len = usize::try_from(new_len).map_err(|_| KernelError::OutOfMemory)?;
+        let mut data = self.data.lock_irqsave();
+        if let Some(ref path) = self.persist_path {
+            let _ = u32::try_from(target_len).map_err(|_| KernelError::OutOfMemory)?;
+            data.resize(target_len, 0);
+            fat32::write_file(path, &data)?;
+        } else {
+            data.resize(target_len, 0);
+        }
+        Ok(())
     }
 
     fn meta(&self) -> ObjectMeta {

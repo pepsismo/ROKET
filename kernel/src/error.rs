@@ -22,6 +22,7 @@ pub enum KernelError {
     IoError,
     BrokenPipe,
     NotConnected,
+    CrossDevice,
     Memory(MmError),
 }
 

@@ -366,7 +366,7 @@ const WS2_EXPORTS: [(&str, u32, u64); 10] = [
 ];
 
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 8] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 13] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
@@ -375,9 +375,14 @@ const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 8] = [
     ("ReadFile", 0x1035, 0x5A0),
     ("GetCurrentDirectoryA", 0x1036, 0x5B0),
     ("SetCurrentDirectoryA", 0x1037, 0x5C0),
+    ("CreateDirectoryA", 0x1038, 0x5D0),
+    ("MoveFileA", 0x1039, 0x5E0),
+    ("SetFilePointer", 0x103A, 0x5F0),
+    ("SetEndOfFile", 0x103B, 0x600),
+    ("DeleteFileA", 0x103C, 0x610),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 17] = [
+const KERNEL32_EXPORTS: [(&str, u64); 22] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -395,6 +400,11 @@ const KERNEL32_EXPORTS: [(&str, u64); 17] = [
     ("ReadFile", 0x5A0),
     ("GetCurrentDirectoryA", 0x5B0),
     ("SetCurrentDirectoryA", 0x5C0),
+    ("CreateDirectoryA", 0x5D0),
+    ("MoveFileA", 0x5E0),
+    ("SetFilePointer", 0x5F0),
+    ("SetEndOfFile", 0x600),
+    ("DeleteFileA", 0x610),
 ];
 
 const USER32_EXPORTS: [(&str, u64); 3] = [

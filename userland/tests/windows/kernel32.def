@@ -16,4 +16,9 @@ EXPORTS
     GetTickCount64
     GetCurrentDirectoryA
     SetCurrentDirectoryA
+    CreateDirectoryA
+    DeleteFileA
+    MoveFileA
+    SetFilePointer
+    SetEndOfFile
     ExitProcess

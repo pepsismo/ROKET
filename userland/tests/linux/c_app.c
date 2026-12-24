@@ -232,6 +232,29 @@ static int run_c_tests(void) {
     if (syscall3(1, cfd, (long)(uintptr_t)c_hyb_msg, 17) != 17) return 62;
     syscall3(3, cfd, 0, 0);
 
+    /* Test VFAT LFN creation + ftruncate(77) + renameat2(316, RENAME_NOREPLACE=1) + rename(82) + truncate(76) */
+    const char *lfn_stage = "/c/Temp/linux_installer_stage.json.tmp";
+    const char *lfn_final = "/c/Temp/linux_installer_config.json";
+    long lfd = syscall6(257, -100, (long)(uintptr_t)lfn_stage, 0x242, 0644, 0, 0); /* O_RDWR|O_CREAT|O_TRUNC */
+    if (lfd < 3) return 63;
+    if (syscall3(1, lfd, (long)(uintptr_t)"roket-lfn-ok-TRAILING-JUNK", 26) != 26) return 64;
+    if (syscall3(77, lfd, 12, 0) != 0) return 65; /* ftruncate -> "roket-lfn-ok" (12 bytes) */
+    syscall3(3, lfd, 0, 0);
+
+    /* renameat2 with RENAME_NOREPLACE(1) onto existing HYBRID.TXT must fail with -EEXIST (-17) */
+    if (syscall6(316, -100, (long)(uintptr_t)lfn_stage, -100, (long)(uintptr_t)c_hyb_path, 1, 0) != -17) {
+        return 66;
+    }
+    /* Atomic POSIX rename(82) to final VFAT LFN filename */
+    if (syscall3(82, (long)(uintptr_t)lfn_stage, (long)(uintptr_t)lfn_final, 0) != 0) return 67;
+    uint8_t lfn_st[144];
+    if (syscall3(4, (long)(uintptr_t)lfn_final, (long)(uintptr_t)lfn_st, 0) != 0) return 68;
+    if (*(int64_t *)(lfn_st + 48) != 12) return 69;
+    /* truncate(76) by path extending to 16 bytes, then back to 12 bytes */
+    if (syscall3(76, (long)(uintptr_t)lfn_final, 16, 0) != 0) return 70;
+    if (syscall3(4, (long)(uintptr_t)lfn_final, (long)(uintptr_t)lfn_st, 0) != 0 || *(int64_t *)(lfn_st + 48) != 16) return 71;
+    if (syscall3(76, (long)(uintptr_t)lfn_final, 12, 0) != 0) return 72;
+
     /* Cross-personality hybrid test: Linux fork() -> child execve("/boot/hello_win.exe", "--hybrid") -> parent wait4() */
     long child_pid = syscall3(57, 0, 0, 0);
     if (child_pid < 0) {

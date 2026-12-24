@@ -4,7 +4,7 @@ use crate::ntstatus::{
     STATUS_ACCESS_VIOLATION, STATUS_END_OF_FILE, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
     STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, from_host_error,
 };
-use crate::{HostError, MapPerms, SocketKind, SyscallHost};
+use crate::{HostError, MapPerms, SeekWhence, SocketKind, SyscallHost};
 
 const SSN_NT_READ_FILE: u64 = 0x0006;
 const SSN_NT_WRITE_FILE: u64 = 0x0008;
@@ -36,6 +36,13 @@ const SSN_K32_CREATE_FILE_A: u64 = 0x1034;
 const SSN_K32_READ_FILE: u64 = 0x1035;
 const SSN_K32_GET_CURRENT_DIRECTORY_A: u64 = 0x1036;
 const SSN_K32_SET_CURRENT_DIRECTORY_A: u64 = 0x1037;
+const SSN_K32_CREATE_DIRECTORY_A: u64 = 0x1038;
+const SSN_K32_MOVE_FILE_A: u64 = 0x1039;
+const SSN_K32_SET_FILE_POINTER: u64 = 0x103A;
+const SSN_K32_SET_END_OF_FILE: u64 = 0x103B;
+const SSN_K32_DELETE_FILE_A: u64 = 0x103C;
+
+const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 
 const HEAP_BLOCK_MAGIC: u64 = 0x524F_4B45_5448_5031; // "ROKETHP1"
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
@@ -947,6 +954,162 @@ fn k32_set_current_directory_a(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
     if ops.set_cwd(vfs_path).is_ok() { 1 } else { 0 }
 }
 
+fn read_user_cstr_256(ops: &dyn SyscallHost, ptr: u64, out: &mut [u8; 256]) -> Option<usize> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < out.len() {
+        let mut b = [0u8; 1];
+        ops.copy_from_user(&mut b, ptr.checked_add(len as u64)?)
+            .ok()?;
+        if b[0] == 0 {
+            break;
+        }
+        out[len] = b[0];
+        len += 1;
+    }
+    if len == 0 || len == out.len() {
+        return None;
+    }
+    Some(len)
+}
+
+fn k32_create_directory_a(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
+    let mut raw = [0u8; 256];
+    let Some(len) = read_user_cstr_256(ops, path_ptr, &mut raw) else {
+        return 0;
+    };
+    let Ok(raw_str) = core::str::from_utf8(&raw[..len]) else {
+        return 0;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(vfs_path) = translate_win_path(raw_str, cwd_opt, &mut vfs_buf) else {
+        return 0;
+    };
+    if ops.create_dir(vfs_path).is_ok() { 1 } else { 0 }
+}
+
+fn k32_delete_file_a(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
+    let mut raw = [0u8; 256];
+    let Some(len) = read_user_cstr_256(ops, path_ptr, &mut raw) else {
+        return 0;
+    };
+    let Ok(raw_str) = core::str::from_utf8(&raw[..len]) else {
+        return 0;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(vfs_path) = translate_win_path(raw_str, cwd_opt, &mut vfs_buf) else {
+        return 0;
+    };
+    if ops.remove_path(vfs_path).is_ok() { 1 } else { 0 }
+}
+
+fn k32_move_file_a(ops: &dyn SyscallHost, old_ptr: u64, new_ptr: u64) -> u64 {
+    let mut old_raw = [0u8; 256];
+    let mut new_raw = [0u8; 256];
+    let Some(old_len) = read_user_cstr_256(ops, old_ptr, &mut old_raw) else {
+        return 0;
+    };
+    let Some(new_len) = read_user_cstr_256(ops, new_ptr, &mut new_raw) else {
+        return 0;
+    };
+    let (Ok(old_str), Ok(new_str)) = (
+        core::str::from_utf8(&old_raw[..old_len]),
+        core::str::from_utf8(&new_raw[..new_len]),
+    ) else {
+        return 0;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut old_vfs_buf = [0u8; 264];
+    let mut new_vfs_buf = [0u8; 264];
+    let (Ok(old_vfs), Ok(new_vfs)) = (
+        translate_win_path(old_str, cwd_opt, &mut old_vfs_buf),
+        translate_win_path(new_str, cwd_opt, &mut new_vfs_buf),
+    ) else {
+        return 0;
+    };
+    if ops.rename_path(old_vfs, new_vfs, false).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn k32_set_file_pointer(
+    ops: &dyn SyscallHost,
+    handle: u64,
+    dist_low_raw: u64,
+    dist_high_ptr: u64,
+    method_raw: u64,
+) -> u64 {
+    let Ok(kh) = translate_win_handle(handle) else {
+        return INVALID_SET_FILE_POINTER;
+    };
+    let distance: i64 = if dist_high_ptr == 0 {
+        i64::from(dist_low_raw as u32 as i32)
+    } else {
+        let mut hi_bytes = [0u8; 4];
+        if ops.copy_from_user(&mut hi_bytes, dist_high_ptr).is_err() {
+            return INVALID_SET_FILE_POINTER;
+        }
+        let hi = i64::from(i32::from_le_bytes(hi_bytes));
+        let lo = i64::from(dist_low_raw as u32);
+        (hi << 32) | lo
+    };
+
+    let whence = match method_raw as u32 {
+        0 => {
+            let Ok(pos) = u64::try_from(distance) else {
+                return INVALID_SET_FILE_POINTER;
+            };
+            SeekWhence::Start(pos)
+        }
+        1 => SeekWhence::Current(distance),
+        2 => SeekWhence::End(distance),
+        _ => return INVALID_SET_FILE_POINTER,
+    };
+
+    let Ok(new_pos) = ops.seek_handle(kh, whence) else {
+        return INVALID_SET_FILE_POINTER;
+    };
+    if dist_high_ptr != 0 {
+        let new_hi = ((new_pos >> 32) as u32).to_le_bytes();
+        if ops.copy_to_user(dist_high_ptr, &new_hi).is_err() {
+            return INVALID_SET_FILE_POINTER;
+        }
+    }
+    new_pos & 0xFFFF_FFFF
+}
+
+fn k32_set_end_of_file(ops: &dyn SyscallHost, handle: u64) -> u64 {
+    let Ok(kh) = translate_win_handle(handle) else {
+        return 0;
+    };
+    let Ok(cur_pos) = ops.seek_handle(kh, SeekWhence::Current(0)) else {
+        return 0;
+    };
+    if ops.truncate_handle(kh, cur_pos).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
 /// 64-bit return dispatcher: Winsock calls return `SOCKET`/`int` values, every
 /// other service returns an `NTSTATUS` zero-extended.
 pub fn dispatch64(
@@ -985,6 +1148,11 @@ pub fn dispatch64(
         SSN_K32_READ_FILE => k32_read_file(ops, r10, rdx, r8, r9),
         SSN_K32_GET_CURRENT_DIRECTORY_A => k32_get_current_directory_a(ops, r10, rdx),
         SSN_K32_SET_CURRENT_DIRECTORY_A => k32_set_current_directory_a(ops, r10),
+        SSN_K32_CREATE_DIRECTORY_A => k32_create_directory_a(ops, r10),
+        SSN_K32_MOVE_FILE_A => k32_move_file_a(ops, r10, rdx),
+        SSN_K32_SET_FILE_POINTER => k32_set_file_pointer(ops, r10, rdx, r8, r9),
+        SSN_K32_SET_END_OF_FILE => k32_set_end_of_file(ops, r10),
+        SSN_K32_DELETE_FILE_A => k32_delete_file_a(ops, r10),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }

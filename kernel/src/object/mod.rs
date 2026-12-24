@@ -99,6 +99,10 @@ pub trait KernelObject: Send + Sync {
         Err(KernelError::NotSupported)
     }
 
+    fn truncate(&self, _new_len: u64) -> Result<(), KernelError> {
+        Err(KernelError::InvalidArgument)
+    }
+
     /// Datagram sockets: binds a local port (`0` = ephemeral).
     fn bind_port(&self, _port: u16) -> Result<(), KernelError> {
         Err(KernelError::NotSupported)

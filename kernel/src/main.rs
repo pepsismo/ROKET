@@ -317,6 +317,12 @@ pub extern "C" fn _start() -> ! {
                 vol.sectors_per_cluster,
                 vol.root_cluster
             );
+            if let Err(msg) = fs::fat32::verify_lfn_invariants() {
+                serial_println!("[TEST:fat32-lfn] FAIL: {}", msg);
+                qemu::exit(qemu::QemuExitCode::Failure);
+                arch::halt_loop();
+            }
+            serial_println!("[TEST:fat32-lfn] PASS (kunit-checksum+lfn-slots)");
         }
         Err(err) => {
             serial_println!("[BOOT] FAIL: FAT32 mount failed: {:?}", err);
@@ -1060,6 +1066,9 @@ fn test_ring3_syscall() -> Result<(), &'static str> {
 fn map_kernel_err(err: error::KernelError) -> roket_linux::HostError {
     match err {
         error::KernelError::NotFound => roket_linux::HostError::NotFound,
+        error::KernelError::AlreadyExists => roket_linux::HostError::AlreadyExists,
+        error::KernelError::Busy => roket_linux::HostError::Busy,
+        error::KernelError::CrossDevice => roket_linux::HostError::CrossDevice,
         error::KernelError::BadHandle => roket_linux::HostError::BadHandle,
         error::KernelError::WouldBlock => roket_linux::HostError::WouldBlock,
         error::KernelError::OutOfMemory => roket_linux::HostError::OutOfMemory,
@@ -1211,6 +1220,32 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
     fn remove_path(&self, path: &str) -> Result<(), roket_linux::HostError> {
         let resolved = resolve_for_current(path);
         fs::remove(&resolved).map_err(map_kernel_err)
+    }
+
+    fn rename_path(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        replace: bool,
+    ) -> Result<(), roket_linux::HostError> {
+        let old_res = resolve_for_current(old_path);
+        let new_res = resolve_for_current(new_path);
+        fs::rename(&old_res, &new_res, replace).map_err(map_kernel_err)
+    }
+
+    fn truncate_path(&self, path: &str, new_len: u64) -> Result<(), roket_linux::HostError> {
+        let resolved = resolve_for_current(path);
+        fs::truncate_path(&resolved, new_len).map_err(map_kernel_err)
+    }
+
+    fn truncate_handle(&self, handle: u32, new_len: u64) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::WRITE)
+            .map_err(map_kernel_err)?;
+        obj.truncate(new_len).map_err(map_kernel_err)
     }
 
     fn get_cwd(&self, buf: &mut [u8]) -> Result<usize, roket_linux::HostError> {
@@ -1628,6 +1663,8 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
 fn map_kernel_err_win(err: error::KernelError) -> roket_windows::HostError {
     match err {
         error::KernelError::NotFound => roket_windows::HostError::NotFound,
+        error::KernelError::AlreadyExists => roket_windows::HostError::AlreadyExists,
+        error::KernelError::Busy => roket_windows::HostError::Busy,
         error::KernelError::BadHandle => roket_windows::HostError::BadHandle,
         error::KernelError::OutOfMemory => roket_windows::HostError::OutOfMemory,
         error::KernelError::PermissionDenied => roket_windows::HostError::PermissionDenied,
@@ -1677,6 +1714,24 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
         <Self as roket_linux::SyscallHost>::set_cwd(self, path).map_err(map_linux_err_to_win)
     }
 
+    fn create_dir(&self, path: &str) -> Result<(), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::create_dir(self, path).map_err(map_linux_err_to_win)
+    }
+
+    fn remove_path(&self, path: &str) -> Result<(), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::remove_path(self, path).map_err(map_linux_err_to_win)
+    }
+
+    fn rename_path(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        replace: bool,
+    ) -> Result<(), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::rename_path(self, old_path, new_path, replace)
+            .map_err(map_linux_err_to_win)
+    }
+
     fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, roket_windows::HostError> {
         let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
         let obj = proc
@@ -1695,6 +1750,25 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
             .get(object::HandleId(handle), object::Rights::WRITE)
             .map_err(map_kernel_err_win)?;
         obj.write(data).map_err(map_kernel_err_win)
+    }
+
+    fn seek_handle(
+        &self,
+        handle: u32,
+        whence: roket_windows::SeekWhence,
+    ) -> Result<u64, roket_windows::HostError> {
+        let lw = match whence {
+            roket_windows::SeekWhence::Start(o) => roket_linux::SeekWhence::Start(o),
+            roket_windows::SeekWhence::Current(d) => roket_linux::SeekWhence::Current(d),
+            roket_windows::SeekWhence::End(d) => roket_linux::SeekWhence::End(d),
+        };
+        <Self as roket_linux::SyscallHost>::seek_handle(self, handle, lw)
+            .map_err(map_linux_err_to_win)
+    }
+
+    fn truncate_handle(&self, handle: u32, new_len: u64) -> Result<(), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::truncate_handle(self, handle, new_len)
+            .map_err(map_linux_err_to_win)
     }
 
     fn close_handle(&self, handle: u32) -> Result<(), roket_windows::HostError> {
@@ -1869,7 +1943,9 @@ fn map_kernel_err_mac(err: error::KernelError) -> roket_macos::HostError {
         error::KernelError::PermissionDenied => roket_macos::HostError::PermissionDenied,
         error::KernelError::BadAddress => roket_macos::HostError::BadAddress,
         error::KernelError::BadHandle => roket_macos::HostError::BadHandle,
-        error::KernelError::NotSupported => roket_macos::HostError::NotSupported,
+        error::KernelError::NotSupported | error::KernelError::CrossDevice => {
+            roket_macos::HostError::NotSupported
+        }
         error::KernelError::WouldBlock => roket_macos::HostError::WouldBlock,
         error::KernelError::Busy => roket_macos::HostError::Busy,
         error::KernelError::Interrupted => roket_macos::HostError::WouldBlock,
@@ -1889,7 +1965,10 @@ fn map_linux_err_to_win(err: roket_linux::HostError) -> roket_windows::HostError
         roket_linux::HostError::NotFound | roket_linux::HostError::NoChild => {
             roket_windows::HostError::NotFound
         }
+        roket_linux::HostError::AlreadyExists => roket_windows::HostError::AlreadyExists,
+        roket_linux::HostError::Busy => roket_windows::HostError::Busy,
         roket_linux::HostError::WouldBlock
+        | roket_linux::HostError::CrossDevice
         | roket_linux::HostError::NotSupported
         | roket_linux::HostError::BrokenPipe
         | roket_linux::HostError::NotConnected => roket_windows::HostError::NotSupported,
@@ -1904,6 +1983,9 @@ fn map_linux_err_to_mac(err: roket_linux::HostError) -> roket_macos::HostError {
         roket_linux::HostError::InvalidArgument => roket_macos::HostError::InvalidArgument,
         roket_linux::HostError::PermissionDenied => roket_macos::HostError::PermissionDenied,
         roket_linux::HostError::NotFound => roket_macos::HostError::NotFound,
+        roket_linux::HostError::AlreadyExists => roket_macos::HostError::AlreadyExists,
+        roket_linux::HostError::Busy => roket_macos::HostError::Busy,
+        roket_linux::HostError::CrossDevice => roket_macos::HostError::NotSupported,
         roket_linux::HostError::WouldBlock => roket_macos::HostError::WouldBlock,
         roket_linux::HostError::OutOfMemory => roket_macos::HostError::OutOfMemory,
         roket_linux::HostError::NotSupported => roket_macos::HostError::NotSupported,
