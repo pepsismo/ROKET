@@ -148,15 +148,26 @@ serial: yes
     path: boot():/boot/roket-kernel
 EOF
 
+SYSTEM_INI="$BUILD_DIR/system.ini"
+cat > "$SYSTEM_INI" <<'EOF'
+[roket]
+drive=C:
+mount=/c
+os=roket-hybrid
+EOF
+
 # 1. Imagen UEFI FAT32 (usa dosfstools + mtools; no requiere root ni xorriso)
 UEFI_IMG="$BUILD_DIR/roket-uefi.img"
 echo "[BUILD] Generando imagen UEFI FAT32 en $UEFI_IMG..."
 rm -f "$UEFI_IMG"
 dd if=/dev/zero of="$UEFI_IMG" bs=1M count=64 status=none
 mkfs.fat -F 32 -n ROKET "$UEFI_IMG" >/dev/null
-mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
+mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
+    ::/c ::/c/Windows ::/c/Windows/System32 "::/c/Program Files" ::/c/Users ::/c/Users/roket ::/c/Temp
 mcopy -i "$UEFI_IMG" "$LIMINE_DIR/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$UEFI_IMG" "$LIMINE_CONF" ::/boot/limine/limine.conf
+mcopy -i "$UEFI_IMG" "$SYSTEM_INI" ::/c/Windows/system.ini
+mcopy -i "$UEFI_IMG" "$USER_ROKET_EXT_DLL" ::/c/Windows/System32/roket_ext.dll
 mcopy -i "$UEFI_IMG" "$KERNEL_ELF" ::/boot/roket-kernel
 mcopy -i "$UEFI_IMG" "$USER_HELLO_ELF" ::/boot/hello.elf
 mcopy -i "$UEFI_IMG" "$USER_C_APP_ELF" ::/boot/c_app.elf
@@ -182,9 +193,13 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         ISO_OUT="$BUILD_DIR/roket.iso"
         echo "[BUILD] Generando ISO híbrida en $ISO_OUT..."
         rm -rf "$ISO_ROOT" "$ISO_OUT"
-        mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
+        mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT" \
+            "$ISO_ROOT/c/Windows/System32" "$ISO_ROOT/c/Program Files" \
+            "$ISO_ROOT/c/Users/roket" "$ISO_ROOT/c/Temp"
 
         cp "$KERNEL_ELF" "$ISO_ROOT/boot/roket-kernel"
+        cp "$SYSTEM_INI" "$ISO_ROOT/c/Windows/system.ini"
+        cp "$USER_ROKET_EXT_DLL" "$ISO_ROOT/c/Windows/System32/roket_ext.dll"
         # Mismos binarios de usuario que la imagen UEFI FAT32.
         cp "$USER_HELLO_ELF" "$ISO_ROOT/boot/hello.elf"
         cp "$USER_C_APP_ELF" "$ISO_ROOT/boot/c_app.elf"
@@ -193,6 +208,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_LIBROKET_SO" "$ISO_ROOT/boot/libroket.so"
         cp "$USER_LD_ROKET_SO" "$ISO_ROOT/boot/ld-roket.so"
         cp "$USER_DYN_APP_ELF" "$ISO_ROOT/boot/dyn_app.elf"
+        cp "$USER_NET_OPTS_ELF" "$ISO_ROOT/boot/net_opts.elf"
         cp "$USER_WIN_EXE" "$ISO_ROOT/boot/hello_win.exe"
         cp "$USER_WIN32_EXE" "$ISO_ROOT/boot/win32_app.exe"
         cp "$USER_ROKET_EXT_DLL" "$ISO_ROOT/boot/roket_ext.dll"

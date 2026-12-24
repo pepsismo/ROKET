@@ -12,6 +12,8 @@ typedef const uint16_t *LPCWSTR;
 #define STD_OUTPUT_HANDLE    ((DWORD)-11)
 #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
 #define GENERIC_READ         0x80000000U
+#define GENERIC_WRITE        0x40000000U
+#define CREATE_ALWAYS        2U
 #define OPEN_EXISTING        3U
 #define HEAP_ZERO_MEMORY     0x00000008U
 
@@ -50,6 +52,8 @@ __declspec(dllimport) BOOL WriteFile(
     void *lpOverlapped
 );
 __declspec(dllimport) BOOL CloseHandle(HANDLE hObject);
+__declspec(dllimport) DWORD GetCurrentDirectoryA(DWORD nBufferLength, char *lpBuffer);
+__declspec(dllimport) BOOL SetCurrentDirectoryA(LPCSTR lpPathName);
 __declspec(dllimport) __attribute__((noreturn)) void ExitProcess(uint32_t uExitCode);
 __declspec(dllimport) uint64_t roket_dll_mix(uint64_t a, uint64_t b);
 
@@ -79,9 +83,9 @@ __attribute__((used)) static void win32_main(void) {
     uint8_t *buf = (uint8_t *)HeapAlloc(hHeap, HEAP_ZERO_MEMORY, 256);
     if (buf == NULL || buf[0] != 0 || buf[255] != 0) ExitProcess(6);
 
-    /* 3. CreateFileA (DOS path with drive letter & backslashes!) + ReadFile + CloseHandle */
-    HANDLE hFile = CreateFileA(
-        "C:\\boot\\limine\\limine.conf",
+    /* 3. Hybrid VFS: read C:\Windows\system.ini (/c) AND Z:\boot\limine\limine.conf (/) */
+    HANDLE hIni = CreateFileA(
+        "C:\\Windows\\system.ini",
         GENERIC_READ,
         0,
         NULL,
@@ -89,12 +93,44 @@ __attribute__((used)) static void win32_main(void) {
         0,
         NULL
     );
-    if (hFile == INVALID_HANDLE_VALUE) ExitProcess(7);
+    if (hIni == INVALID_HANDLE_VALUE) ExitProcess(7);
     DWORD nread = 0;
-    if (!ReadFile(hFile, buf, 64, &nread, NULL) || nread < 8 || buf[0] != 't') {
+    if (!ReadFile(hIni, buf, 64, &nread, NULL) || nread < 7 || buf[0] != '[') {
         ExitProcess(8);
     }
-    if (!CloseHandle(hFile)) ExitProcess(9);
+    if (!CloseHandle(hIni)) ExitProcess(9);
+
+    HANDLE hFile = CreateFileA(
+        "Z:\\boot\\limine\\limine.conf",
+        GENERIC_READ,
+        0,
+        NULL,
+        OPEN_EXISTING,
+        0,
+        NULL
+    );
+    if (hFile == INVALID_HANDLE_VALUE) ExitProcess(14);
+    nread = 0;
+    if (!ReadFile(hFile, buf, 64, &nread, NULL) || nread < 8 || buf[0] != 't') {
+        ExitProcess(15);
+    }
+    if (!CloseHandle(hFile)) ExitProcess(16);
+
+    /* 3b. SetCurrentDirectoryA("C:\\Temp") + GetCurrentDirectoryA + relative write to WIN32.TXT */
+    if (!SetCurrentDirectoryA("C:\\Temp")) ExitProcess(17);
+    char cwd_dos[64];
+    DWORD clen = GetCurrentDirectoryA(sizeof(cwd_dos), cwd_dos);
+    if (clen != 7 || cwd_dos[0] != 'C' || cwd_dos[1] != ':' || cwd_dos[2] != '\\'
+        || cwd_dos[3] != 'T' || cwd_dos[6] != 'p') {
+        ExitProcess(18);
+    }
+    HANDLE hOutTxt = CreateFileA("WIN32.TXT", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (hOutTxt == INVALID_HANDLE_VALUE) ExitProcess(19);
+    const char *note = "win32-c-drive-ok\n";
+    DWORD nwritten = 0;
+    if (!WriteFile(hOutTxt, note, 17, &nwritten, NULL) || nwritten != 17) ExitProcess(20);
+    if (!CloseHandle(hOutTxt)) ExitProcess(21);
+
     if (!HeapFree(hHeap, 0, buf)) ExitProcess(10);
 
     /* 4. GetTickCount64 + Sleep(12) */
@@ -106,7 +142,7 @@ __attribute__((used)) static void win32_main(void) {
     /* 5. Call real external PE32+ roket_ext.dll loaded dynamically from FAT32! */
     if (roket_dll_mix(10, 32) != 1039ULL) ExitProcess(13);
 
-    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+roket_ext.dll Heap+CreateFileA+ReadFile+Sleep+DLL)\n";
+    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll C:+Z:+cwd+Heap+Sleep+DLL)\n";
     DWORD len = c_strlen(msg);
     DWORD written = 0;
     if (!WriteFile(hOut, msg, len, &written, NULL) || written != len) {

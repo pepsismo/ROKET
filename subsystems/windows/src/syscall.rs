@@ -4,7 +4,7 @@ use crate::ntstatus::{
     STATUS_ACCESS_VIOLATION, STATUS_END_OF_FILE, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
     STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS, from_host_error,
 };
-use crate::{MapPerms, SocketKind, SyscallHost};
+use crate::{HostError, MapPerms, SocketKind, SyscallHost};
 
 const SSN_NT_READ_FILE: u64 = 0x0006;
 const SSN_NT_WRITE_FILE: u64 = 0x0008;
@@ -34,6 +34,8 @@ const SSN_K32_SLEEP: u64 = 0x1032;
 const SSN_K32_GET_TICK_COUNT64: u64 = 0x1033;
 const SSN_K32_CREATE_FILE_A: u64 = 0x1034;
 const SSN_K32_READ_FILE: u64 = 0x1035;
+const SSN_K32_GET_CURRENT_DIRECTORY_A: u64 = 0x1036;
+const SSN_K32_SET_CURRENT_DIRECTORY_A: u64 = 0x1037;
 
 const HEAP_BLOCK_MAGIC: u64 = 0x524F_4B45_5448_5031; // "ROKETHP1"
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
@@ -392,15 +394,15 @@ fn nt_open_or_create_file(
         return STATUS_INVALID_PARAMETER;
     };
 
-    // Strip optional NT DOS device prefix `/??/C:` or `/??/`
-    let norm_path = if let Some(rest) = full_str.strip_prefix("/??/") {
-        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
-            &rest[2..]
-        } else {
-            rest
-        }
-    } else {
-        full_str
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let norm_path = match translate_win_path(full_str, cwd_opt, &mut vfs_buf) {
+        Ok(p) => p,
+        Err(err) => return from_host_error(err),
     };
 
     // GENERIC_WRITE (0x40000000) or FILE_WRITE_DATA (0x2)
@@ -703,25 +705,16 @@ fn k32_create_file_a(
     if len == 0 || len == raw.len() {
         return INVALID_HANDLE_VALUE;
     }
-    // Strip DOS drive prefix like "C:/..."
-    let slice = if len >= 2 && raw[1] == b':' {
-        &raw[2..len]
-    } else {
-        &raw[..len]
-    };
-    let Ok(rel) = core::str::from_utf8(slice) else {
+    let Ok(raw_str) = core::str::from_utf8(&raw[..len]) else {
         return INVALID_HANDLE_VALUE;
     };
-    let mut norm = [0u8; 258];
-    let norm_len = if rel.starts_with('/') {
-        norm[..rel.len()].copy_from_slice(rel.as_bytes());
-        rel.len()
-    } else {
-        norm[0] = b'/';
-        norm[1..1 + rel.len()].copy_from_slice(rel.as_bytes());
-        1 + rel.len()
-    };
-    let Ok(path_str) = core::str::from_utf8(&norm[..norm_len]) else {
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(path_str) = translate_win_path(raw_str, cwd_opt, &mut vfs_buf) else {
         return INVALID_HANDLE_VALUE;
     };
     let writable = (desired_access as u32 & 0x4000_0002) != 0 || create || truncate;
@@ -770,6 +763,190 @@ fn k32_read_file(
     1
 }
 
+fn copy_parts<'a>(parts: &[&str], out: &'a mut [u8; 264]) -> Result<&'a str, HostError> {
+    let mut pos = 0usize;
+    for p in parts {
+        let b = p.as_bytes();
+        if pos.checked_add(b.len()).is_none_or(|end| end > out.len()) {
+            return Err(HostError::InvalidArgument);
+        }
+        out[pos..pos + b.len()].copy_from_slice(b);
+        pos += b.len();
+    }
+    core::str::from_utf8(&out[..pos]).map_err(|_| HostError::InvalidArgument)
+}
+
+/// Translates a Windows DOS or NT path (`C:\...`, `\??\C:\...`, `Z:\...`, relative)
+/// into a neutral VFS path (`C:` -> `/c`, `Z:` -> `/`).
+pub(crate) fn translate_win_path<'a>(
+    raw_input: &str,
+    cwd_neutral: Option<&str>,
+    out: &'a mut [u8; 264],
+) -> Result<&'a str, HostError> {
+    if raw_input.is_empty() || raw_input.len() > 256 {
+        return Err(HostError::InvalidArgument);
+    }
+    let mut norm_slashes = [0u8; 256];
+    for (i, &b) in raw_input.as_bytes().iter().enumerate() {
+        if b == 0 {
+            return Err(HostError::InvalidArgument);
+        }
+        norm_slashes[i] = if b == b'\\' { b'/' } else { b };
+    }
+    let Ok(mut s) = core::str::from_utf8(&norm_slashes[..raw_input.len()]) else {
+        return Err(HostError::InvalidArgument);
+    };
+
+    if let Some(rest) = s.strip_prefix("/??/").or_else(|| s.strip_prefix("//?/")) {
+        s = rest;
+    }
+    if s.is_empty() {
+        return Err(HostError::InvalidArgument);
+    }
+
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        let drive = bytes[0].to_ascii_uppercase();
+        let rest = &s[2..];
+        return match drive {
+            b'C' => {
+                if rest.is_empty() || rest == "/" {
+                    copy_parts(&["/c"], out)
+                } else if rest.starts_with('/') {
+                    copy_parts(&["/c", rest], out)
+                } else if cwd_neutral
+                    .is_some_and(|c| c == "/c" || c.starts_with("/c/"))
+                {
+                    copy_parts(&[rest], out)
+                } else {
+                    copy_parts(&["/c/", rest], out)
+                }
+            }
+            b'Z' => {
+                if rest.is_empty() || rest == "/" {
+                    copy_parts(&["/"], out)
+                } else if rest.starts_with('/') {
+                    copy_parts(&[rest], out)
+                } else {
+                    copy_parts(&["/", rest], out)
+                }
+            }
+            _ => Err(HostError::NotFound),
+        };
+    }
+
+    if s.starts_with('/') {
+        let in_c_drive = cwd_neutral.is_none_or(|c| c == "/c" || c.starts_with("/c/"));
+        if in_c_drive {
+            if s == "/" {
+                copy_parts(&["/c"], out)
+            } else {
+                copy_parts(&["/c", s], out)
+            }
+        } else {
+            copy_parts(&[s], out)
+        }
+    } else {
+        copy_parts(&[s], out)
+    }
+}
+
+/// Converts a neutral normalized VFS path (`/c/...` or `/...`) into a DOS path (`C:\...` or `Z:\...`).
+pub(crate) fn neutral_to_dos_path(
+    neutral: &str,
+    out: &mut [u8; 260],
+) -> Result<usize, HostError> {
+    if !neutral.starts_with('/') {
+        return Err(HostError::InvalidArgument);
+    }
+    let (drive, sub) = if neutral == "/c" || neutral == "/c/" {
+        (b'C', "")
+    } else if let Some(rest) = neutral.strip_prefix("/c/") {
+        (b'C', rest)
+    } else if neutral == "/" {
+        (b'Z', "")
+    } else {
+        (b'Z', &neutral[1..])
+    };
+
+    if 3usize.checked_add(sub.len()).is_none_or(|n| n >= out.len()) {
+        return Err(HostError::InvalidArgument);
+    }
+    out[0] = drive;
+    out[1] = b':';
+    out[2] = b'\\';
+    if sub.is_empty() {
+        return Ok(3);
+    }
+    let mut len = 3usize;
+    for &b in sub.as_bytes() {
+        out[len] = if b == b'/' { b'\\' } else { b };
+        len += 1;
+    }
+    Ok(len)
+}
+
+fn k32_get_current_directory_a(ops: &dyn SyscallHost, buf_len_raw: u64, buf_ptr: u64) -> u64 {
+    let buf_len = buf_len_raw as u32 as usize;
+    let mut nbuf = [0u8; 256];
+    let Ok(nlen) = ops.get_cwd(&mut nbuf) else {
+        return 0;
+    };
+    let Ok(nstr) = core::str::from_utf8(&nbuf[..nlen]) else {
+        return 0;
+    };
+    let mut dos = [0u8; 260];
+    let Ok(dlen) = neutral_to_dos_path(nstr, &mut dos) else {
+        return 0;
+    };
+    if buf_len <= dlen {
+        return (dlen + 1) as u64;
+    }
+    if buf_ptr == 0 {
+        return 0;
+    }
+    dos[dlen] = 0;
+    if ops.copy_to_user(buf_ptr, &dos[..dlen + 1]).is_err() {
+        return 0;
+    }
+    dlen as u64
+}
+
+fn k32_set_current_directory_a(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
+    if path_ptr == 0 {
+        return 0;
+    }
+    let mut raw = [0u8; 256];
+    let mut len = 0usize;
+    while len < raw.len() {
+        let mut b = [0u8; 1];
+        if ops.copy_from_user(&mut b, path_ptr + len as u64).is_err() {
+            return 0;
+        }
+        if b[0] == 0 {
+            break;
+        }
+        raw[len] = b[0];
+        len += 1;
+    }
+    if len == 0 || len == raw.len() {
+        return 0;
+    }
+    let Ok(raw_str) = core::str::from_utf8(&raw[..len]) else {
+        return 0;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(vfs_path) = translate_win_path(raw_str, cwd_opt, &mut vfs_buf) else {
+        return 0;
+    };
+    if ops.set_cwd(vfs_path).is_ok() { 1 } else { 0 }
+}
+
 /// 64-bit return dispatcher: Winsock calls return `SOCKET`/`int` values, every
 /// other service returns an `NTSTATUS` zero-extended.
 pub fn dispatch64(
@@ -806,6 +983,8 @@ pub fn dispatch64(
         SSN_K32_GET_TICK_COUNT64 => ops.monotonic_ms(),
         SSN_K32_CREATE_FILE_A => k32_create_file_a(ops, r10, rdx, user_rsp),
         SSN_K32_READ_FILE => k32_read_file(ops, r10, rdx, r8, r9),
+        SSN_K32_GET_CURRENT_DIRECTORY_A => k32_get_current_directory_a(ops, r10, rdx),
+        SSN_K32_SET_CURRENT_DIRECTORY_A => k32_set_current_directory_a(ops, r10),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }
@@ -834,5 +1013,68 @@ pub fn dispatch(
             ops.exit_process(rdx as i32);
         }
         _ => STATUS_NOT_IMPLEMENTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_c_and_z_drives_and_rejects_unknown() {
+        let mut buf = [0u8; 264];
+        assert_eq!(
+            translate_win_path("C:\\", Some("/c"), &mut buf).unwrap(),
+            "/c"
+        );
+        assert_eq!(
+            translate_win_path("C:\\Windows\\system.ini", Some("/"), &mut buf).unwrap(),
+            "/c/Windows/system.ini"
+        );
+        assert_eq!(
+            translate_win_path("\\??\\c:\\Temp\\win32.txt", Some("/"), &mut buf).unwrap(),
+            "/c/Temp/win32.txt"
+        );
+        assert_eq!(
+            translate_win_path("Z:\\boot\\limine\\limine.conf", Some("/c"), &mut buf).unwrap(),
+            "/boot/limine/limine.conf"
+        );
+        assert_eq!(
+            translate_win_path("\\??\\Z:\\tmp\\shared.txt", Some("/c"), &mut buf).unwrap(),
+            "/tmp/shared.txt"
+        );
+        assert_eq!(
+            translate_win_path("\\Windows\\System32", Some("/c/Temp"), &mut buf).unwrap(),
+            "/c/Windows/System32"
+        );
+        assert_eq!(
+            translate_win_path("\\boot\\roket-kernel", Some("/boot"), &mut buf).unwrap(),
+            "/boot/roket-kernel"
+        );
+        assert_eq!(
+            translate_win_path("notes.txt", Some("/c/Temp"), &mut buf).unwrap(),
+            "notes.txt"
+        );
+        assert_eq!(
+            translate_win_path("X:\\missing.txt", Some("/c"), &mut buf).unwrap_err(),
+            HostError::NotFound
+        );
+    }
+
+    #[test]
+    fn converts_neutral_paths_to_dos_respecting_c_boundary() {
+        let mut dos = [0u8; 260];
+        let n = neutral_to_dos_path("/c", &mut dos).unwrap();
+        assert_eq!(&dos[..n], b"C:\\");
+
+        let n = neutral_to_dos_path("/c/Temp/sub", &mut dos).unwrap();
+        assert_eq!(&dos[..n], b"C:\\Temp\\sub");
+
+        let n = neutral_to_dos_path("/", &mut dos).unwrap();
+        assert_eq!(&dos[..n], b"Z:\\");
+
+        // `/config` must map to `Z:\config`, NEVER `C:\onfig`.
+        let n = neutral_to_dos_path("/config", &mut dos).unwrap();
+        assert_eq!(&dos[..n], b"Z:\\config");
     }
 }

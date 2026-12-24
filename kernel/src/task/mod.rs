@@ -413,6 +413,14 @@ pub fn spawn_user_process(
     Ok(pid)
 }
 
+/// Sets the working directory of `pid` prior to or during execution.
+pub fn set_process_cwd(pid: ProcessId, cwd: String) {
+    let sched = SCHEDULER.lock_irqsave();
+    if let Some(proc) = sched.processes.iter().find(|p| p.pid == pid) {
+        *proc.cwd.lock_irqsave() = cwd;
+    }
+}
+
 /// Forks the currently running user process, deep-cloning its user address space,
 /// object table, FPU/SSE state, TLS bases, and `TrapFrame` (with `rax = 0` in child).
 pub fn fork_current_process(parent_frame: &TrapFrame) -> Result<ProcessId, KernelError> {

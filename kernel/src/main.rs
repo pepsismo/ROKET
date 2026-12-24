@@ -1093,12 +1093,7 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         flags: roket_linux::OpenFlags,
     ) -> Result<u32, roket_linux::HostError> {
         let resolved = resolve_for_current(path);
-        let obj: Arc<dyn object::KernelObject> = if resolved == "/dev/fb0" {
-            if drivers::virtio_gpu::dimensions().is_none() {
-                return Err(roket_linux::HostError::NotFound);
-            }
-            Arc::new(fs::FramebufferObject::new())
-        } else if flags.directory {
+        let obj: Arc<dyn object::KernelObject> = if flags.directory {
             fs::open_dir(&resolved).map_err(map_kernel_err)?
         } else {
             match fs::open_file(&resolved, flags.create, flags.truncate, flags.write) {
@@ -1508,7 +1503,7 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
 
     fn exec_path(&self, path: &str, argv: &[&str]) -> Result<(), roket_linux::HostError> {
         let resolved = resolve_for_current(path);
-        let image_bytes = fs::fat32::read_file(&resolved).map_err(map_kernel_err)?;
+        let image_bytes = fs::read_all(&resolved).map_err(map_kernel_err)?;
         let loaded = load_binary_image(&image_bytes, argv)
             .map_err(|_| roket_linux::HostError::InvalidArgument)?;
         task::exec_replace_current(
@@ -1658,8 +1653,9 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
         truncate: bool,
         writable: bool,
     ) -> Result<u32, roket_windows::HostError> {
+        let resolved = resolve_for_current(path);
         let file_obj: Arc<dyn object::KernelObject> =
-            fs::open_file(path, create, truncate, writable).map_err(map_kernel_err_win)?;
+            fs::open_file(&resolved, create, truncate, writable).map_err(map_kernel_err_win)?;
         let mut rights = object::Rights::READ | object::Rights::DUP | object::Rights::CLOSE;
         if writable {
             rights = rights | object::Rights::WRITE;
@@ -1671,6 +1667,14 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
             .insert_from(3, file_obj, rights)
             .map_err(map_kernel_err_win)?;
         Ok(handle.0)
+    }
+
+    fn get_cwd(&self, buf: &mut [u8]) -> Result<usize, roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::get_cwd(self, buf).map_err(map_linux_err_to_win)
+    }
+
+    fn set_cwd(&self, path: &str) -> Result<(), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::set_cwd(self, path).map_err(map_linux_err_to_win)
     }
 
     fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, roket_windows::HostError> {
@@ -2432,10 +2436,18 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
                     {
                         return Ok((base, exp));
                     }
-                    let mut dll_path = String::from("/boot/");
-                    dll_path.push_str(dll_name);
-                    let dll_bytes = fs::fat32::read_file(&dll_path)
-                        .map_err(|_| roket_windows::HostError::NotSupported)?;
+                    let mut sys32_path = String::from("/c/Windows/System32/");
+                    sys32_path.push_str(dll_name);
+                    let mut boot_path = String::from("/boot/");
+                    boot_path.push_str(dll_name);
+                    let (dll_bytes, resolved_dll_path) = match fs::read_all(&sys32_path) {
+                        Ok(b) => (b, sys32_path),
+                        Err(_) => (
+                            fs::read_all(&boot_path)
+                                .map_err(|_| roket_windows::HostError::NotSupported)?,
+                            boot_path,
+                        ),
+                    };
                     let dll_base =
                         0x0000_0003_0000_0000u64 + (loaded_dlls.len() as u64) * 0x1000_0000;
                     let dll_parsed =
@@ -2455,7 +2467,7 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
                     roket_windows::resolve_imports(&dll_parsed, mem, ntdll_stub_vaddr)?;
                     serial_println!(
                         "[BOOT] PE32+ DLL loaded: {} at {:#x}",
-                        dll_name,
+                        resolved_dll_path,
                         dll_base
                     );
                     let exp = dll_parsed.export_dir;
@@ -2652,7 +2664,7 @@ fn spawn_user_binary_module(
         )
         .map_err(|_| "bind stderr failed")?;
 
-    task::spawn_user_process(
+    let pid = task::spawn_user_process(
         task::PersonalityId(loaded.personality_id),
         loaded.user_pml4,
         loaded.entry_ip,
@@ -2661,7 +2673,11 @@ fn spawn_user_binary_module(
         loaded.brk_start,
         table,
     )
-    .map_err(|_| "spawn_user_process failed")
+    .map_err(|_| "spawn_user_process failed")?;
+    if loaded.personality_id == roket_windows::PERSONALITY_ID && fs::is_dir("/c") {
+        task::set_process_cwd(pid, String::from("/c"));
+    }
+    Ok(pid)
 }
 
 #[alloc_error_handler]

@@ -366,16 +366,18 @@ const WS2_EXPORTS: [(&str, u32, u64); 10] = [
 ];
 
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 6] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 8] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
     ("GetTickCount64", 0x1033, 0x580),
     ("CreateFileA", 0x1034, 0x590),
     ("ReadFile", 0x1035, 0x5A0),
+    ("GetCurrentDirectoryA", 0x1036, 0x5B0),
+    ("SetCurrentDirectoryA", 0x1037, 0x5C0),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 15] = [
+const KERNEL32_EXPORTS: [(&str, u64); 17] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -391,6 +393,8 @@ const KERNEL32_EXPORTS: [(&str, u64); 15] = [
     ("GetTickCount64", 0x580),
     ("CreateFileA", 0x590),
     ("ReadFile", 0x5A0),
+    ("GetCurrentDirectoryA", 0x5B0),
+    ("SetCurrentDirectoryA", 0x5C0),
 ];
 
 const USER32_EXPORTS: [(&str, u64); 3] = [

@@ -741,15 +741,3 @@ pub fn remove_entry(path: &str) -> Result<(), KernelError> {
     let vol = guard.as_ref().ok_or(KernelError::NotFound)?;
     vol.remove_entry(path)
 }
-
-/// Returns `true` if the parent directory of `path` exists on the FAT32 volume.
-pub fn parent_dir_exists(path: &str) -> bool {
-    let Ok((parent, _)) = split_parent_leaf(path) else {
-        return false;
-    };
-    let guard = ROOT_VOLUME.lock_irqsave();
-    let Some(vol) = guard.as_ref() else {
-        return false;
-    };
-    vol.resolve_dir(parent).is_ok()
-}

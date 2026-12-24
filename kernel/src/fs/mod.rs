@@ -2,17 +2,76 @@ pub mod fat32;
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::KernelError;
 use crate::object::{KernelObject, ObjectKind, ObjectMeta, SeekFrom};
 use crate::sync::spinlock::SpinLock;
 
-/// Shared writable overlay store for files created or modified at runtime.
-/// Paths in this overlay take precedence over read-only FAT32 disk files,
-/// allowing Linux and Windows processes to create, write, and share files
-/// seamlessly through the unified VFS.
-static OVERLAY_FILES: SpinLock<Vec<(String, Arc<SpinLock<Vec<u8>>>)>> = SpinLock::new(Vec::new());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MountBackend {
+    DevFs,
+    TmpFs,
+    Fat32Subtree,
+    Fat32Root,
+}
+
+struct MountPoint {
+    prefix: &'static str,
+    backend: MountBackend,
+}
+
+/// Neutral VFS mount table ordered by longest prefix first.
+/// - `/dev`: virtual kernel device nodes (`null`, `zero`, `fb0`)
+/// - `/tmp`: volatile RAM filesystem shared across personalities
+/// - `/c`: persistent FAT32 subtree dedicated to the Windows `C:\` volume
+/// - `/`: persistent FAT32 root with synthesized mount directories
+const MOUNTS: [MountPoint; 4] = [
+    MountPoint {
+        prefix: "/dev",
+        backend: MountBackend::DevFs,
+    },
+    MountPoint {
+        prefix: "/tmp",
+        backend: MountBackend::TmpFs,
+    },
+    MountPoint {
+        prefix: "/c",
+        backend: MountBackend::Fat32Subtree,
+    },
+    MountPoint {
+        prefix: "/",
+        backend: MountBackend::Fat32Root,
+    },
+];
+
+struct TmpFsState {
+    dirs: Vec<String>,
+    files: Vec<(String, Arc<SpinLock<Vec<u8>>>)>,
+}
+
+impl TmpFsState {
+    const fn new() -> Self {
+        Self {
+            dirs: Vec::new(),
+            files: Vec::new(),
+        }
+    }
+
+    fn is_dir(&self, rel: &str) -> bool {
+        rel.is_empty() || self.dirs.iter().any(|d| d == rel)
+    }
+
+    fn parent_is_dir(&self, rel: &str) -> bool {
+        match rel.rfind('/') {
+            Some(idx) => self.is_dir(&rel[..idx]),
+            None => true,
+        }
+    }
+}
+
+static TMPFS: SpinLock<TmpFsState> = SpinLock::new(TmpFsState::new());
 
 fn normalize_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -36,6 +95,28 @@ fn normalize_path(path: &str) -> String {
     out
 }
 
+fn resolve_mount(norm: &str) -> (MountBackend, &str) {
+    for m in &MOUNTS {
+        if m.prefix == "/" {
+            let rel = norm.strip_prefix('/').unwrap_or(norm);
+            return (m.backend, rel);
+        }
+        if norm == m.prefix {
+            return (m.backend, "");
+        }
+        if let Some(rest) = norm.strip_prefix(m.prefix)
+            && let Some(rel) = rest.strip_prefix('/')
+        {
+            return (m.backend, rel);
+        }
+    }
+    (MountBackend::Fat32Root, norm.strip_prefix('/').unwrap_or(norm))
+}
+
+fn is_mount_root(norm: &str) -> bool {
+    MOUNTS.iter().any(|m| m.prefix == norm)
+}
+
 /// Resolves `path` (absolute or relative) against `cwd`, collapsing `.` and `..`.
 pub fn resolve_path(cwd: &str, path: &str) -> String {
     if path.starts_with('/') {
@@ -50,115 +131,248 @@ pub fn resolve_path(cwd: &str, path: &str) -> String {
     }
 }
 
-/// Returns `true` if `path` refers to an existing directory on the FAT32 volume.
+/// Returns `true` if `path` refers to an existing directory in any mounted VFS backend.
 pub fn is_dir(path: &str) -> bool {
     let norm = normalize_path(path);
-    fat32::list_dir(&norm).is_ok()
+    match resolve_mount(&norm) {
+        (MountBackend::DevFs, rel) => rel.is_empty(),
+        (MountBackend::TmpFs, rel) => TMPFS.lock_irqsave().is_dir(rel),
+        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::list_dir(&norm).is_ok(),
+    }
 }
 
-fn should_persist_to_fat32(norm: &str) -> bool {
-    !norm.starts_with("/tmp/") && norm != "/tmp" && fat32::parent_dir_exists(norm)
+/// Reads the entire byte contents of a regular file from any mounted VFS backend (`TmpFs` or `FAT32`).
+pub fn read_all(path: &str) -> Result<Vec<u8>, KernelError> {
+    let norm = normalize_path(path);
+    match resolve_mount(&norm) {
+        (MountBackend::DevFs, _) => Err(KernelError::InvalidArgument),
+        (MountBackend::TmpFs, rel) => {
+            let tmp = TMPFS.lock_irqsave();
+            if tmp.is_dir(rel) {
+                return Err(KernelError::InvalidArgument);
+            }
+            let (_, backing) = tmp
+                .files
+                .iter()
+                .find(|(p, _)| p == rel)
+                .ok_or(KernelError::NotFound)?;
+            let bytes = backing.lock_irqsave().clone();
+            Ok(bytes)
+        }
+        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::read_file(&norm),
+    }
 }
 
-/// Opens a file through the unified VFS (persistent FAT32 disk + `/tmp` RAM overlay).
-pub fn open_file(
-    path: &str,
+fn open_devfs(rel: &str) -> Result<Arc<dyn KernelObject>, KernelError> {
+    match rel {
+        "" => Err(KernelError::InvalidArgument),
+        "null" => Ok(Arc::new(NullDeviceObject)),
+        "zero" => Ok(Arc::new(ZeroDeviceObject)),
+        "fb0" => {
+            if crate::drivers::virtio_gpu::dimensions().is_none() {
+                return Err(KernelError::NotFound);
+            }
+            Ok(Arc::new(FramebufferObject::new()))
+        }
+        _ => Err(KernelError::NotFound),
+    }
+}
+
+fn open_tmpfs(
+    rel: &str,
     create: bool,
     truncate: bool,
     writable: bool,
-) -> Result<Arc<FileObject>, KernelError> {
-    let norm = normalize_path(path);
-
-    // 1. Persistent FAT32 path (anything outside `/tmp` whose parent directory exists on disk).
-    if should_persist_to_fat32(&norm) {
-        return match fat32::read_file(&norm) {
-            Ok(disk_bytes) => {
-                if writable {
-                    let initial = if truncate { Vec::new() } else { disk_bytes };
-                    if truncate {
-                        fat32::write_file(&norm, &initial)?;
-                    }
-                    Ok(Arc::new(FileObject::new_persistent(norm, initial)))
-                } else {
-                    Ok(Arc::new(FileObject::new(disk_bytes)))
-                }
-            }
-            Err(KernelError::NotFound) if create && writable => {
-                fat32::write_file(&norm, &[])?;
-                Ok(Arc::new(FileObject::new_persistent(norm, Vec::new())))
-            }
-            Err(err) => Err(err),
-        };
+) -> Result<Arc<dyn KernelObject>, KernelError> {
+    let mut tmp = TMPFS.lock_irqsave();
+    if tmp.is_dir(rel) {
+        return Err(KernelError::InvalidArgument);
     }
-
-    // 2. Check writable RAM overlay (e.g. `/tmp/shared.txt`).
-    {
-        let overlay = OVERLAY_FILES.lock_irqsave();
-        if let Some((_, backing)) = overlay
-            .iter()
-            .find(|(p, _)| p.eq_ignore_ascii_case(&norm))
-        {
-            if truncate && writable {
-                backing.lock_irqsave().clear();
-            }
-            return Ok(Arc::new(FileObject::from_shared(
-                Arc::clone(backing),
-                writable,
-            )));
+    if let Some((_, backing)) = tmp.files.iter().find(|(p, _)| p == rel) {
+        if truncate && writable {
+            backing.lock_irqsave().clear();
         }
+        return Ok(Arc::new(FileObject::from_shared(
+            Arc::clone(backing),
+            writable,
+        )));
     }
+    if create && writable {
+        if !tmp.parent_is_dir(rel) {
+            return Err(KernelError::NotFound);
+        }
+        let backing = Arc::new(SpinLock::new(Vec::new()));
+        tmp.files.push((String::from(rel), Arc::clone(&backing)));
+        return Ok(Arc::new(FileObject::from_shared(backing, true)));
+    }
+    Err(KernelError::NotFound)
+}
 
-    // 3. Fallback to FAT32 disk or create new overlay file if `create`.
+fn open_fat32(
+    norm: String,
+    create: bool,
+    truncate: bool,
+    writable: bool,
+) -> Result<Arc<dyn KernelObject>, KernelError> {
     match fat32::read_file(&norm) {
         Ok(disk_bytes) => {
             if writable {
                 let initial = if truncate { Vec::new() } else { disk_bytes };
-                let backing = Arc::new(SpinLock::new(initial));
-                OVERLAY_FILES
-                    .lock_irqsave()
-                    .push((norm, Arc::clone(&backing)));
-                Ok(Arc::new(FileObject::from_shared(backing, true)))
+                if truncate {
+                    fat32::write_file(&norm, &initial)?;
+                }
+                Ok(Arc::new(FileObject::new_persistent(norm, initial)))
             } else {
                 Ok(Arc::new(FileObject::new(disk_bytes)))
             }
         }
         Err(KernelError::NotFound) if create && writable => {
-            let backing = Arc::new(SpinLock::new(Vec::new()));
-            OVERLAY_FILES
-                .lock_irqsave()
-                .push((norm, Arc::clone(&backing)));
-            Ok(Arc::new(FileObject::from_shared(backing, true)))
+            fat32::write_file(&norm, &[])?;
+            Ok(Arc::new(FileObject::new_persistent(norm, Vec::new())))
         }
         Err(err) => Err(err),
     }
 }
 
-/// Creates a new persistent directory on the mounted FAT32 volume.
-pub fn create_dir(path: &str) -> Result<(), KernelError> {
+/// Opens a file or device node through the unified VFS mount table.
+pub fn open_file(
+    path: &str,
+    create: bool,
+    truncate: bool,
+    writable: bool,
+) -> Result<Arc<dyn KernelObject>, KernelError> {
     let norm = normalize_path(path);
-    fat32::create_dir(&norm)
-}
-
-/// Removes a file or empty directory from the RAM overlay or mounted FAT32 volume.
-pub fn remove(path: &str) -> Result<(), KernelError> {
-    let norm = normalize_path(path);
-    {
-        let mut overlay = OVERLAY_FILES.lock_irqsave();
-        if let Some(idx) = overlay
-            .iter()
-            .position(|(p, _)| p.eq_ignore_ascii_case(&norm))
-        {
-            overlay.remove(idx);
-            return Ok(());
+    match resolve_mount(&norm) {
+        (MountBackend::DevFs, rel) => {
+            if create && rel != "null" && rel != "zero" && rel != "fb0" {
+                return Err(KernelError::PermissionDenied);
+            }
+            open_devfs(rel)
+        }
+        (MountBackend::TmpFs, rel) => open_tmpfs(rel, create, truncate, writable),
+        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => {
+            open_fat32(norm, create, truncate, writable)
         }
     }
-    fat32::remove_entry(&norm)
 }
 
-/// Opens a directory for listing through the unified VFS.
+/// Creates a new directory in the mounted VFS backend (`TmpFs` or persistent `FAT32`).
+pub fn create_dir(path: &str) -> Result<(), KernelError> {
+    let norm = normalize_path(path);
+    if is_mount_root(&norm) {
+        return Err(KernelError::AlreadyExists);
+    }
+    match resolve_mount(&norm) {
+        (MountBackend::DevFs, _) => Err(KernelError::PermissionDenied),
+        (MountBackend::TmpFs, rel) => {
+            let mut tmp = TMPFS.lock_irqsave();
+            if tmp.is_dir(rel) || tmp.files.iter().any(|(p, _)| p == rel) {
+                return Err(KernelError::AlreadyExists);
+            }
+            if !tmp.parent_is_dir(rel) {
+                return Err(KernelError::NotFound);
+            }
+            tmp.dirs.push(String::from(rel));
+            Ok(())
+        }
+        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::create_dir(&norm),
+    }
+}
+
+/// Removes a file or empty directory from the mounted VFS backend (`TmpFs` or persistent `FAT32`).
+pub fn remove(path: &str) -> Result<(), KernelError> {
+    let norm = normalize_path(path);
+    if is_mount_root(&norm) {
+        return Err(KernelError::PermissionDenied);
+    }
+    match resolve_mount(&norm) {
+        (MountBackend::DevFs, _) => Err(KernelError::PermissionDenied),
+        (MountBackend::TmpFs, rel) => {
+            let mut tmp = TMPFS.lock_irqsave();
+            if let Some(idx) = tmp.files.iter().position(|(p, _)| p == rel) {
+                tmp.files.remove(idx);
+                return Ok(());
+            }
+            if let Some(idx) = tmp.dirs.iter().position(|d| d == rel) {
+                let mut child_prefix = String::from(rel);
+                child_prefix.push('/');
+                let has_children = tmp.dirs.iter().any(|d| d.starts_with(&child_prefix))
+                    || tmp.files.iter().any(|(f, _)| f.starts_with(&child_prefix));
+                if has_children {
+                    return Err(KernelError::Busy);
+                }
+                tmp.dirs.remove(idx);
+                return Ok(());
+            }
+            Err(KernelError::NotFound)
+        }
+        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::remove_entry(&norm),
+    }
+}
+
+fn list_tmpfs_dir(rel: &str) -> Result<Vec<(String, bool)>, KernelError> {
+    let tmp = TMPFS.lock_irqsave();
+    if !tmp.is_dir(rel) {
+        return Err(KernelError::NotFound);
+    }
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    let prefix = if rel.is_empty() {
+        String::new()
+    } else {
+        let mut s = String::from(rel);
+        s.push('/');
+        s
+    };
+    for d in &tmp.dirs {
+        let Some(rest) = d.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.contains('/') {
+            entries.push((String::from(rest), true));
+        }
+    }
+    for (f, _) in &tmp.files {
+        let Some(rest) = f.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.contains('/') {
+            entries.push((String::from(rest), false));
+        }
+    }
+    Ok(entries)
+}
+
+/// Opens a directory for listing through the unified VFS mount table.
 pub fn open_dir(path: &str) -> Result<Arc<DirObject>, KernelError> {
     let norm = normalize_path(path);
-    let entries = fat32::list_dir(&norm)?;
+    let entries = match resolve_mount(&norm) {
+        (MountBackend::DevFs, rel) => {
+            if !rel.is_empty() {
+                return Err(KernelError::NotFound);
+            }
+            vec![
+                (String::from("null"), false),
+                (String::from("zero"), false),
+                (String::from("fb0"), false),
+            ]
+        }
+        (MountBackend::TmpFs, rel) => list_tmpfs_dir(rel)?,
+        (MountBackend::Fat32Subtree, _) => fat32::list_dir(&norm)?,
+        (MountBackend::Fat32Root, _) => {
+            let mut list = fat32::list_dir(&norm)?;
+            if norm == "/" {
+                for synthetic in ["dev", "tmp", "c"] {
+                    let exists = list
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(synthetic));
+                    if !exists {
+                        list.push((String::from(synthetic), true));
+                    }
+                }
+            }
+            list
+        }
+    };
     Ok(Arc::new(DirObject {
         entries,
         cursor: SpinLock::new(0),
@@ -289,6 +503,63 @@ impl KernelObject for FileObject {
         ObjectMeta {
             kind: ObjectKind::File,
             size: self.data.lock_irqsave().len() as u64,
+        }
+    }
+}
+
+/// Neutral `/dev/null` character device node.
+pub struct NullDeviceObject;
+
+impl KernelObject for NullDeviceObject {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::File
+    }
+
+    fn read(&self, _buf: &mut [u8]) -> Result<usize, KernelError> {
+        Ok(0)
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, KernelError> {
+        Ok(buf.len())
+    }
+
+    fn seek(&self, _pos: SeekFrom) -> Result<u64, KernelError> {
+        Ok(0)
+    }
+
+    fn meta(&self) -> ObjectMeta {
+        ObjectMeta {
+            kind: ObjectKind::File,
+            size: 0,
+        }
+    }
+}
+
+/// Neutral `/dev/zero` character device node.
+pub struct ZeroDeviceObject;
+
+impl KernelObject for ZeroDeviceObject {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::File
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
+        buf.fill(0);
+        Ok(buf.len())
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, KernelError> {
+        Ok(buf.len())
+    }
+
+    fn seek(&self, _pos: SeekFrom) -> Result<u64, KernelError> {
+        Ok(0)
+    }
+
+    fn meta(&self) -> ObjectMeta {
+        ObjectMeta {
+            kind: ObjectKind::File,
+            size: 0,
         }
     }
 }

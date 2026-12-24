@@ -159,8 +159,8 @@ static NTSTATUS run_win_tests(void) {
         return 4;
     }
 
-    /* 3. Open and read \??\C:\boot\limine\limine.conf via ntdll.dll IAT */
-    static const uint16_t nt_path[] = u"\\??\\C:\\boot\\limine\\limine.conf";
+    /* 3. Open and read \??\Z:\boot\limine\limine.conf (Unix root) and \??\C:\Windows\system.ini (/c) */
+    static const uint16_t nt_path[] = u"\\??\\Z:\\boot\\limine\\limine.conf";
     UNICODE_STRING us = {
         (uint16_t)(sizeof(nt_path) - 2),
         (uint16_t)sizeof(nt_path),
@@ -206,7 +206,30 @@ static NTSTATUS run_win_tests(void) {
         return 9;
     }
 
-    /* 3b. If launched with "--hybrid" from Linux, read /tmp/shared.txt written by Linux! */
+    static const uint16_t c_ini_path[] = u"\\??\\C:\\Windows\\system.ini";
+    UNICODE_STRING cus = {
+        (uint16_t)(sizeof(c_ini_path) - 2),
+        (uint16_t)sizeof(c_ini_path),
+        0,
+        c_ini_path
+    };
+    OBJECT_ATTRIBUTES coa = {
+        (uint32_t)sizeof(OBJECT_ATTRIBUTES), 0, 0, &cus, 0, 0, NULL, NULL
+    };
+    HANDLE hini = 0;
+    IO_STATUS_BLOCK ciosb = { 0, 0 };
+    if (NtOpenFile(&hini, 0x80000000u, &coa, &ciosb, 1, 0) != STATUS_SUCCESS || hini == 0) {
+        return 15;
+    }
+    char ibuf[64];
+    IO_STATUS_BLOCK criosb = { 0, 0 };
+    if (NtReadFile(hini, 0, NULL, NULL, &criosb, ibuf, (uint32_t)sizeof(ibuf), NULL, NULL) != STATUS_SUCCESS
+        || criosb.Information < 7 || ibuf[0] != '[') {
+        return 16;
+    }
+    NtClose(hini);
+
+    /* 3b. If launched with "--hybrid" from Linux, read Z:\tmp\shared.txt and C:\Temp\HYBRID.TXT! */
     int has_hybrid = 0;
     uint32_t cmd_chars = cmdline->Length / 2;
     for (uint32_t i = 0; i + 8 <= cmd_chars; i++) {
@@ -217,7 +240,7 @@ static NTSTATUS run_win_tests(void) {
         }
     }
     if (has_hybrid) {
-        static const uint16_t shared_nt_path[] = u"\\??\\C:\\tmp\\shared.txt";
+        static const uint16_t shared_nt_path[] = u"\\??\\Z:\\tmp\\shared.txt";
         UNICODE_STRING sus = {
             (uint16_t)(sizeof(shared_nt_path) - 2),
             (uint16_t)sizeof(shared_nt_path),
@@ -240,6 +263,29 @@ static NTSTATUS run_win_tests(void) {
             return 14;
         }
         NtClose(hshared);
+
+        static const uint16_t c_hyb_path[] = u"\\??\\C:\\Temp\\HYBRID.TXT";
+        UNICODE_STRING hus = {
+            (uint16_t)(sizeof(c_hyb_path) - 2),
+            (uint16_t)sizeof(c_hyb_path),
+            0,
+            c_hyb_path
+        };
+        OBJECT_ATTRIBUTES hoa = {
+            (uint32_t)sizeof(OBJECT_ATTRIBUTES), 0, 0, &hus, 0, 0, NULL, NULL
+        };
+        HANDLE hhyb = 0;
+        IO_STATUS_BLOCK hiosb = { 0, 0 };
+        if (NtOpenFile(&hhyb, 0x80000000u, &hoa, &hiosb, 1, 0) != STATUS_SUCCESS || hhyb == 0) {
+            return 17;
+        }
+        char hbuf[32];
+        IO_STATUS_BLOCK hriosb = { 0, 0 };
+        if (NtReadFile(hhyb, 0, NULL, NULL, &hriosb, hbuf, (uint32_t)sizeof(hbuf), NULL, NULL) != STATUS_SUCCESS
+            || hriosb.Information != 17 || hbuf[0] != 'u' || hbuf[5] != 'c') {
+            return 18;
+        }
+        NtClose(hhyb);
     }
 
     /* 4. Emit PASS marker using relocated pointer + NtWriteFile via IAT */

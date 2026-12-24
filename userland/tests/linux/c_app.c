@@ -200,7 +200,20 @@ static int run_c_tests(void) {
     syscall3(3, pfds[1], 0, 0);
     syscall3(3, 10, 0, 0);
 
-    /* 3e. Write a shared file /tmp/shared.txt from Linux, then fork + execve Windows to read it! */
+    /* 3e. Verify DevFs (/dev/null, /dev/zero), TmpFs (/tmp/shared.txt) and /c/Temp/HYBRID.TXT,
+     * then fork + execve Windows to read both Z:\tmp\shared.txt and C:\Temp\HYBRID.TXT! */
+    long nfd = syscall6(257, -100, (long)(uintptr_t)"/dev/null", 2, 0, 0, 0);
+    if (nfd < 3) return 56;
+    char zbuf[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    if (syscall3(1, nfd, (long)(uintptr_t)zbuf, 8) != 8) return 57;
+    if (syscall3(0, nfd, (long)(uintptr_t)zbuf, 8) != 0) return 58;
+    syscall3(3, nfd, 0, 0);
+
+    long zfd = syscall6(257, -100, (long)(uintptr_t)"/dev/zero", 0, 0, 0, 0);
+    if (zfd < 3) return 59;
+    if (syscall3(0, zfd, (long)(uintptr_t)zbuf, 8) != 8 || zbuf[0] != 0 || zbuf[7] != 0) return 60;
+    syscall3(3, zfd, 0, 0);
+
     const char *shared_path = "/tmp/shared.txt";
     const char *shared_msg = "from-linux-to-win";
     long sfd = syscall6(257, -100, (long)(uintptr_t)shared_path, 0x241, 0644, 0, 0);
@@ -211,6 +224,13 @@ static int run_c_tests(void) {
         return 33;
     }
     syscall3(3, sfd, 0, 0);
+
+    const char *c_hyb_path = "/c/Temp/HYBRID.TXT";
+    const char *c_hyb_msg = "unix-c-drive-sync";
+    long cfd = syscall6(257, -100, (long)(uintptr_t)c_hyb_path, 0x241, 0644, 0, 0);
+    if (cfd < 3) return 61;
+    if (syscall3(1, cfd, (long)(uintptr_t)c_hyb_msg, 17) != 17) return 62;
+    syscall3(3, cfd, 0, 0);
 
     /* Cross-personality hybrid test: Linux fork() -> child execve("/boot/hello_win.exe", "--hybrid") -> parent wait4() */
     long child_pid = syscall3(57, 0, 0, 0);

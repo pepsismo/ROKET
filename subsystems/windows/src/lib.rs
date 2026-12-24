@@ -88,6 +88,8 @@ pub trait SyscallHost {
     fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), HostError>;
     fn open_file(&self, path: &str, create: bool, truncate: bool, writable: bool)
         -> Result<u32, HostError>;
+    fn get_cwd(&self, buf: &mut [u8]) -> Result<usize, HostError>;
+    fn set_cwd(&self, path: &str) -> Result<(), HostError>;
     fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, HostError>;
     fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, HostError>;
     fn close_handle(&self, handle: u32) -> Result<(), HostError>;

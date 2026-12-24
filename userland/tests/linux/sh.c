@@ -703,6 +703,10 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         char l23[] = "http 10.0.2.100 /";
         char l24[] = "/boot/dyn_app.elf";
         char l25[] = "/boot/net_opts.elf";
+        char l26[] = "ls /dev";
+        char l27[] = "cd /c/Temp";
+        char l28[] = "cat WIN32.TXT";
+        char l29[] = "cd /boot";
         if (run_line(l1) != 0) sys_exit(1);
         if (run_line(l2) != 0) sys_exit(2);
         if (run_line(l3) != 0) sys_exit(3);
@@ -728,7 +732,11 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l23) != 0) sys_exit(23);
         if (run_line(l24) != 0) sys_exit(24);
         if (run_line(l25) != 0) sys_exit(25);
-        puts_raw("[TEST:roket-sh] PASS (uname+cd+ls+dir+type+fat32-rw+gfx+ping+tcp-http+ws2+mac-c+dyn-so+net-opts+exec-win32)\n");
+        if (run_line(l26) != 0) sys_exit(26);
+        if (run_line(l27) != 0) sys_exit(27);
+        if (run_line(l28) != 0) sys_exit(28);
+        if (run_line(l29) != 0) sys_exit(29);
+        puts_raw("[TEST:roket-sh] PASS (uname+cd+ls+dir+type+hybrid-vfs-c+devfs+fat32-rw+gfx+ping+tcp-http+ws2+mac-c+dyn-so+net-opts+exec-win32)\n");
         sys_exit(0);
     }
 
