@@ -29,4 +29,8 @@ EXPORTS
     FindClose
     CreateProcessA
     WaitForSingleObject
+    CreatePipe
+    CreateEventA
+    SetEvent
+    ResetEvent
     ExitProcess

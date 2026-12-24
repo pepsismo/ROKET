@@ -1,7 +1,7 @@
 use core::mem::{offset_of, size_of};
 
 use crate::errno::{
-    EACCES, EBADF, EFAULT, EINVAL, ENOSYS, ENOTTY, ERANGE, ESPIPE, ESRCH, to_neg_errno,
+    EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ENOSYS, ENOTTY, ERANGE, ESPIPE, ESRCH, to_neg_errno,
 };
 use crate::{HandleKind, HostError, MapPerms, OpenFlags, SeekWhence, SocketKind, SyscallHost};
 
@@ -22,6 +22,7 @@ const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_IOCTL: u64 = 16;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
+const SYS_PIPE: u64 = 22;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_NANOSLEEP: u64 = 35;
@@ -40,6 +41,7 @@ const SYS_EXIT: u64 = 60;
 const SYS_WAIT4: u64 = 61;
 const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
+const SYS_FCNTL: u64 = 72;
 const SYS_TRUNCATE: u64 = 76;
 const SYS_FTRUNCATE: u64 = 77;
 const SYS_GETCWD: u64 = 79;
@@ -50,6 +52,7 @@ const SYS_RMDIR: u64 = 84;
 const SYS_UNLINK: u64 = 87;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
+const SYS_FUTEX: u64 = 202;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
@@ -64,6 +67,7 @@ const SYS_RENAMEAT: u64 = 264;
 const SYS_FACCESSAT: u64 = 269;
 const SYS_PPOLL: u64 = 271;
 const SYS_SET_ROBUST_LIST: u64 = 273;
+const SYS_DUP3: u64 = 292;
 const SYS_PIPE2: u64 = 293;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_RENAMEAT2: u64 = 316;
@@ -159,8 +163,24 @@ const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0x40;
 const O_TRUNC: u64 = 0x200;
+const O_APPEND: u64 = 0x400;
+const O_NONBLOCK: u64 = 0x800;
 const O_DIRECTORY: u64 = 0x10000;
+const O_CLOEXEC: u64 = 0x80000;
 const MAX_PATH_LEN: usize = 256;
+
+const F_DUPFD: u64 = 0;
+const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+const F_DUPFD_CLOEXEC: u64 = 1030;
+const FD_CLOEXEC: u64 = 1;
+
+const FUTEX_WAIT: u64 = 0;
+const FUTEX_WAKE: u64 = 1;
+const FUTEX_PRIVATE_FLAG: u64 = 128;
+const FUTEX_CLOCK_REALTIME: u64 = 256;
 
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
@@ -212,6 +232,10 @@ fn sys_read(ops: &dyn SyscallHost, fd_raw: u64, user_buf: u64, count_raw: u64) -
         };
     }
 
+    let is_stream = matches!(
+        ops.stat_handle(fd).map(|s| s.kind),
+        Ok(HandleKind::Pipe | HandleKind::Console | HandleKind::Socket)
+    );
     let mut total_read: usize = 0;
     let mut chunk = [0u8; IO_CHUNK_SIZE];
 
@@ -231,7 +255,7 @@ fn sys_read(ops: &dyn SyscallHost, fd_raw: u64, user_buf: u64, count_raw: u64) -
                     };
                 }
                 total_read = total_read.saturating_add(n);
-                if n < step {
+                if is_stream || n < step {
                     break;
                 }
             }
@@ -464,6 +488,9 @@ fn sys_openat(ops: &dyn SyscallHost, dirfd_raw: u64, path_ptr: u64, flags: u64) 
         create: (flags & O_CREAT) != 0,
         truncate: (flags & O_TRUNC) != 0,
         directory: (flags & O_DIRECTORY) != 0,
+        cloexec: (flags & O_CLOEXEC) != 0,
+        nonblock: (flags & O_NONBLOCK) != 0,
+        append: (flags & O_APPEND) != 0,
     };
 
     match ops.open_file(path, open_flags) {
@@ -617,6 +644,129 @@ fn sys_dup2(ops: &dyn SyscallHost, old_raw: u64, new_raw: u64) -> i64 {
     }
 }
 
+fn sys_dup3(ops: &dyn SyscallHost, old_raw: u64, new_raw: u64, flags: u64) -> i64 {
+    if (flags & !O_CLOEXEC) != 0 {
+        return -EINVAL;
+    }
+    let Some(old_fd) = parse_fd(old_raw) else {
+        return -EBADF;
+    };
+    let Some(new_fd) = parse_fd(new_raw) else {
+        return -EBADF;
+    };
+    if old_fd == new_fd {
+        return -EINVAL;
+    }
+    match ops.dup_handle_to_with_flags(old_fd, new_fd, (flags & O_CLOEXEC) != 0) {
+        Ok(()) => i64::from(new_fd),
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_fcntl(ops: &dyn SyscallHost, fd_raw: u64, cmd: u64, arg: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    match cmd {
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            let Ok(min_fd) = u32::try_from(arg) else {
+                return -EINVAL;
+            };
+            if (min_fd as i32) < 0 {
+                return -EINVAL;
+            }
+            match ops.dup_handle_from(fd, min_fd, cmd == F_DUPFD_CLOEXEC) {
+                Ok(new_fd) => i64::from(new_fd),
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        F_GETFD => match ops.get_cloexec(fd) {
+            Ok(true) => FD_CLOEXEC as i64,
+            Ok(false) => 0,
+            Err(err) => to_neg_errno(err),
+        },
+        F_SETFD => match ops.set_cloexec(fd, (arg & FD_CLOEXEC) != 0) {
+            Ok(()) => 0,
+            Err(err) => to_neg_errno(err),
+        },
+        F_GETFL => match ops.get_handle_flags(fd) {
+            Ok(fl) => {
+                let mut out = match (fl.readable, fl.writable) {
+                    (true, true) => O_RDWR,
+                    (false, true) => O_WRONLY,
+                    _ => O_RDONLY,
+                };
+                if fl.nonblock {
+                    out |= O_NONBLOCK;
+                }
+                if fl.append {
+                    out |= O_APPEND;
+                }
+                out as i64
+            }
+            Err(err) => to_neg_errno(err),
+        },
+        F_SETFL => match ops.set_handle_flags(
+            fd,
+            (arg & O_NONBLOCK) != 0,
+            (arg & O_APPEND) != 0,
+        ) {
+            Ok(()) => 0,
+            Err(err) => to_neg_errno(err),
+        },
+        _ => -EINVAL,
+    }
+}
+
+fn sys_futex(
+    ops: &dyn SyscallHost,
+    uaddr: u64,
+    futex_op: u64,
+    val_raw: u64,
+    timeout_ptr: u64,
+) -> i64 {
+    let cmd = (futex_op & 0xFFFF_FFFF) & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    match cmd {
+        FUTEX_WAIT => {
+            let timeout_ns = if timeout_ptr == 0 {
+                None
+            } else {
+                let mut raw = [0u8; size_of::<Timespec64>()];
+                if let Err(err) = ops.copy_from_user(&mut raw, timeout_ptr) {
+                    return to_neg_errno(err);
+                }
+                let sec = i64::from_le_bytes([
+                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                ]);
+                let nsec = i64::from_le_bytes([
+                    raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+                ]);
+                if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                    return -EINVAL;
+                }
+                Some(
+                    (sec as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(nsec as u64),
+                )
+            };
+            match ops.futex_wait(uaddr, val_raw as u32, timeout_ns) {
+                Ok(true) => 0,
+                Ok(false) => -EAGAIN,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        FUTEX_WAKE => {
+            let max_wake = (val_raw as i32).max(0) as usize;
+            match ops.futex_wake(uaddr, max_wake) {
+                Ok(woken) => woken as i64,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        _ => -ENOSYS,
+    }
+}
+
 fn sys_uname(ops: &dyn SyscallHost, buf_ptr: u64) -> i64 {
     let mut uts = NewUtsname {
         sysname: [0; 65],
@@ -703,11 +853,15 @@ fn sys_clock_gettime(ops: &dyn SyscallHost, clk_id: u64, tp_ptr: u64) -> i64 {
     }
 }
 
-fn sys_pipe2(ops: &dyn SyscallHost, pipefd_ptr: u64) -> i64 {
-    let (rfd, wfd) = match ops.create_pipe() {
-        Ok(pair) => pair,
-        Err(err) => return to_neg_errno(err),
-    };
+fn sys_pipe2(ops: &dyn SyscallHost, pipefd_ptr: u64, flags: u64) -> i64 {
+    if (flags & !(O_CLOEXEC | O_NONBLOCK)) != 0 {
+        return -EINVAL;
+    }
+    let (rfd, wfd) =
+        match ops.create_pipe((flags & O_CLOEXEC) != 0, (flags & O_NONBLOCK) != 0) {
+            Ok(pair) => pair,
+            Err(err) => return to_neg_errno(err),
+        };
     let mut raw = [0u8; 8];
     raw[0..4].copy_from_slice(&(rfd as i32).to_le_bytes());
     raw[4..8].copy_from_slice(&(wfd as i32).to_le_bytes());
@@ -1201,6 +1355,9 @@ fn sys_newfstatat(
             create: false,
             truncate: false,
             directory: false,
+            cloexec: false,
+            nonblock: false,
+            append: false,
         },
     ) {
         Ok(f) => f,
@@ -1322,6 +1479,9 @@ fn sys_faccessat(ops: &dyn SyscallHost, dirfd_raw: u64, path_ptr: u64, mode: u64
             create: false,
             truncate: false,
             directory: false,
+            cloexec: false,
+            nonblock: false,
+            append: false,
         },
     ) {
         Ok(fd) => {
@@ -1666,6 +1826,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_IOCTL => sys_ioctl(ops, args[0], args[1], args[2]),
         SYS_WRITEV => sys_writev(ops, args[0], args[1], args[2]),
         SYS_ACCESS => sys_faccessat(ops, AT_FDCWD as i64 as u64, args[0], args[1]),
+        SYS_PIPE => sys_pipe2(ops, args[0], 0),
         SYS_DUP => sys_dup(ops, args[0]),
         SYS_DUP2 => sys_dup2(ops, args[0], args[1]),
         SYS_NANOSLEEP => sys_nanosleep(ops, args[0], args[1]),
@@ -1684,6 +1845,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_KILL => sys_kill(ops, args[0], args[1]),
         SYS_TGKILL => sys_kill(ops, args[0], args[2]),
         SYS_UNAME => sys_uname(ops, args[0]),
+        SYS_FCNTL => sys_fcntl(ops, args[0], args[1], args[2]),
         SYS_TRUNCATE => sys_truncate(ops, args[0], args[1]),
         SYS_FTRUNCATE => sys_ftruncate(ops, args[0], args[1]),
         SYS_GETCWD => sys_getcwd(ops, args[0], args[1]),
@@ -1701,6 +1863,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_UNLINK => sys_unlinkat(ops, AT_FDCWD as i64 as u64, args[0], 0),
         SYS_ARCH_PRCTL => sys_arch_prctl(ops, args[0], args[1]),
         SYS_GETTID | SYS_SET_TID_ADDRESS => ops.current_tid() as i64,
+        SYS_FUTEX => sys_futex(ops, args[0], args[1], args[2], args[3]),
         SYS_GETDENTS64 => sys_getdents64(ops, args[0], args[1], args[2]),
         SYS_CLOCK_GETTIME => sys_clock_gettime(ops, args[0], args[1]),
         SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(ops, args[0], args[1], args[2], args[3]),
@@ -1712,7 +1875,8 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_FACCESSAT => sys_faccessat(ops, args[0], args[1], args[2]),
         SYS_PPOLL => sys_ppoll(ops, args[0], args[1], args[2]),
         SYS_SET_ROBUST_LIST => sys_set_robust_list(args[1]),
-        SYS_PIPE2 => sys_pipe2(ops, args[0]),
+        SYS_DUP3 => sys_dup3(ops, args[0], args[1], args[2]),
+        SYS_PIPE2 => sys_pipe2(ops, args[0], args[1]),
         SYS_PRLIMIT64 => sys_prlimit64(ops, args[1], args[3]),
         SYS_RENAMEAT2 => sys_renameat2(ops, args[0], args[1], args[2], args[3], args[4]),
         SYS_GETRANDOM => sys_getrandom(ops, args[0], args[1]),

@@ -24,6 +24,8 @@ pub enum HostError {
     OutOfMemory,
     NotSupported,
     IoError,
+    BrokenPipe,
+    TimedOut,
     Busy,
 }
 
@@ -42,6 +44,18 @@ pub struct OpenFlags {
     pub write: bool,
     pub create: bool,
     pub truncate: bool,
+    pub cloexec: bool,
+    pub nonblock: bool,
+    pub append: bool,
+}
+
+/// Neutral open-file-description flags queried by `fcntl(F_GETFL)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleFlags {
+    pub readable: bool,
+    pub writable: bool,
+    pub nonblock: bool,
+    pub append: bool,
 }
 
 /// A parsed loadable Mach-O 64-bit segment ready for the kernel loader.
@@ -198,7 +212,22 @@ pub trait SyscallHost {
     fn seek_handle(&self, handle: u32, whence: SeekWhence) -> Result<u64, HostError>;
     fn stat_handle(&self, handle: u32) -> Result<HandleStat, HostError>;
     fn dup_handle(&self, old: u32) -> Result<u32, HostError>;
+    fn dup_handle_from(&self, old: u32, min_fd: u32, cloexec: bool) -> Result<u32, HostError>;
     fn dup_handle_to(&self, old: u32, new: u32) -> Result<(), HostError>;
+    fn get_cloexec(&self, handle: u32) -> Result<bool, HostError>;
+    fn set_cloexec(&self, handle: u32, cloexec: bool) -> Result<(), HostError>;
+    fn get_handle_flags(&self, handle: u32) -> Result<HandleFlags, HostError>;
+    fn set_handle_flags(&self, handle: u32, nonblock: bool, append: bool) -> Result<(), HostError>;
+    fn create_pipe(&self) -> Result<(u32, u32), HostError>;
+    fn ulock_wait(
+        &self,
+        width_bytes: usize,
+        addr: u64,
+        expected: u64,
+        timeout_ns: Option<u64>,
+    ) -> Result<bool, HostError>;
+    fn ulock_wake(&self, width_bytes: usize, addr: u64, wake_all: bool)
+        -> Result<usize, HostError>;
     fn next_dir_entry(
         &self,
         handle: u32,

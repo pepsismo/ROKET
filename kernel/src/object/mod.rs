@@ -1,7 +1,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::drivers::serial;
 use crate::error::KernelError;
@@ -158,6 +158,18 @@ pub trait KernelObject: Send + Sync {
     fn poll_status(&self) -> (bool, bool) {
         (true, true)
     }
+
+    fn read_with_mode(&self, buf: &mut [u8], _nonblock: bool) -> Result<usize, KernelError> {
+        self.read(buf)
+    }
+
+    fn write_with_mode(&self, buf: &[u8], _nonblock: bool) -> Result<usize, KernelError> {
+        self.write(buf)
+    }
+
+    fn as_event(&self) -> Option<&EventObject> {
+        None
+    }
 }
 
 /// Kernel console stream backed by `COM1`.
@@ -223,14 +235,20 @@ impl KernelObject for ConsoleObject {
     }
 }
 
-/// Waitable synchronization event (manual-reset by default).
+/// Waitable synchronization event supporting both manual-reset and auto-reset modes.
 pub struct EventObject {
+    manual_reset: bool,
     signaled: AtomicBool,
 }
 
 impl EventObject {
     pub const fn new(initial: bool) -> Self {
+        Self::with_mode(true, initial)
+    }
+
+    pub const fn with_mode(manual_reset: bool, initial: bool) -> Self {
         Self {
+            manual_reset,
             signaled: AtomicBool::new(initial),
         }
     }
@@ -242,6 +260,46 @@ impl EventObject {
     pub fn reset(&self) {
         self.signaled.store(false, Ordering::Release);
     }
+
+    /// Checks (and consumes, if auto-reset) the event's signaled state.
+    pub fn try_consume(&self) -> bool {
+        if self.manual_reset {
+            self.signaled.load(Ordering::Acquire)
+        } else {
+            self.signaled
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        }
+    }
+
+    /// Waits until the event becomes signaled (consuming it if auto-reset) or
+    /// `timeout_ns` elapses.
+    pub fn wait_timeout(&self, timeout_ns: Option<u64>) -> Result<(), KernelError> {
+        if self.try_consume() {
+            return Ok(());
+        }
+        if timeout_ns == Some(0) {
+            return Err(KernelError::TimedOut);
+        }
+        let start = crate::arch::x86_64::idt::timer_ticks();
+        let deadline = timeout_ns.map(|ns| start.saturating_add(ns.div_ceil(10_000_000).max(1)));
+        let failsafe = start.saturating_add(1000);
+        let mut spins = 0u32;
+        loop {
+            if self.try_consume() {
+                return Ok(());
+            }
+            let now = crate::arch::x86_64::idt::timer_ticks();
+            if deadline.is_some_and(|dl| now >= dl) || now >= failsafe {
+                return if self.try_consume() {
+                    Ok(())
+                } else {
+                    Err(KernelError::TimedOut)
+                };
+            }
+            crate::task::park_or_yield_step(&mut spins);
+        }
+    }
 }
 
 impl KernelObject for EventObject {
@@ -251,6 +309,177 @@ impl KernelObject for EventObject {
 
     fn is_signaled(&self) -> bool {
         self.signaled.load(Ordering::Acquire)
+    }
+
+    fn as_event(&self) -> Option<&EventObject> {
+        Some(self)
+    }
+}
+
+struct PipeInner {
+    capacity: usize,
+    buffer: SpinLock<VecDeque<u8>>,
+    readers: AtomicUsize,
+    writers: AtomicUsize,
+}
+
+/// Read endpoint of an anonymous kernel pipe; dropping the last `Arc<PipeReadEnd>`
+/// decrements `readers` to `0` so writers immediately receive `BrokenPipe`.
+pub struct PipeReadEnd {
+    inner: Arc<PipeInner>,
+}
+
+impl Drop for PipeReadEnd {
+    fn drop(&mut self) {
+        self.inner.readers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl KernelObject for PipeReadEnd {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::Pipe
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
+        self.read_with_mode(buf, false)
+    }
+
+    fn read_with_mode(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, KernelError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let start = crate::arch::x86_64::idt::timer_ticks();
+        let failsafe = start.saturating_add(500);
+        let mut spins = 0u32;
+        loop {
+            {
+                let mut queue = self.inner.buffer.lock_irqsave();
+                if !queue.is_empty() {
+                    let mut read_count = 0usize;
+                    for slot in buf.iter_mut() {
+                        match queue.pop_front() {
+                            Some(byte) => {
+                                *slot = byte;
+                                read_count += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    return Ok(read_count);
+                }
+                if self.inner.writers.load(Ordering::Acquire) == 0 {
+                    return Ok(0);
+                }
+                if nonblock || crate::arch::x86_64::idt::timer_ticks() >= failsafe {
+                    return Err(KernelError::WouldBlock);
+                }
+            }
+            crate::task::park_or_yield_step(&mut spins);
+        }
+    }
+
+    fn is_signaled(&self) -> bool {
+        let q = self.inner.buffer.lock_irqsave();
+        !q.is_empty() || self.inner.writers.load(Ordering::Acquire) == 0
+    }
+
+    fn poll_status(&self) -> (bool, bool) {
+        let q = self.inner.buffer.lock_irqsave();
+        (
+            !q.is_empty() || self.inner.writers.load(Ordering::Acquire) == 0,
+            false,
+        )
+    }
+}
+
+/// Write endpoint of an anonymous kernel pipe; dropping the last `Arc<PipeWriteEnd>`
+/// decrements `writers` to `0` so readers observe true `EOF` (`Ok(0)`).
+pub struct PipeWriteEnd {
+    inner: Arc<PipeInner>,
+}
+
+impl Drop for PipeWriteEnd {
+    fn drop(&mut self) {
+        self.inner.writers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl KernelObject for PipeWriteEnd {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::Pipe
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, KernelError> {
+        self.write_with_mode(buf, false)
+    }
+
+    fn write_with_mode(&self, buf: &[u8], nonblock: bool) -> Result<usize, KernelError> {
+        if self.inner.readers.load(Ordering::Acquire) == 0 {
+            return Err(KernelError::BrokenPipe);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if nonblock {
+            let mut queue = self.inner.buffer.lock_irqsave();
+            if self.inner.readers.load(Ordering::Acquire) == 0 {
+                return Err(KernelError::BrokenPipe);
+            }
+            let avail = self.inner.capacity.saturating_sub(queue.len());
+            if avail == 0 {
+                return Err(KernelError::WouldBlock);
+            }
+            let to_write = buf.len().min(avail);
+            for &b in &buf[..to_write] {
+                queue.push_back(b);
+            }
+            return Ok(to_write);
+        }
+
+        let start = crate::arch::x86_64::idt::timer_ticks();
+        let failsafe = start.saturating_add(500);
+        let mut written = 0usize;
+        let mut spins = 0u32;
+        while written < buf.len() {
+            {
+                let mut queue = self.inner.buffer.lock_irqsave();
+                if self.inner.readers.load(Ordering::Acquire) == 0 {
+                    return Err(KernelError::BrokenPipe);
+                }
+                let avail = self.inner.capacity.saturating_sub(queue.len());
+                if avail > 0 {
+                    let step = (buf.len() - written).min(avail);
+                    for &b in &buf[written..written + step] {
+                        queue.push_back(b);
+                    }
+                    written += step;
+                    if written == buf.len() {
+                        return Ok(written);
+                    }
+                } else if crate::arch::x86_64::idt::timer_ticks() >= failsafe {
+                    return if written > 0 {
+                        Ok(written)
+                    } else {
+                        Err(KernelError::WouldBlock)
+                    };
+                }
+            }
+            crate::task::park_or_yield_step(&mut spins);
+        }
+        Ok(written)
+    }
+
+    fn is_signaled(&self) -> bool {
+        let q = self.inner.buffer.lock_irqsave();
+        q.len() < self.inner.capacity || self.inner.readers.load(Ordering::Acquire) == 0
+    }
+
+    fn poll_status(&self) -> (bool, bool) {
+        let q = self.inner.buffer.lock_irqsave();
+        (
+            false,
+            q.len() < self.inner.capacity || self.inner.readers.load(Ordering::Acquire) == 0,
+        )
     }
 }
 
@@ -266,6 +495,22 @@ impl PipeObject {
             capacity: capacity.max(64),
             buffer: SpinLock::new(VecDeque::new()),
         }
+    }
+
+    /// Creates a connected `(read_end, write_end)` anonymous pipe pair with
+    /// independent RAII reader/writer reference counts.
+    pub fn pair(capacity: usize) -> (Arc<dyn KernelObject>, Arc<dyn KernelObject>) {
+        let inner = Arc::new(PipeInner {
+            capacity: capacity.max(64),
+            buffer: SpinLock::new(VecDeque::new()),
+            readers: AtomicUsize::new(1),
+            writers: AtomicUsize::new(1),
+        });
+        let read_end: Arc<dyn KernelObject> = Arc::new(PipeReadEnd {
+            inner: Arc::clone(&inner),
+        });
+        let write_end: Arc<dyn KernelObject> = Arc::new(PipeWriteEnd { inner });
+        (read_end, write_end)
     }
 }
 
@@ -321,10 +566,20 @@ impl KernelObject for PipeObject {
     }
 }
 
+/// Neutral open-file-description status bits shared across `dup` and `fork`.
+pub struct HandleStatus;
+
+impl HandleStatus {
+    pub const NONBLOCK: u32 = 1 << 0;
+    pub const APPEND: u32 = 1 << 1;
+}
+
 #[derive(Clone)]
 struct HandleEntry {
     object: Arc<dyn KernelObject>,
     rights: Rights,
+    cloexec: bool,
+    status: Arc<AtomicU32>,
 }
 
 /// Neutral process handle object referencing a child/target `ProcessId`.
@@ -376,6 +631,35 @@ impl ObjectTable {
         object: Arc<dyn KernelObject>,
         rights: Rights,
     ) -> Result<HandleId, KernelError> {
+        self.insert_from_with_flags(min_slot, object, rights, false, 0)
+    }
+
+    /// Allocates the lowest available handle index `>= min_slot` with explicit
+    /// `cloexec` descriptor flag and `status_bits` (`HandleStatus`).
+    pub fn insert_from_with_flags(
+        &mut self,
+        min_slot: usize,
+        object: Arc<dyn KernelObject>,
+        rights: Rights,
+        cloexec: bool,
+        status_bits: u32,
+    ) -> Result<HandleId, KernelError> {
+        self.insert_entry_from(
+            min_slot,
+            HandleEntry {
+                object,
+                rights,
+                cloexec,
+                status: Arc::new(AtomicU32::new(status_bits)),
+            },
+        )
+    }
+
+    fn insert_entry_from(
+        &mut self,
+        min_slot: usize,
+        entry: HandleEntry,
+    ) -> Result<HandleId, KernelError> {
         if min_slot >= self.max_handles {
             return Err(KernelError::OutOfMemory);
         }
@@ -384,7 +668,7 @@ impl ObjectTable {
         }
         for (idx, slot) in self.entries.iter_mut().enumerate().skip(min_slot) {
             if slot.is_none() {
-                *slot = Some(HandleEntry { object, rights });
+                *slot = Some(entry);
                 return Ok(HandleId(idx as u32));
             }
         }
@@ -392,7 +676,7 @@ impl ObjectTable {
             return Err(KernelError::OutOfMemory);
         }
         let idx = self.entries.len();
-        self.entries.push(Some(HandleEntry { object, rights }));
+        self.entries.push(Some(entry));
         Ok(HandleId(idx as u32))
     }
 
@@ -404,6 +688,22 @@ impl ObjectTable {
         object: Arc<dyn KernelObject>,
         rights: Rights,
     ) -> Result<(), KernelError> {
+        self.insert_entry_at(
+            handle,
+            HandleEntry {
+                object,
+                rights,
+                cloexec: false,
+                status: Arc::new(AtomicU32::new(0)),
+            },
+        )
+    }
+
+    fn insert_entry_at(
+        &mut self,
+        handle: HandleId,
+        entry: HandleEntry,
+    ) -> Result<(), KernelError> {
         let idx = handle.0 as usize;
         if idx >= self.max_handles {
             return Err(KernelError::BadHandle);
@@ -411,7 +711,7 @@ impl ObjectTable {
         if idx >= self.entries.len() {
             self.entries.resize(idx + 1, None);
         }
-        self.entries[idx] = Some(HandleEntry { object, rights });
+        self.entries[idx] = Some(entry);
         Ok(())
     }
 
@@ -421,6 +721,15 @@ impl ObjectTable {
         handle: HandleId,
         required: Rights,
     ) -> Result<Arc<dyn KernelObject>, KernelError> {
+        self.get_with_status(handle, required).map(|(obj, _)| obj)
+    }
+
+    /// Looks up a handle, returning both the object and its current `HandleStatus` bits.
+    pub fn get_with_status(
+        &self,
+        handle: HandleId,
+        required: Rights,
+    ) -> Result<(Arc<dyn KernelObject>, u32), KernelError> {
         let entry = self
             .entries
             .get(handle.0 as usize)
@@ -429,17 +738,35 @@ impl ObjectTable {
         if !entry.rights.contains(required) {
             return Err(KernelError::PermissionDenied);
         }
-        Ok(Arc::clone(&entry.object))
+        Ok((
+            Arc::clone(&entry.object),
+            entry.status.load(Ordering::Acquire),
+        ))
     }
 
     /// Duplicates an existing handle into the lowest free slot, narrowing its
-    /// rights by `rights_mask`.
+    /// rights by `rights_mask` and clearing `cloexec` per POSIX `dup`.
     pub fn duplicate(
         &mut self,
         handle: HandleId,
         rights_mask: Rights,
     ) -> Result<HandleId, KernelError> {
-        let (object, rights) = {
+        self.duplicate_from(handle, 0, rights_mask, false)
+    }
+
+    /// Duplicates `handle` into the lowest free slot `>= min_slot`, sharing the
+    /// underlying open-file-description `status` flags and setting `cloexec`.
+    pub fn duplicate_from(
+        &mut self,
+        handle: HandleId,
+        min_slot: usize,
+        rights_mask: Rights,
+        cloexec: bool,
+    ) -> Result<HandleId, KernelError> {
+        if min_slot >= self.max_handles {
+            return Err(KernelError::InvalidArgument);
+        }
+        let dup_entry = {
             let entry = self
                 .entries
                 .get(handle.0 as usize)
@@ -448,14 +775,29 @@ impl ObjectTable {
             if !entry.rights.contains(Rights::DUP) {
                 return Err(KernelError::PermissionDenied);
             }
-            (Arc::clone(&entry.object), entry.rights.intersection(rights_mask))
+            HandleEntry {
+                object: Arc::clone(&entry.object),
+                rights: entry.rights.intersection(rights_mask),
+                cloexec,
+                status: Arc::clone(&entry.status),
+            }
         };
-        self.insert_lowest(object, rights)
+        self.insert_entry_from(min_slot, dup_entry)
     }
 
-    /// Duplicates `old` onto an explicit target handle slot `new`.
+    /// Duplicates `old` onto an explicit target handle slot `new` (`cloexec = false`).
     pub fn duplicate_to(&mut self, old: HandleId, new: HandleId) -> Result<(), KernelError> {
-        let (object, rights) = {
+        self.duplicate_to_with_flags(old, new, false)
+    }
+
+    /// Duplicates `old` onto an explicit target handle slot `new` with `cloexec`.
+    pub fn duplicate_to_with_flags(
+        &mut self,
+        old: HandleId,
+        new: HandleId,
+        cloexec: bool,
+    ) -> Result<(), KernelError> {
+        let dup_entry = {
             let entry = self
                 .entries
                 .get(old.0 as usize)
@@ -464,12 +806,67 @@ impl ObjectTable {
             if !entry.rights.contains(Rights::DUP) {
                 return Err(KernelError::PermissionDenied);
             }
-            (Arc::clone(&entry.object), entry.rights)
+            HandleEntry {
+                object: Arc::clone(&entry.object),
+                rights: entry.rights,
+                cloexec,
+                status: Arc::clone(&entry.status),
+            }
         };
         if old == new {
+            if let Some(Some(slot)) = self.entries.get_mut(old.0 as usize) {
+                slot.cloexec = cloexec;
+            }
             return Ok(());
         }
-        self.insert_at(new, object, rights)
+        self.insert_entry_at(new, dup_entry)
+    }
+
+    pub fn get_cloexec(&self, handle: HandleId) -> Result<bool, KernelError> {
+        let entry = self
+            .entries
+            .get(handle.0 as usize)
+            .and_then(|opt| opt.as_ref())
+            .ok_or(KernelError::BadHandle)?;
+        Ok(entry.cloexec)
+    }
+
+    pub fn set_cloexec(&mut self, handle: HandleId, cloexec: bool) -> Result<(), KernelError> {
+        let entry = self
+            .entries
+            .get_mut(handle.0 as usize)
+            .and_then(|opt| opt.as_mut())
+            .ok_or(KernelError::BadHandle)?;
+        entry.cloexec = cloexec;
+        Ok(())
+    }
+
+    pub fn get_status_and_rights(&self, handle: HandleId) -> Result<(u32, Rights), KernelError> {
+        let entry = self
+            .entries
+            .get(handle.0 as usize)
+            .and_then(|opt| opt.as_ref())
+            .ok_or(KernelError::BadHandle)?;
+        Ok((entry.status.load(Ordering::Acquire), entry.rights))
+    }
+
+    pub fn set_status_bits(&self, handle: HandleId, bits: u32) -> Result<(), KernelError> {
+        let entry = self
+            .entries
+            .get(handle.0 as usize)
+            .and_then(|opt| opt.as_ref())
+            .ok_or(KernelError::BadHandle)?;
+        entry.status.store(bits, Ordering::Release);
+        Ok(())
+    }
+
+    /// Closes all descriptors marked `cloexec` during `exec_replace_current`.
+    pub fn close_cloexec(&mut self) {
+        for slot in self.entries.iter_mut() {
+            if slot.as_ref().is_some_and(|e| e.cloexec) {
+                *slot = None;
+            }
+        }
     }
 
     /// Closes a handle if it carries `Rights::CLOSE`.

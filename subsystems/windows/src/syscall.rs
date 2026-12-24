@@ -49,12 +49,24 @@ const SSN_K32_FIND_NEXT_FILE_A: u64 = 0x1041;
 const SSN_K32_FIND_CLOSE: u64 = 0x1042;
 const SSN_K32_WAIT_FOR_SINGLE_OBJECT: u64 = 0x1043;
 const SSN_K32_CREATE_PROCESS_A: u64 = 0x1044;
+const SSN_K32_CREATE_PIPE: u64 = 0x1045;
+const SSN_K32_CREATE_EVENT_A: u64 = 0x1046;
+const SSN_K32_SET_EVENT: u64 = 0x1047;
+const SSN_K32_RESET_EVENT: u64 = 0x1048;
 
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
 const PEB_USER_VADDR: u64 = 0x0000_7FFF_E000_0000;
+const TEB_USER_VADDR: u64 = 0x0000_7FFF_E000_1000;
+const WIN_STD_INPUT_HANDLE: u64 = 0x0001_0000;
+const ERROR_BROKEN_PIPE: u32 = 109;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const WAIT_OBJECT_0: u64 = 0;
+const WAIT_TIMEOUT: u64 = 258;
+const WAIT_FAILED: u64 = 0xFFFF_FFFF;
+const WIN_INFINITE: u32 = 0xFFFF_FFFF;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -151,9 +163,16 @@ fn write_user_u64(ops: &dyn SyscallHost, addr: u64, val: u64) -> Result<(), u32>
         .map_err(from_host_error)
 }
 
-/// Translates a Windows `HANDLE` (multiples of 4: `0x4` -> `HandleId(1)`) into
-/// a neutral kernel handle index, rejecting pseudo-handles.
+fn set_teb_last_error(ops: &dyn SyscallHost, code: u32) {
+    let _ = ops.copy_to_user(TEB_USER_VADDR + 0x68, &code.to_le_bytes());
+}
+
+/// Translates a Windows `HANDLE` (multiples of 4: `0x4` -> `HandleId(1)`, plus
+/// `WIN_STD_INPUT_HANDLE` -> `HandleId(0)`) into a neutral kernel handle index.
 fn translate_win_handle(handle: u64) -> Result<u32, u32> {
+    if handle == WIN_STD_INPUT_HANDLE {
+        return Ok(0);
+    }
     if handle == 0 || handle == NT_CURRENT_PROCESS || handle == NT_CURRENT_THREAD {
         return Err(STATUS_INVALID_HANDLE);
     }
@@ -783,6 +802,7 @@ fn k32_read_file(
     let Ok(kh) = translate_win_handle(handle) else {
         return 0;
     };
+    let is_pipe = ops.is_pipe_handle(kh);
     let want = len_raw as u32 as usize;
     let mut total = 0usize;
     let mut chunk = [0u8; IO_CHUNK_SIZE];
@@ -795,7 +815,7 @@ fn k32_read_file(
                     return 0;
                 }
                 total += n;
-                if n < step {
+                if is_pipe || n < step {
                     break;
                 }
             }
@@ -807,6 +827,10 @@ fn k32_read_file(
             .copy_to_user(read_out_ptr, &(total as u32).to_le_bytes())
             .is_err()
     {
+        return 0;
+    }
+    if is_pipe && want > 0 && total == 0 {
+        set_teb_last_error(ops, ERROR_BROKEN_PIPE);
         return 0;
     }
     1
@@ -1310,14 +1334,89 @@ fn k32_find_close(ops: &dyn SyscallHost, handle: u64) -> u64 {
     if ops.close_handle(kh).is_ok() { 1 } else { 0 }
 }
 
-fn k32_wait_for_single_object(ops: &dyn SyscallHost, handle: u64) -> u64 {
+fn k32_wait_for_single_object(ops: &dyn SyscallHost, handle: u64, ms_raw: u64) -> u64 {
     let Ok(kh) = translate_win_handle(handle) else {
-        return 0xFFFF_FFFF;
+        return WAIT_FAILED;
     };
-    if ops.wait_process_handle(kh).is_ok() {
-        0 // WAIT_OBJECT_0
+    let ms = ms_raw as u32;
+    let timeout_ns = if ms == WIN_INFINITE {
+        None
     } else {
-        0xFFFF_FFFF // WAIT_FAILED
+        Some(u64::from(ms).saturating_mul(1_000_000))
+    };
+    match ops.wait_handle(kh, timeout_ns) {
+        Ok(()) => WAIT_OBJECT_0,
+        Err(HostError::TimedOut) => WAIT_TIMEOUT,
+        Err(_) => WAIT_FAILED,
+    }
+}
+
+fn k32_create_pipe(
+    ops: &dyn SyscallHost,
+    read_out_ptr: u64,
+    write_out_ptr: u64,
+    size_raw: u64,
+) -> u64 {
+    if read_out_ptr == 0 || write_out_ptr == 0 {
+        return 0;
+    }
+    let cap = if (size_raw as u32) == 0 {
+        4096
+    } else {
+        (size_raw as u32 as usize).clamp(64, 65536)
+    };
+    let Ok((r_kh, w_kh)) = ops.create_pipe(cap) else {
+        return 0;
+    };
+    if write_user_u64(ops, read_out_ptr, u64::from(r_kh) << 2).is_err()
+        || write_user_u64(ops, write_out_ptr, u64::from(w_kh) << 2).is_err()
+    {
+        let _ = ops.close_handle(r_kh);
+        let _ = ops.close_handle(w_kh);
+        return 0;
+    }
+    1
+}
+
+fn k32_create_event_a(
+    ops: &dyn SyscallHost,
+    manual_raw: u64,
+    initial_raw: u64,
+    name_ptr: u64,
+) -> u64 {
+    let manual = (manual_raw as u32) != 0;
+    let initial = (initial_raw as u32) != 0;
+    let mut name_buf = [0u8; 256];
+    let name_opt = if name_ptr != 0 {
+        let Some(nlen) = read_user_cstr_256(ops, name_ptr, &mut name_buf) else {
+            return 0;
+        };
+        if nlen == 0 {
+            None
+        } else {
+            let Ok(s) = core::str::from_utf8(&name_buf[..nlen]) else {
+                return 0;
+            };
+            Some(s)
+        }
+    } else {
+        None
+    };
+    let Ok((kh, existed)) = ops.create_event(manual, initial, name_opt) else {
+        return 0;
+    };
+    set_teb_last_error(ops, if existed { ERROR_ALREADY_EXISTS } else { 0 });
+    u64::from(kh) << 2
+}
+
+fn k32_set_or_reset_event(ops: &dyn SyscallHost, handle: u64, signaled: bool) -> u64 {
+    let Ok(kh) = translate_win_handle(handle) else {
+        return 0;
+    };
+    if ops.set_event(kh, signaled).is_ok() {
+        1
+    } else {
+        0
     }
 }
 
@@ -1621,8 +1720,12 @@ pub fn dispatch64(
         SSN_K32_FIND_FIRST_FILE_A => k32_find_first_file_a(ops, r10, rdx),
         SSN_K32_FIND_NEXT_FILE_A => k32_find_next_file_a(ops, r10, rdx),
         SSN_K32_FIND_CLOSE => k32_find_close(ops, r10),
-        SSN_K32_WAIT_FOR_SINGLE_OBJECT => k32_wait_for_single_object(ops, r10),
+        SSN_K32_WAIT_FOR_SINGLE_OBJECT => k32_wait_for_single_object(ops, r10, rdx),
         SSN_K32_CREATE_PROCESS_A => k32_create_process_a(ops, r10, rdx, user_rsp),
+        SSN_K32_CREATE_PIPE => k32_create_pipe(ops, r10, rdx, r9),
+        SSN_K32_CREATE_EVENT_A => k32_create_event_a(ops, rdx, r8, r9),
+        SSN_K32_SET_EVENT => k32_set_or_reset_event(ops, r10, true),
+        SSN_K32_RESET_EVENT => k32_set_or_reset_event(ops, r10, false),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }

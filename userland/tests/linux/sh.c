@@ -152,14 +152,17 @@ static int cmd_ls(const char *raw_path, int win_style) {
 }
 
 static int cmd_cat(const char *raw_path) {
+    long fd = 0;
     char path[128];
-    normalize_path(raw_path, path, sizeof(path));
-    long fd = syscall6(257, -100, (long)(uintptr_t)path, 0, 0, 0, 0);
-    if (fd < 0) {
-        puts_raw("cat: file not found: ");
-        puts_raw(path);
-        puts_raw("\n");
-        return -1;
+    if (raw_path != NULL && raw_path[0] != '\0' && !s_eq(raw_path, "-")) {
+        normalize_path(raw_path, path, sizeof(path));
+        fd = syscall6(257, -100, (long)(uintptr_t)path, 0, 0, 0, 0);
+        if (fd < 0) {
+            puts_raw("cat: file not found: ");
+            puts_raw(path);
+            puts_raw("\n");
+            return -1;
+        }
     }
     char buf[256];
     for (;;) {
@@ -167,7 +170,9 @@ static int cmd_cat(const char *raw_path) {
         if (n <= 0) break;
         syscall3(1, 1, (long)(uintptr_t)buf, n);
     }
-    syscall3(3, fd, 0, 0);
+    if (fd > 0) {
+        syscall3(3, fd, 0, 0);
+    }
     return 0;
 }
 
@@ -553,6 +558,18 @@ static int resolve_in_path(const char *cmd, char *out, size_t cap) {
     return -1;
 }
 
+static int cmd_exec_in_child(char **argv) __attribute__((noreturn));
+static int cmd_exec_in_child(char **argv) {
+    char path[128];
+    normalize_path(argv[0], path, sizeof(path));
+    argv[0] = path;
+    syscall3(59, (long)(uintptr_t)path, (long)(uintptr_t)argv, 0);
+    puts_raw("sh: exec failed: ");
+    puts_raw(path);
+    puts_raw("\n");
+    sys_exit(127);
+}
+
 static int cmd_exec(char **argv) {
     char path[128];
     normalize_path(argv[0], path, sizeof(path));
@@ -578,7 +595,7 @@ static int cmd_exec(char **argv) {
     return (wstatus >> 8) & 0xFF;
 }
 
-static int run_line(char *line) {
+static int run_single_command(char *line, int in_pipeline_child) {
     char *argv[16];
     int argc = 0;
     char *p = line;
@@ -611,6 +628,7 @@ static int run_line(char *line) {
         puts_raw("  cp <a> <b>| copy <a> <b>   Copy file\n");
         puts_raw("  mv <a> <b>| ren <a> <b>    Rename or move file/directory\n");
         puts_raw("  echo <txt> [> <file>]      Print or write to file\n");
+        puts_raw("  cmd1 | cmd2 [| cmd3]       Multi-ABI anonymous pipe pipeline\n");
         puts_raw("  ping <ip>                  ICMP echo (Linux ping socket)\n");
         puts_raw("  http <ip> [path]           HTTP/1.0 GET over TCP port 80\n");
         puts_raw("  nslookup <name> [server]   DNS A query over UDP (default 10.0.2.3)\n");
@@ -625,7 +643,8 @@ static int run_line(char *line) {
     if (s_ieq(argv[0], "dir")) return cmd_ls(argc > 1 ? argv[1] : ".", 1);
     if (s_ieq(argv[0], "cat") || s_ieq(argv[0], "type")) {
         if (argc < 2) {
-            puts_raw("usage: cat/type <file>\n");
+            if (s_ieq(argv[0], "cat")) return cmd_cat(NULL);
+            puts_raw("usage: type <file>\n");
             return -1;
         }
         return cmd_cat(argv[1]);
@@ -701,6 +720,7 @@ static int run_line(char *line) {
     }
     if (s_ieq(argv[0], "exit") || s_ieq(argv[0], "quit")) sys_exit(0);
     if (argv[0][0] == '/' || argv[0][0] == '\\' || (argv[0][0] == '.' && argv[0][1] == '/')) {
+        if (in_pipeline_child) cmd_exec_in_child(argv);
         return cmd_exec(argv);
     }
 
@@ -709,6 +729,7 @@ static int run_line(char *line) {
     if (resolve_in_path(argv[0], resolved, sizeof(resolved)) == 0) {
         char *orig = argv[0];
         argv[0] = resolved;
+        if (in_pipeline_child) cmd_exec_in_child(argv);
         int rc = cmd_exec(argv);
         argv[0] = orig;
         return rc;
@@ -718,6 +739,99 @@ static int run_line(char *line) {
     puts_raw(argv[0]);
     puts_raw(" (type 'help')\n");
     return -1;
+}
+
+static int run_pipeline(char **stages, int stage_count) {
+    int32_t pipes[3][2];
+    for (int i = 0; i < stage_count - 1; i++) {
+        if (syscall3(293, (long)(uintptr_t)pipes[i], 0, 0) != 0) {
+            for (int j = 0; j < i; j++) {
+                syscall3(3, pipes[j][0], 0, 0);
+                syscall3(3, pipes[j][1], 0, 0);
+            }
+            puts_raw("sh: pipe failed\n");
+            return -1;
+        }
+    }
+
+    long pids[4] = { -1, -1, -1, -1 };
+    int spawned = 0;
+    for (int i = 0; i < stage_count; i++) {
+        long pid = syscall3(57, 0, 0, 0);
+        if (pid < 0) {
+            break;
+        }
+        if (pid == 0) {
+            if (i > 0) {
+                syscall3(33, pipes[i - 1][0], 0, 0);
+            }
+            if (i < stage_count - 1) {
+                syscall3(33, pipes[i][1], 1, 0);
+            }
+            for (int j = 0; j < stage_count - 1; j++) {
+                syscall3(3, pipes[j][0], 0, 0);
+                syscall3(3, pipes[j][1], 0, 0);
+            }
+            int rc = run_single_command(stages[i], 1);
+            sys_exit(rc == 0 ? 0 : 1);
+        }
+        pids[spawned++] = pid;
+    }
+
+    for (int i = 0; i < stage_count - 1; i++) {
+        syscall3(3, pipes[i][0], 0, 0);
+        syscall3(3, pipes[i][1], 0, 0);
+    }
+
+    int last_rc = (spawned == stage_count) ? 0 : -1;
+    for (int i = 0; i < spawned; i++) {
+        int32_t wstatus = -1;
+        long w = syscall6(61, pids[i], (long)(uintptr_t)&wstatus, 0, 0, 0, 0);
+        if (w != pids[i]) {
+            last_rc = -1;
+        } else if (i == stage_count - 1) {
+            last_rc = (wstatus >> 8) & 0xFF;
+        }
+    }
+    return last_rc;
+}
+
+static int run_line(char *line) {
+    char *stages[4];
+    int stage_count = 0;
+    char *seg_start = line;
+    char quote = 0;
+
+    for (char *p = line; ; p++) {
+        char c = *p;
+        if (quote) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '|' || c == '\0') {
+            if (c == '|') *p = '\0';
+            while (*seg_start == ' ' || *seg_start == '\t') seg_start++;
+            if (stage_count < 4) {
+                stages[stage_count++] = seg_start;
+            } else {
+                puts_raw("sh: pipeline too long (max 4 stages)\n");
+                return -1;
+            }
+            if (c == '\0') break;
+            seg_start = p + 1;
+        }
+    }
+
+    if (stage_count <= 1) {
+        return run_single_command(line, 0);
+    }
+    for (int i = 0; i < stage_count; i++) {
+        if (stages[i][0] == '\0') {
+            puts_raw("sh: invalid empty stage in pipeline\n");
+            return -1;
+        }
+    }
+    return run_pipeline(stages, stage_count);
 }
 
 __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
@@ -757,6 +871,8 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         char l30[] = "cd \"/c/Program Files/RoketDemo\"";
         char l31[] = "cat config.json";
         char l32[] = "cd /home/roket";
+        char l33[] = "echo pipe-builtin-ok | cat";
+        char l34[] = "echo hello-from-linux | win32_app --pipe-tag | mac_app --pipe-verify";
         if (run_line(l1) != 0) sys_exit(1);
         if (run_line(l2) != 0) sys_exit(2);
         if (run_line(l3) != 0) sys_exit(3);
@@ -789,7 +905,9 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l30) != 0) sys_exit(30);
         if (run_line(l31) != 0) sys_exit(31);
         if (run_line(l32) != 0) sys_exit(32);
-        puts_raw("[TEST:roket-sh] PASS (fhs+path+pathext+hybrid-vfs-c+lfn+rename+truncate+devfs+gfx+ping+tcp-http+ws2+mac-c+dyn-so+net-opts+exec-win32)\n");
+        if (run_line(l33) != 0) sys_exit(33);
+        if (run_line(l34) != 0) sys_exit(34);
+        puts_raw("[TEST:roket-sh] PASS (fhs+path+pathext+hybrid-vfs-c+lfn+rename+truncate+pipes-3os+devfs+gfx+net+exec-win32)\n");
         sys_exit(0);
     }
 

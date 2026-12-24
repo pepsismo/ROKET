@@ -20,10 +20,12 @@ const BSD_GETPID: u64 = 20;
 const BSD_RECVFROM: u64 = 29;
 const BSD_ACCESS: u64 = 33;
 const BSD_DUP: u64 = 41;
+const BSD_PIPE: u64 = 42;
 const BSD_EXECVE: u64 = 59;
 const BSD_MUNMAP: u64 = 73;
 const BSD_MPROTECT: u64 = 74;
 const BSD_DUP2: u64 = 90;
+const BSD_FCNTL: u64 = 92;
 const BSD_SOCKET: u64 = 97;
 const BSD_CONNECT: u64 = 98;
 const BSD_BIND: u64 = 104;
@@ -38,6 +40,9 @@ const BSD_FTRUNCATE: u64 = 201;
 const BSD_STAT64: u64 = 338;
 const BSD_FSTAT64: u64 = 339;
 const BSD_GETDIRENTRIES64: u64 = 344;
+const BSD_FCNTL_NOCANCEL: u64 = 406;
+const BSD_ULOCK_WAIT: u64 = 515;
+const BSD_ULOCK_WAKE: u64 = 516;
 
 // Darwin socket constants (bsd/sys/socket.h, bsd/netinet/in.h)
 const AF_INET: u64 = 2;
@@ -49,13 +54,31 @@ const IPPROTO_UDP: u64 = 17;
 const SOCKADDR_IN_LEN: usize = 16;
 const MAX_DGRAM: usize = 1500;
 
-// Darwin open(2) flags (bsd/sys/fcntl.h)
+// Darwin open(2) & fcntl(2) flags (bsd/sys/fcntl.h)
 const O_ACCMODE: u64 = 0x0003;
 const O_RDONLY: u64 = 0x0000;
 const O_WRONLY: u64 = 0x0001;
 const O_RDWR: u64 = 0x0002;
+const O_NONBLOCK: u64 = 0x0004;
+const O_APPEND: u64 = 0x0008;
 const O_CREAT: u64 = 0x0200;
 const O_TRUNC: u64 = 0x0400;
+const O_CLOEXEC: u64 = 0x0100_0000;
+
+const F_DUPFD: u64 = 0;
+const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+const F_DUPFD_CLOEXEC: u64 = 67;
+const FD_CLOEXEC: u64 = 1;
+
+// Darwin ulock constants (bsd/sys/ulock.h)
+const UL_COMPARE_AND_WAIT: u32 = 1;
+const UL_COMPARE_AND_WAIT_SHARED: u32 = 3;
+const UL_COMPARE_AND_WAIT64: u32 = 5;
+const UL_COMPARE_AND_WAIT64_SHARED: u32 = 6;
+const ULF_WAKE_ALL: u32 = 0x0000_0100;
 
 // Darwin mmap(2) flags (bsd/sys/mman.h)
 const PROT_READ: u64 = 1;
@@ -77,6 +100,8 @@ const ENOTDIR: u64 = 20;
 const EISDIR: u64 = 21;
 const EINVAL: u64 = 22;
 const EAGAIN: u64 = 35;
+const EPIPE: u64 = 32;
+const ETIMEDOUT: u64 = 60;
 const ENOTEMPTY: u64 = 66;
 const ENOSYS: u64 = 78;
 const ECHILD: u64 = 10;
@@ -126,6 +151,8 @@ fn to_darwin_errno(err: HostError) -> u64 {
         HostError::OutOfMemory => ENOMEM,
         HostError::NotSupported => ENOSYS,
         HostError::IoError => EIO,
+        HostError::BrokenPipe => EPIPE,
+        HostError::TimedOut => ETIMEDOUT,
         HostError::Busy => ENOTEMPTY,
     }
 }
@@ -241,6 +268,9 @@ fn sys_open(ops: &dyn SyscallHost, path_ptr: u64, flags: u64) -> SyscallOutcome 
         write,
         create: (flags & O_CREAT) != 0,
         truncate: (flags & O_TRUNC) != 0,
+        cloexec: (flags & O_CLOEXEC) != 0,
+        nonblock: (flags & O_NONBLOCK) != 0,
+        append: (flags & O_APPEND) != 0,
     };
     match ops.open_file(path, open_flags) {
         Ok(fd) => SyscallOutcome::ok(u64::from(fd)),
@@ -544,6 +574,9 @@ fn sys_stat64(ops: &dyn SyscallHost, path_ptr: u64, stat_ptr: u64) -> SyscallOut
             write: false,
             create: false,
             truncate: false,
+            cloexec: false,
+            nonblock: false,
+            append: false,
         },
     ) {
         Ok(f) => f,
@@ -685,6 +718,9 @@ fn sys_access(ops: &dyn SyscallHost, path_ptr: u64) -> SyscallOutcome {
             write: false,
             create: false,
             truncate: false,
+            cloexec: false,
+            nonblock: false,
+            append: false,
         },
     ) {
         Ok(fd) => {
@@ -797,6 +833,114 @@ fn sys_dup2(ops: &dyn SyscallHost, old_raw: u64, new_raw: u64) -> SyscallOutcome
     }
 }
 
+fn sys_pipe(ops: &dyn SyscallHost) -> SyscallOutcome {
+    match ops.create_pipe() {
+        Ok((rfd, wfd)) => SyscallOutcome::ok_pair(u64::from(rfd), u64::from(wfd)),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_fcntl(ops: &dyn SyscallHost, fd_raw: u64, cmd: u64, arg: u64) -> SyscallOutcome {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return SyscallOutcome::err(EBADF);
+    };
+    match cmd {
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            let Ok(min_fd) = u32::try_from(arg) else {
+                return SyscallOutcome::err(EINVAL);
+            };
+            if (min_fd as i32) < 0 {
+                return SyscallOutcome::err(EINVAL);
+            }
+            match ops.dup_handle_from(fd, min_fd, cmd == F_DUPFD_CLOEXEC) {
+                Ok(new_fd) => SyscallOutcome::ok(u64::from(new_fd)),
+                Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+            }
+        }
+        F_GETFD => match ops.get_cloexec(fd) {
+            Ok(true) => SyscallOutcome::ok(FD_CLOEXEC),
+            Ok(false) => SyscallOutcome::ok(0),
+            Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+        },
+        F_SETFD => match ops.set_cloexec(fd, (arg & FD_CLOEXEC) != 0) {
+            Ok(()) => SyscallOutcome::ok(0),
+            Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+        },
+        F_GETFL => match ops.get_handle_flags(fd) {
+            Ok(fl) => {
+                let mut out = match (fl.readable, fl.writable) {
+                    (true, true) => O_RDWR,
+                    (false, true) => O_WRONLY,
+                    _ => O_RDONLY,
+                };
+                if fl.nonblock {
+                    out |= O_NONBLOCK;
+                }
+                if fl.append {
+                    out |= O_APPEND;
+                }
+                SyscallOutcome::ok(out)
+            }
+            Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+        },
+        F_SETFL => match ops.set_handle_flags(
+            fd,
+            (arg & O_NONBLOCK) != 0,
+            (arg & O_APPEND) != 0,
+        ) {
+            Ok(()) => SyscallOutcome::ok(0),
+            Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+        },
+        _ => SyscallOutcome::err(EINVAL),
+    }
+}
+
+fn sys_ulock_wait(
+    ops: &dyn SyscallHost,
+    operation: u64,
+    addr: u64,
+    value: u64,
+    timeout_us_raw: u64,
+) -> SyscallOutcome {
+    let opcode = (operation as u32) & 0xFF;
+    let width = match opcode {
+        UL_COMPARE_AND_WAIT | UL_COMPARE_AND_WAIT_SHARED => 4,
+        UL_COMPARE_AND_WAIT64 | UL_COMPARE_AND_WAIT64_SHARED => 8,
+        _ => return SyscallOutcome::err(EINVAL),
+    };
+    let expected = if width == 4 {
+        u64::from(value as u32)
+    } else {
+        value
+    };
+    let timeout_us = timeout_us_raw as u32;
+    let timeout_ns = if timeout_us == 0 {
+        None
+    } else {
+        Some(u64::from(timeout_us).saturating_mul(1_000))
+    };
+    match ops.ulock_wait(width, addr, expected, timeout_ns) {
+        Ok(_) => SyscallOutcome::ok(0),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_ulock_wake(ops: &dyn SyscallHost, operation: u64, addr: u64) -> SyscallOutcome {
+    let op32 = operation as u32;
+    let opcode = op32 & 0xFF;
+    let width = match opcode {
+        UL_COMPARE_AND_WAIT | UL_COMPARE_AND_WAIT_SHARED => 4,
+        UL_COMPARE_AND_WAIT64 | UL_COMPARE_AND_WAIT64_SHARED => 8,
+        _ => return SyscallOutcome::err(EINVAL),
+    };
+    let wake_all = (op32 & ULF_WAKE_ALL) != 0;
+    match ops.ulock_wake(width, addr, wake_all) {
+        Ok(0) => SyscallOutcome::err(ENOENT),
+        Ok(_) => SyscallOutcome::ok(0),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
 fn sys_getdirentries64(
     ops: &dyn SyscallHost,
     fd_raw: u64,
@@ -904,10 +1048,12 @@ pub fn dispatch(ops: &dyn SyscallHost, raw_nr: u64, args: [u64; 6]) -> SyscallOu
         BSD_GETPID => SyscallOutcome::ok(ops.current_pid()),
         BSD_ACCESS => sys_access(ops, args[0]),
         BSD_DUP => sys_dup(ops, args[0]),
+        BSD_PIPE => sys_pipe(ops),
         BSD_EXECVE => sys_execve(ops, args[0], args[1], args[2]),
         BSD_MUNMAP => sys_munmap(ops, args[0], args[1]),
         BSD_MPROTECT => sys_mprotect(ops, args[0], args[1], args[2]),
         BSD_DUP2 => sys_dup2(ops, args[0], args[1]),
+        BSD_FCNTL | BSD_FCNTL_NOCANCEL => sys_fcntl(ops, args[0], args[1], args[2]),
         BSD_MMAP => sys_mmap(ops, args[0], args[1], args[2], args[3]),
         BSD_LSEEK => sys_lseek(ops, args[0], args[1], args[2]),
         BSD_TRUNCATE => sys_truncate(ops, args[0], args[1]),
@@ -915,6 +1061,8 @@ pub fn dispatch(ops: &dyn SyscallHost, raw_nr: u64, args: [u64; 6]) -> SyscallOu
         BSD_STAT64 => sys_stat64(ops, args[0], args[1]),
         BSD_FSTAT64 => sys_fstat64(ops, args[0], args[1]),
         BSD_GETDIRENTRIES64 => sys_getdirentries64(ops, args[0], args[1], args[2], args[3]),
+        BSD_ULOCK_WAIT => sys_ulock_wait(ops, args[0], args[1], args[2], args[3]),
+        BSD_ULOCK_WAKE => sys_ulock_wake(ops, args[0], args[1]),
         BSD_SOCKET => sys_socket(ops, args[0], args[1], args[2]),
         BSD_CONNECT => sys_connect(ops, args[0], args[1], args[2]),
         BSD_BIND => sys_bind(ops, args[0], args[1], args[2]),

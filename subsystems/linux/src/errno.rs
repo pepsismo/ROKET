@@ -20,6 +20,7 @@ pub const ERANGE: i64 = 34;
 pub const ENOSYS: i64 = 38;
 pub const ENOTEMPTY: i64 = 39;
 pub const ENOTCONN: i64 = 107;
+pub const ETIMEDOUT: i64 = 110;
 
 #[inline]
 pub const fn to_neg_errno(err: HostError) -> i64 {
@@ -39,6 +40,7 @@ pub const fn to_neg_errno(err: HostError) -> i64 {
         HostError::InvalidArgument => -EINVAL,
         HostError::BrokenPipe => -EPIPE,
         HostError::NotConnected => -ENOTCONN,
+        HostError::TimedOut => -ETIMEDOUT,
         HostError::NotSupported => -ENOSYS,
     }
 }

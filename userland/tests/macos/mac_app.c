@@ -65,6 +65,28 @@ __attribute__((used)) static void mac_c_main(uint64_t *initial_sp) {
     if (argc < 1 || argv[0] == NULL || argv[0][0] == '\0') bsd_exit(20);
     if (envp[0] == NULL || envp[0][0] != 'P') bsd_exit(21); /* PATH=... */
 
+    /* Pipeline stage 3 mode: `... | mac_app --pipe-verify` reads stdin until true EOF */
+    if (argc >= 2 && argv[1] != NULL && argv[1][0] == '-' && argv[1][1] == '-'
+        && argv[1][2] == 'p' && argv[1][7] == 'v') {
+        char pbuf[128];
+        uint64_t total = 0;
+        while (total < sizeof(pbuf) - 1) {
+            darwin_ret_t pr = bsd_call4(3, 0, (uint64_t)(uintptr_t)(pbuf + total), sizeof(pbuf) - 1 - total, 0);
+            if (pr.err) bsd_exit(61);
+            if (pr.rax == 0) break; /* true EOF from Win32 stage 2! */
+            total += pr.rax;
+        }
+        while (total > 0 && (pbuf[total - 1] == '\n' || pbuf[total - 1] == '\r')) total--;
+        const char want[] = "hello-from-linux+win32-pe";
+        if (total != sizeof(want) - 1) bsd_exit(62);
+        for (uint64_t i = 0; i < total; i++) {
+            if (pbuf[i] != want[i]) bsd_exit(63);
+        }
+        const char ok_msg[] = "[TEST:cross-abi-pipe] PASS (linux->win32->macos: hello-from-linux+win32-pe+macos-macho)\n";
+        bsd_call4(4, 1, (uint64_t)(uintptr_t)ok_msg, sizeof(ok_msg) - 1, 0);
+        bsd_exit(0);
+    }
+
     /* 1. Verify __DATA and .bss segments are writable and properly initialized */
     if (g_data_magic != 0xCAFEBABE12345678ULL || g_bss_counter != 0) bsd_exit(1);
     g_data_magic ^= 0x1111111111111111ULL;
@@ -182,7 +204,63 @@ __attribute__((used)) static void mac_c_main(uint64_t *initial_sp) {
     r = bsd_call4(137, (uint64_t)(uintptr_t)"/c/Temp/MacSuite", 0, 0, 0); /* rmdir */
     if (r.err) bsd_exit(35);
 
-    const char msg[] = "[TEST:macos-c] PASS (c-macho64+dylib+envp+dirent64+rename+ftruncate+dup+tcp-http+fork-exec-linux)\n";
+    /* 8. Fase 5: Darwin raw pipe(42 -> RAX=rfd, RDX=wfd), fcntl(92: F_DUPFD_CLOEXEC=67, F_SETFL O_NONBLOCK=4),
+     *    forked pipe EOF + EPIPE(32), and ulock_wait(515) / ulock_wake(516)! */
+    darwin_ret_t pp = bsd_call4(42, 0, 0, 0, 0);
+    if (pp.err || pp.rax < 3 || pp.rdx < 3 || pp.rax == pp.rdx) bsd_exit(36);
+    uint64_t prfd = pp.rax;
+    uint64_t pwfd = pp.rdx;
+
+    darwin_ret_t dhi = bsd_call4(92, prfd, 67, 14, 0); /* F_DUPFD_CLOEXEC >= 14 */
+    if (dhi.err || dhi.rax < 14) bsd_exit(37);
+    r = bsd_call4(92, dhi.rax, 1, 0, 0);               /* F_GETFD == FD_CLOEXEC(1) */
+    if (r.err || r.rax != 1) bsd_exit(38);
+    bsd_call4(6, dhi.rax, 0, 0, 0);
+
+    r = bsd_call4(92, prfd, 4, 0x0004, 0);             /* F_SETFL(O_NONBLOCK=0x4) */
+    if (r.err) bsd_exit(39);
+    char mbuf[32];
+    r = bsd_call4(3, prfd, (uint64_t)(uintptr_t)mbuf, sizeof(mbuf), 0);
+    if (!r.err || r.rax != 35) bsd_exit(40);           /* EAGAIN = 35 on Darwin */
+    r = bsd_call4(92, prfd, 4, 0, 0);                  /* restore blocking */
+    if (r.err) bsd_exit(41);
+
+    darwin_ret_t pfk = bsd_call4(2, 0, 0, 0, 0);
+    if (pfk.err) bsd_exit(42);
+    if (pfk.rdx == 1) {
+        bsd_call4(6, prfd, 0, 0, 0);
+        const char pm[] = "darwin-pipe-eof";
+        bsd_call4(4, pwfd, (uint64_t)(uintptr_t)pm, 15, 0);
+        bsd_call4(6, pwfd, 0, 0, 0);
+        bsd_exit(0);
+    }
+    bsd_call4(6, pwfd, 0, 0, 0);
+    r = bsd_call4(3, prfd, (uint64_t)(uintptr_t)mbuf, sizeof(mbuf), 0);
+    if (r.err || r.rax != 15 || mbuf[0] != 'd' || mbuf[14] != 'f') bsd_exit(43);
+    r = bsd_call4(3, prfd, (uint64_t)(uintptr_t)mbuf, sizeof(mbuf), 0);
+    if (r.err || r.rax != 0) bsd_exit(44);             /* true EOF! */
+    bsd_call4(6, prfd, 0, 0, 0);
+    int32_t pw_status = -1;
+    r = bsd_call4(7, pfk.rax, (uint64_t)(uintptr_t)&pw_status, 0, 0);
+    if (r.err || ((pw_status >> 8) & 0xFF) != 0) bsd_exit(45);
+
+    darwin_ret_t bp = bsd_call4(42, 0, 0, 0, 0);
+    if (bp.err) bsd_exit(46);
+    bsd_call4(6, bp.rax, 0, 0, 0);
+    r = bsd_call4(4, bp.rdx, (uint64_t)(uintptr_t)"x", 1, 0);
+    if (!r.err || r.rax != 32) bsd_exit(47);           /* EPIPE = 32 */
+    bsd_call4(6, bp.rdx, 0, 0, 0);
+
+    /* ulock_wait(515) & ulock_wake(516) */
+    uint32_t ulock_word = 0x4242U;
+    r = bsd_call4(515, 1, (uint64_t)(uintptr_t)&ulock_word, 0x9999U, 0);     /* mismatch -> 0, CF=0 */
+    if (r.err || r.rax != 0) bsd_exit(48);
+    r = bsd_call4(515, 1, (uint64_t)(uintptr_t)&ulock_word, 0x4242U, 15000); /* 15 ms -> ETIMEDOUT=60 */
+    if (!r.err || r.rax != 60) bsd_exit(49);
+    r = bsd_call4(516, 1, (uint64_t)(uintptr_t)&ulock_word, 0, 0);           /* 0 waiters -> ENOENT=2 */
+    if (!r.err || r.rax != 2) bsd_exit(50);
+
+    const char msg[] = "[TEST:macos-c] PASS (c-macho64+dylib+envp+dirent64+pipe-eof+fcntl+ulock+tcp-http+fork-exec-linux)\n";
     bsd_call4(4, 1, (uint64_t)(uintptr_t)msg, sizeof(msg) - 1, 0);
     bsd_exit(0);
 }

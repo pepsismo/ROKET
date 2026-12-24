@@ -24,6 +24,7 @@ pub struct Fat32Volume {
     pub num_fats: u8,
     pub fat_size_sectors: u32,
     pub root_cluster: u32,
+    pub fsinfo_sector: u16,
     pub fat_start_lba: u64,
     pub data_start_lba: u64,
     pub total_clusters: u32,
@@ -111,6 +112,7 @@ fn parse_bpb(sector: &[u8; SECTOR_SIZE], part_lba: u64) -> Option<Fat32Volume> {
     let fat_size_16 = read_le_u16(sector, 22);
     let fat_size_32 = read_le_u32(sector, 36);
     let root_cluster = read_le_u32(sector, 44);
+    let fsinfo_sector = read_le_u16(sector, 48);
 
     if bytes_per_sector != SECTOR_SIZE as u16
         || sectors_per_cluster == 0
@@ -147,6 +149,7 @@ fn parse_bpb(sector: &[u8; SECTOR_SIZE], part_lba: u64) -> Option<Fat32Volume> {
         num_fats,
         fat_size_sectors: fat_size_32,
         root_cluster,
+        fsinfo_sector,
         fat_start_lba,
         data_start_lba,
         total_clusters,
@@ -223,12 +226,41 @@ impl Fat32Volume {
         let first_fat_lba = self.fat_start_lba + sector_rel;
         virtio_blk::read_sectors(first_fat_lba, &mut sec)?;
         let old = read_le_u32(&sec, entry_off);
-        let new_val = (old & 0xF000_0000) | (value & 0x0FFF_FFFF);
+        let old_low = old & 0x0FFF_FFFF;
+        let new_low = value & 0x0FFF_FFFF;
+        let new_val = (old & 0xF000_0000) | new_low;
         write_le_u32(&mut sec, entry_off, new_val);
 
         for fat_idx in 0..u64::from(self.num_fats) {
             let lba = self.fat_start_lba + fat_idx * u64::from(self.fat_size_sectors) + sector_rel;
             virtio_blk::write_sectors(lba, &sec)?;
+        }
+
+        if (old_low == 0) != (new_low == 0)
+            && self.fsinfo_sector > 0
+            && self.fsinfo_sector < self.reserved_sectors
+        {
+            let fsi_lba = self.part_lba + u64::from(self.fsinfo_sector);
+            let mut fsi = [0u8; SECTOR_SIZE];
+            if virtio_blk::read_sectors(fsi_lba, &mut fsi).is_ok()
+                && read_le_u32(&fsi, 0) == 0x4161_5252
+                && read_le_u32(&fsi, 484) == 0x6141_7272
+                && read_le_u16(&fsi, 510) == 0xAA55
+            {
+                let free_cnt = read_le_u32(&fsi, 488);
+                if free_cnt != 0xFFFF_FFFF {
+                    let next_free_cnt = if old_low == 0 {
+                        free_cnt.saturating_sub(1)
+                    } else {
+                        free_cnt.saturating_add(1)
+                    };
+                    write_le_u32(&mut fsi, 488, next_free_cnt);
+                    if old_low == 0 {
+                        write_le_u32(&mut fsi, 492, cluster);
+                    }
+                    let _ = virtio_blk::write_sectors(fsi_lba, &fsi);
+                }
+            }
         }
         Ok(())
     }

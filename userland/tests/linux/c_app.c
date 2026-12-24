@@ -337,10 +337,62 @@ static int run_c_tests(void) {
     long my_pid = syscall3(39, 0, 0, 0);
     if (syscall3(62, my_pid, 0, 0) != 0) return 55;
 
+    /* 3f. Fase 5: pipe(22), dup3(292), fcntl(72: F_GETFD/F_SETFD/F_DUPFD_CLOEXEC/F_GETFL/F_SETFL),
+     *     blocking pipe across fork() with true EOF + -EPIPE, and futex(202)! */
+    int32_t p5[2] = { -1, -1 };
+    if (syscall3(22, (long)(uintptr_t)p5, 0, 0) != 0) return 80; /* SYS_pipe(22) */
+    if (syscall3(292, p5[0], p5[0], 0) != -22) return 81;         /* dup3(old==new) -> -EINVAL */
+    if (syscall3(72, p5[0], 1, 0) != 0) return 82;                /* F_GETFD == 0 */
+    if (syscall3(72, p5[0], 2, 1) != 0) return 83;                /* F_SETFD(FD_CLOEXEC) */
+    if (syscall3(72, p5[0], 1, 0) != 1) return 84;                /* F_GETFD == 1 */
+    long hi_fd = syscall3(72, p5[0], 1030, 14);                   /* F_DUPFD_CLOEXEC >= 14 */
+    if (hi_fd < 14 || syscall3(72, hi_fd, 1, 0) != 1) return 85;
+    syscall3(3, hi_fd, 0, 0);
+
+    /* F_SETFL(O_NONBLOCK=0x800) -> empty read returns -EAGAIN (-11), then restore blocking */
+    if (syscall3(72, p5[0], 4, 0x800) != 0) return 86;
+    if ((syscall3(72, p5[0], 3, 0) & 0x800) == 0) return 87;
+    char ebuf[32];
+    if (syscall3(0, p5[0], (long)(uintptr_t)ebuf, sizeof(ebuf)) != -11) return 88;
+    if (syscall3(72, p5[0], 4, 0) != 0) return 89;
+
+    /* Fork writer that sleeps 15 ms before writing, forcing parent to block in read() and then observe EOF(0) */
+    long p_child = syscall3(57, 0, 0, 0);
+    if (p_child < 0) return 90;
+    if (p_child == 0) {
+        syscall3(3, p5[0], 0, 0);
+        int64_t nap[2] = { 0, 15000000 };
+        syscall3(35, (long)(uintptr_t)nap, 0, 0);
+        syscall3(1, p5[1], (long)(uintptr_t)"linux-blk-pipe", 14);
+        syscall3(3, p5[1], 0, 0);
+        sys_exit_group(0);
+    }
+    syscall3(3, p5[1], 0, 0);
+    long got = syscall3(0, p5[0], (long)(uintptr_t)ebuf, sizeof(ebuf));
+    if (got != 14 || ebuf[0] != 'l' || ebuf[13] != 'e') return 91;
+    if (syscall3(0, p5[0], (long)(uintptr_t)ebuf, sizeof(ebuf)) != 0) return 92; /* true EOF! */
+    syscall3(3, p5[0], 0, 0);
+    int32_t pw_st = -1;
+    if (syscall6(61, p_child, (long)(uintptr_t)&pw_st, 0, 0, 0, 0) != p_child) return 93;
+
+    /* Closed reader end must immediately deliver -EPIPE (-32) on write */
+    int32_t bp[2] = { -1, -1 };
+    if (syscall3(22, (long)(uintptr_t)bp, 0, 0) != 0) return 94;
+    syscall3(3, bp[0], 0, 0);
+    if (syscall3(1, bp[1], (long)(uintptr_t)"x", 1) != -32) return 95;
+    syscall3(3, bp[1], 0, 0);
+
+    /* futex(202): FUTEX_WAIT_PRIVATE(128) mismatch -> -EAGAIN(-11), timeout -> -ETIMEDOUT(-110), WAKE(129) -> 0 */
+    uint32_t fword = 77;
+    if (syscall6(202, (long)(uintptr_t)&fword, 128, 78, 0, 0, 0) != -11) return 96;
+    int64_t ftimeout[2] = { 0, 15000000 };
+    if (syscall6(202, (long)(uintptr_t)&fword, 128, 77, (long)(uintptr_t)ftimeout, 0, 0) != -110) return 97;
+    if (syscall6(202, (long)(uintptr_t)&fword, 129, 1, 0, 0, 0) != 0) return 98;
+
     /* 4. Emit PASS marker using sys_writev (syscall 20) */
     const char *p0 = "[TEST:linux-c] ";
     const char *p1 = "PASS";
-    const char *p2 = " (gcc+sse2+fxsave+vfs+poll+nanosleep+stat+signals+fork-exec-win)\n";
+    const char *p2 = " (gcc+sse2+fxsave+vfs+fcntl+pipe-eof+futex+poll+signals+fork-exec-win)\n";
     struct iovec iov[3] = {
         { p0, c_strlen(p0) },
         { p1, c_strlen(p1) },

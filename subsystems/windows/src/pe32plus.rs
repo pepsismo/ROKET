@@ -366,7 +366,7 @@ const WS2_EXPORTS: [(&str, u32, u64); 10] = [
 ];
 
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 21] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 25] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
@@ -388,9 +388,13 @@ const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 21] = [
     ("FindClose", 0x1042, 0x670),
     ("WaitForSingleObject", 0x1043, 0x680),
     ("CreateProcessA", 0x1044, 0x690),
+    ("CreatePipe", 0x1045, 0x6A0),
+    ("CreateEventA", 0x1046, 0x6B0),
+    ("SetEvent", 0x1047, 0x6C0),
+    ("ResetEvent", 0x1048, 0x6D0),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 30] = [
+const KERNEL32_EXPORTS: [(&str, u64); 34] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -421,6 +425,10 @@ const KERNEL32_EXPORTS: [(&str, u64); 30] = [
     ("FindClose", 0x670),
     ("WaitForSingleObject", 0x680),
     ("CreateProcessA", 0x690),
+    ("CreatePipe", 0x6A0),
+    ("CreateEventA", 0x6B0),
+    ("SetEvent", 0x6C0),
+    ("ResetEvent", 0x6D0),
 ];
 
 const USER32_EXPORTS: [(&str, u64); 3] = [
@@ -467,14 +475,18 @@ pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
         page[off..off + stub.len()].copy_from_slice(&stub);
     }
 
-    // kernel32!GetStdHandle @ 0x100
+    // kernel32!GetStdHandle @ 0x100 (supports STD_INPUT_HANDLE=-10, STD_OUTPUT_HANDLE=-11, STD_ERROR_HANDLE=-12)
     #[rustfmt::skip]
-    let k32_get_std_handle_full: [u8; 30] = [
-        0x83, 0xF9, 0xF5,                         // cmp ecx, -11
+    let k32_get_std_handle_full: [u8; 41] = [
+        0x83, 0xF9, 0xF6,                         // cmp ecx, -10 (STD_INPUT_HANDLE)
+        0x75, 0x06,                               // jne +6
+        0xB8, 0x00, 0x00, 0x01, 0x00,             // mov eax, 0x00010000
+        0xC3,                                     // ret
+        0x83, 0xF9, 0xF5,                         // cmp ecx, -11 (STD_OUTPUT_HANDLE)
         0x75, 0x06,                               // jne +6
         0xB8, 0x04, 0x00, 0x00, 0x00,             // mov eax, 4
         0xC3,                                     // ret
-        0x83, 0xF9, 0xF4,                         // cmp ecx, -12
+        0x83, 0xF9, 0xF4,                         // cmp ecx, -12 (STD_ERROR_HANDLE)
         0x75, 0x06,                               // jne +6
         0xB8, 0x08, 0x00, 0x00, 0x00,             // mov eax, 8
         0xC3,                                     // ret

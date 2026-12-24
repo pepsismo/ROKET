@@ -1,0 +1,164 @@
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::arch::x86_64::idt;
+use crate::error::KernelError;
+use crate::mm::{self, VirtAddr, paging, uaccess};
+use crate::object::EventObject;
+use crate::sync::spinlock::SpinLock;
+use crate::task;
+
+struct AddrWaiter {
+    phys_key: u64,
+    woken: Arc<AtomicBool>,
+}
+
+const MAX_NAMED_EVENTS: usize = 64;
+
+static ADDR_WAITERS: SpinLock<Vec<AddrWaiter>> = SpinLock::new(Vec::new());
+static NAMED_EVENTS: SpinLock<Vec<(String, Weak<EventObject>)>> = SpinLock::new(Vec::new());
+
+fn resolve_user_phys_key(user_addr: u64, width_bytes: usize) -> Result<u64, KernelError> {
+    if (width_bytes != 4 && width_bytes != 8)
+        || user_addr == 0
+        || (user_addr & (width_bytes as u64 - 1)) != 0
+    {
+        return Err(KernelError::InvalidArgument);
+    }
+    let Some(end_addr) = user_addr.checked_add(width_bytes as u64 - 1) else {
+        return Err(KernelError::BadAddress);
+    };
+    if end_addr > mm::USER_MAX_ADDR {
+        return Err(KernelError::BadAddress);
+    }
+    let pml4 = task::current_process()
+        .map(|p| p.pml4())
+        .unwrap_or_else(paging::active_pml4);
+    let page_base = user_addr & !mm::PAGE_MASK;
+    let page_off = user_addr & mm::PAGE_MASK;
+    let frame_phys =
+        paging::translate_in(pml4, VirtAddr(page_base)).ok_or(KernelError::BadAddress)?;
+    Ok(frame_phys.as_u64() | page_off)
+}
+
+/// Atomically compares `*user_addr` (`4` or `8` bytes little-endian) with `expected`
+/// and blocks until woken by `wake_user_addr` or `timeout_ns` elapses.
+///
+/// Returns:
+/// - `Ok(true)` if the thread blocked and was woken,
+/// - `Ok(false)` if `*user_addr != expected` at entry (no wait performed),
+/// - `Err(KernelError::TimedOut)` if `timeout_ns` elapsed before a wakeup.
+pub fn wait_on_user_addr(
+    user_addr: u64,
+    width_bytes: usize,
+    expected: u64,
+    timeout_ns: Option<u64>,
+) -> Result<bool, KernelError> {
+    let phys_key = resolve_user_phys_key(user_addr, width_bytes)?;
+
+    let woken = {
+        let mut queue = ADDR_WAITERS.lock_irqsave();
+        let actual = if width_bytes == 4 {
+            let mut raw = [0u8; 4];
+            uaccess::copy_from_user(&mut raw, user_addr)?;
+            u64::from(u32::from_le_bytes(raw))
+        } else {
+            let mut raw = [0u8; 8];
+            uaccess::copy_from_user(&mut raw, user_addr)?;
+            u64::from_le_bytes(raw)
+        };
+        if actual != expected {
+            return Ok(false);
+        }
+        if timeout_ns == Some(0) {
+            return Err(KernelError::TimedOut);
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        queue.push(AddrWaiter {
+            phys_key,
+            woken: Arc::clone(&flag),
+        });
+        flag
+    };
+
+    let start_ticks = idt::timer_ticks();
+    let deadline_ticks = match timeout_ns {
+        Some(ns) => Some(start_ticks.saturating_add(ns.div_ceil(10_000_000).max(1))),
+        None => None,
+    };
+    let failsafe_ticks = start_ticks.saturating_add(1000);
+    let mut spins = 0u32;
+
+    loop {
+        if woken.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let now = idt::timer_ticks();
+        let timed_out = deadline_ticks.is_some_and(|dl| now >= dl) || now >= failsafe_ticks;
+        if timed_out {
+            let mut queue = ADDR_WAITERS.lock_irqsave();
+            queue.retain(|w| !Arc::ptr_eq(&w.woken, &woken));
+            return if woken.load(Ordering::Acquire) {
+                Ok(true)
+            } else {
+                Err(KernelError::TimedOut)
+            };
+        }
+        task::park_or_yield_step(&mut spins);
+    }
+}
+
+/// Wakes up to `max_wake` threads currently blocked on `user_addr`, returning the
+/// number of woken waiters.
+pub fn wake_user_addr(
+    user_addr: u64,
+    width_bytes: usize,
+    max_wake: usize,
+) -> Result<usize, KernelError> {
+    let phys_key = resolve_user_phys_key(user_addr, width_bytes)?;
+    if max_wake == 0 {
+        return Ok(0);
+    }
+
+    let mut queue = ADDR_WAITERS.lock_irqsave();
+    let mut woken_count = 0usize;
+    let mut idx = 0usize;
+    while idx < queue.len() && woken_count < max_wake {
+        if queue[idx].phys_key == phys_key {
+            let entry = queue.remove(idx);
+            entry.woken.store(true, Ordering::Release);
+            woken_count += 1;
+        } else {
+            idx += 1;
+        }
+    }
+    Ok(woken_count)
+}
+
+/// Opens an existing live named `EventObject` or creates a new one, returning
+/// `(event_arc, already_existed)`. Entries are held via `Weak` references so the
+/// named event is automatically destroyed once its last open handle is closed.
+pub fn open_or_create_named_event(
+    name: &str,
+    manual_reset: bool,
+    initial: bool,
+) -> Result<(Arc<EventObject>, bool), KernelError> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut table = NAMED_EVENTS.lock_irqsave();
+    table.retain(|(_, weak)| weak.strong_count() > 0);
+    if let Some((_, weak)) = table.iter().find(|(n, _)| n == name)
+        && let Some(ev) = weak.upgrade()
+    {
+        return Ok((ev, true));
+    }
+    if table.len() >= MAX_NAMED_EVENTS {
+        return Err(KernelError::OutOfMemory);
+    }
+    let ev = Arc::new(EventObject::with_mode(manual_reset, initial));
+    table.push((String::from(name), Arc::downgrade(&ev)));
+    Ok((ev, false))
+}

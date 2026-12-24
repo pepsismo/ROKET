@@ -543,11 +543,12 @@ pub fn exec_replace_current(
     user_gs_base: u64,
     brk_start: u64,
 ) -> ! {
-    let (old_pml4, kstack_top) = {
+    let (proc_arc, old_pml4, kstack_top) = {
         let mut sched = SCHEDULER.lock_irqsave();
         let idx = sched.current_idx;
         let t = &mut sched.threads[idx];
         let old = t.process.pml4();
+        let proc_arc = Arc::clone(&t.process);
         t.process
             .personality
             .store(personality.0, Ordering::Release);
@@ -560,8 +561,10 @@ pub fn exec_replace_current(
         t.arch.user_fs_base = 0;
         t.arch.user_gs_base = user_gs_base;
         t.arch.fpu = FxSaveArea::new_clean();
-        (old, t.arch.kernel_stack_top)
+        (proc_arc, old, t.arch.kernel_stack_top)
     };
+
+    proc_arc.objects.lock_irqsave().close_cloexec();
 
     let clean_fpu = FxSaveArea::new_clean();
     syscall::set_active_personality(personality.0);
@@ -741,6 +744,11 @@ unsafe fn execute_switch(plan: SwitchPlan) {
 
 /// Cooperatively yields the CPU to the next `Ready` thread in round-robin order.
 pub fn yield_now() {
+    let _ = yield_now_switched();
+}
+
+/// Cooperatively yields the CPU and returns `true` if another `Ready` thread was scheduled.
+pub fn yield_now_switched() -> bool {
     let irq_was_enabled = save_flags_and_cli();
 
     let plan: Option<SwitchPlan> = {
@@ -786,6 +794,7 @@ pub fn yield_now() {
         }
     };
 
+    let switched = plan.is_some();
     if let Some(plan) = plan {
         // SAFETY: Interrupts are disabled and `SCHEDULER` lock is released.
         unsafe {
@@ -794,13 +803,32 @@ pub fn yield_now() {
     }
 
     restore_if(irq_was_enabled);
+    switched
 }
 
-/// Marks the current process as exited with `status` and terminates its thread.
+/// Yields to peer runnable threads, periodically executing one safe `sti; hlt; cli`
+/// cycle when idle or waiting so LAPIC timer ticks advance deterministically.
+pub fn park_or_yield_step(spins: &mut u32) {
+    let switched = yield_now_switched();
+    *spins = spins.wrapping_add(1);
+    if !switched || (*spins & 0x7) == 0 {
+        let irq_was_enabled = save_flags_and_cli();
+        // SAFETY: Running in CPL0 on a valid kernel stack with no spinlocks held
+        // and `GS_BASE` pointing to kernel `PerCpu`.
+        unsafe {
+            asm!("sti", "hlt", "cli", options(nomem, nostack));
+        }
+        restore_if(irq_was_enabled);
+    }
+}
+
+/// Marks the current process as exited with `status`, drops its open handles
+/// immediately (delivering pipe EOF / `BrokenPipe` to peers), and terminates its thread.
 pub fn exit_current_process(status: i32) -> ! {
     if let Some(proc) = current_process() {
         proc.exit_code.store(i64::from(status), Ordering::Release);
         proc.exited.store(true, Ordering::Release);
+        *proc.objects.lock_irqsave() = ObjectTable::new(0);
     }
     exit_current_thread();
 }
@@ -887,31 +915,80 @@ pub fn process_exists(pid: ProcessId) -> bool {
         .any(|p| p.pid == pid && !p.exited.load(Ordering::Acquire))
 }
 
+/// Returns `true` if `pid` exists and has not yet been reaped.
+pub fn has_unreaped_process(pid: ProcessId) -> bool {
+    let sched = SCHEDULER.lock_irqsave();
+    sched
+        .processes
+        .iter()
+        .any(|p| p.pid == pid && !p.reaped.load(Ordering::Acquire))
+}
+
+/// Waits for `pid` to exit and reaps it, optionally bounded by `timeout_ns`.
+pub fn wait_for_process_exit(
+    pid: ProcessId,
+    timeout_ns: Option<u64>,
+) -> Result<i64, KernelError> {
+    if let Some((code, _)) = reap_process(pid) {
+        return Ok(code);
+    }
+    if !has_unreaped_process(pid) {
+        return Err(KernelError::NotFound);
+    }
+    if timeout_ns == Some(0) {
+        return Err(KernelError::TimedOut);
+    }
+    let start = crate::arch::x86_64::idt::timer_ticks();
+    let deadline = timeout_ns.map(|ns| start.saturating_add(ns.div_ceil(10_000_000).max(1)));
+    let failsafe = start.saturating_add(1500);
+    let mut spins = 0u32;
+    loop {
+        if let Some((code, _)) = reap_process(pid) {
+            return Ok(code);
+        }
+        if !has_unreaped_process(pid) {
+            return Err(KernelError::NotFound);
+        }
+        let now = crate::arch::x86_64::idt::timer_ticks();
+        if deadline.is_some_and(|dl| now >= dl) || now >= failsafe {
+            if let Some((code, _)) = reap_process(pid) {
+                return Ok(code);
+            }
+            return Err(KernelError::TimedOut);
+        }
+        park_or_yield_step(&mut spins);
+    }
+}
+
 /// Marks a target process as exited (used by `kill(SIGKILL/SIGTERM)`).
 pub fn kill_process(pid: ProcessId, status: i32) -> Result<(), KernelError> {
     if pid.0 == 0 {
         return Err(KernelError::PermissionDenied);
     }
-    let mut sched = SCHEDULER.lock_irqsave();
-    let Some(proc_arc) = sched
-        .processes
-        .iter()
-        .find(|p| p.pid == pid && !p.exited.load(Ordering::Acquire))
-        .cloned()
-    else {
-        return Err(KernelError::NotFound);
-    };
-    proc_arc
-        .exit_code
-        .store(i64::from(status), Ordering::Release);
-    proc_arc.exited.store(true, Ordering::Release);
-    for t in sched.threads.iter_mut() {
-        if t.pid == pid && t.state != ThreadState::Running {
-            t.state = ThreadState::Exited;
+    let proc_arc = {
+        let mut sched = SCHEDULER.lock_irqsave();
+        let Some(proc_arc) = sched
+            .processes
+            .iter()
+            .find(|p| p.pid == pid && !p.exited.load(Ordering::Acquire))
+            .cloned()
+        else {
+            return Err(KernelError::NotFound);
+        };
+        proc_arc
+            .exit_code
+            .store(i64::from(status), Ordering::Release);
+        proc_arc.exited.store(true, Ordering::Release);
+        for t in sched.threads.iter_mut() {
+            if t.pid == pid && t.state != ThreadState::Running {
+                t.state = ThreadState::Exited;
+            }
         }
-    }
-    let sched_ref = &mut *sched;
-    let threads = &sched_ref.threads;
-    sched_ref.ready_queue.retain(|&idx| threads[idx].pid != pid);
+        let sched_ref = &mut *sched;
+        let threads = &sched_ref.threads;
+        sched_ref.ready_queue.retain(|&idx| threads[idx].pid != pid);
+        proc_arc
+    };
+    *proc_arc.objects.lock_irqsave() = ObjectTable::new(0);
     Ok(())
 }

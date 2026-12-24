@@ -9,8 +9,13 @@ typedef void *LPVOID;
 typedef const char *LPCSTR;
 typedef const uint16_t *LPCWSTR;
 
+#define STD_INPUT_HANDLE     ((DWORD)-10)
 #define STD_OUTPUT_HANDLE    ((DWORD)-11)
 #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
+#define WAIT_OBJECT_0        0U
+#define WAIT_TIMEOUT         258U
+#define ERROR_BROKEN_PIPE    109U
+#define ERROR_ALREADY_EXISTS 183U
 #define GENERIC_READ         0x80000000U
 #define GENERIC_WRITE        0x40000000U
 #define CREATE_ALWAYS        2U
@@ -99,6 +104,10 @@ __declspec(dllimport) BOOL CreateProcessA(
     PROCESS_INFORMATION *lpProcessInformation
 );
 __declspec(dllimport) DWORD WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds);
+__declspec(dllimport) BOOL CreatePipe(HANDLE *hReadPipe, HANDLE *hWritePipe, void *lpPipeAttributes, DWORD nSize);
+__declspec(dllimport) HANDLE CreateEventA(void *lpEventAttributes, BOOL bManualReset, BOOL bInitialState, LPCSTR lpName);
+__declspec(dllimport) BOOL SetEvent(HANDLE hEvent);
+__declspec(dllimport) BOOL ResetEvent(HANDLE hEvent);
 __declspec(dllimport) __attribute__((noreturn)) void ExitProcess(uint32_t uExitCode);
 __declspec(dllimport) uint64_t roket_dll_mix(uint64_t a, uint64_t b);
 
@@ -108,12 +117,46 @@ static DWORD c_strlen(const char *s) {
     return n;
 }
 
+static int cmdline_has_pipe_tag(LPCWSTR w) {
+    if (!w) return 0;
+    for (size_t i = 0; w[i] != 0; i++) {
+        if (w[i] == '-' && w[i + 1] == '-' && w[i + 2] == 'p' && w[i + 3] == 'i'
+            && w[i + 4] == 'p' && w[i + 5] == 'e' && w[i + 6] == '-' && w[i + 7] == 't') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 __attribute__((used)) static void win32_main(void) {
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     if (hOut == NULL || hOut == INVALID_HANDLE_VALUE) ExitProcess(1);
 
     LPCWSTR cmd = GetCommandLineW();
     if (cmd == NULL || cmd[0] == 0) ExitProcess(2);
+
+    /* Pipeline stage 2 mode: `echo hello-from-linux | win32_app --pipe-tag | mac_app --pipe-verify` */
+    if (cmdline_has_pipe_tag(cmd)) {
+        HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+        if (hIn == NULL || hIn == INVALID_HANDLE_VALUE) ExitProcess(70);
+        char pbuf[128];
+        DWORD total = 0;
+        while (total < 96) {
+            DWORD got = 0;
+            BOOL ok = ReadFile(hIn, pbuf + total, 96 - total, &got, NULL);
+            if (!ok || got == 0) break;
+            total += got;
+        }
+        if (GetLastError() != ERROR_BROKEN_PIPE) ExitProcess(71);
+        while (total > 0 && (pbuf[total - 1] == '\n' || pbuf[total - 1] == '\r')) total--;
+        const char *tag = "+win32-pe\n";
+        for (DWORD i = 0; tag[i] != '\0'; i++) {
+            pbuf[total++] = tag[i];
+        }
+        DWORD pw = 0;
+        if (!WriteFile(hOut, pbuf, total, &pw, NULL) || pw != total) ExitProcess(72);
+        ExitProcess(0);
+    }
 
     if (GetCurrentProcessId() == 0) ExitProcess(3);
 
@@ -260,7 +303,47 @@ __attribute__((used)) static void win32_main(void) {
     /* 5. Call real external PE32+ roket_ext.dll loaded dynamically from FAT32! */
     if (roket_dll_mix(10, 32) != 1039ULL) ExitProcess(13);
 
-    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll Env+FindFirstFile+CreateProcess-ELF+LFN+DLL)\n";
+    /* 6. Fase 5: CreatePipe + ReadFile EOF (ERROR_BROKEN_PIPE) & CreateEventA (auto/manual/named) + WaitForSingleObject! */
+    HANDLE hPipeR = NULL;
+    HANDLE hPipeW = NULL;
+    if (!CreatePipe(&hPipeR, &hPipeW, NULL, 0) || hPipeR == NULL || hPipeW == NULL) ExitProcess(46);
+    DWORD pwritten = 0;
+    if (!WriteFile(hPipeW, "win32-pipe-ok", 13, &pwritten, NULL) || pwritten != 13) ExitProcess(47);
+    if (!CloseHandle(hPipeW)) ExitProcess(48);
+    char pipe_rx[32];
+    DWORD pread = 0;
+    if (!ReadFile(hPipeR, pipe_rx, sizeof(pipe_rx), &pread, NULL) || pread != 13 || pipe_rx[0] != 'w') {
+        ExitProcess(49);
+    }
+    if (ReadFile(hPipeR, pipe_rx, sizeof(pipe_rx), &pread, NULL) != 0 || pread != 0
+        || GetLastError() != ERROR_BROKEN_PIPE) {
+        ExitProcess(50);
+    }
+    if (!CloseHandle(hPipeR)) ExitProcess(51);
+
+    /* Auto-reset event: unsignaled timeout, SetEvent, single atomic consumption */
+    HANDLE hAuto = CreateEventA(NULL, 0, 0, NULL);
+    if (hAuto == NULL) ExitProcess(52);
+    if (WaitForSingleObject(hAuto, 0) != WAIT_TIMEOUT) ExitProcess(53);
+    if (WaitForSingleObject(hAuto, 12) != WAIT_TIMEOUT) ExitProcess(54);
+    if (!SetEvent(hAuto)) ExitProcess(55);
+    if (WaitForSingleObject(hAuto, 0) != WAIT_OBJECT_0) ExitProcess(56);
+    if (WaitForSingleObject(hAuto, 0) != WAIT_TIMEOUT) ExitProcess(57);
+    CloseHandle(hAuto);
+
+    /* Named manual-reset event: ERROR_ALREADY_EXISTS on second open + shared state + ResetEvent */
+    HANDLE hMan1 = CreateEventA(NULL, 1, 1, "RoketPhase5Event");
+    if (hMan1 == NULL) ExitProcess(58);
+    HANDLE hMan2 = CreateEventA(NULL, 1, 0, "RoketPhase5Event");
+    if (hMan2 == NULL || GetLastError() != ERROR_ALREADY_EXISTS) ExitProcess(59);
+    if (WaitForSingleObject(hMan1, 0) != WAIT_OBJECT_0) ExitProcess(60);
+    if (WaitForSingleObject(hMan2, 0) != WAIT_OBJECT_0) ExitProcess(61); /* manual-reset stays signaled */
+    if (!ResetEvent(hMan1)) ExitProcess(62);
+    if (WaitForSingleObject(hMan2, 0) != WAIT_TIMEOUT) ExitProcess(63);
+    CloseHandle(hMan1);
+    CloseHandle(hMan2);
+
+    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll Pipe+Event+Env+FindFirstFile+CreateProcess-ELF)\n";
     DWORD len = c_strlen(msg);
     DWORD written = 0;
     if (!WriteFile(hOut, msg, len, &written, NULL) || written != len) {

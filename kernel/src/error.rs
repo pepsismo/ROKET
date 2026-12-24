@@ -23,6 +23,7 @@ pub enum KernelError {
     BrokenPipe,
     NotConnected,
     CrossDevice,
+    TimedOut,
     Memory(MmError),
 }
 

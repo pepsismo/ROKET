@@ -18,6 +18,8 @@ pub enum HostError {
     PermissionDenied,
     BadAddress,
     InvalidArgument,
+    BrokenPipe,
+    TimedOut,
     NotSupported,
 }
 
@@ -115,6 +117,15 @@ pub trait SyscallHost {
     fn seek_handle(&self, handle: u32, whence: SeekWhence) -> Result<u64, HostError>;
     fn truncate_handle(&self, handle: u32, new_len: u64) -> Result<(), HostError>;
     fn dup_handle(&self, handle: u32) -> Result<u32, HostError>;
+    fn is_pipe_handle(&self, handle: u32) -> bool;
+    fn create_pipe(&self, capacity: usize) -> Result<(u32, u32), HostError>;
+    fn create_event(
+        &self,
+        manual_reset: bool,
+        initial: bool,
+        name: Option<&str>,
+    ) -> Result<(u32, bool), HostError>;
+    fn set_event(&self, handle: u32, signaled: bool) -> Result<(), HostError>;
     fn close_handle(&self, handle: u32) -> Result<(), HostError>;
     fn spawn_process(
         &self,
@@ -122,7 +133,7 @@ pub trait SyscallHost {
         argv: &[&str],
         cwd: Option<&str>,
     ) -> Result<(u64, u32), HostError>;
-    fn wait_process_handle(&self, handle: u32) -> Result<i32, HostError>;
+    fn wait_handle(&self, handle: u32, timeout_ns: Option<u64>) -> Result<(), HostError>;
     fn reserve_memory(&self, hint: Option<u64>, len: usize, perms: MapPerms) -> Result<u64, HostError>;
     fn commit_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
     fn free_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;

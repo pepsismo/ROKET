@@ -572,7 +572,7 @@ pub extern "C" fn _start() -> ! {
                     task::set_preemption(true);
                     arch::x86_64::enable_interrupts();
                     let mut sh_res = None;
-                    for _ in 0..512 {
+                    for _ in 0..4096 {
                         if let Some((status, freed)) = task::reap_process(sh_pid) {
                             sh_res = Some((status, freed));
                             break;
@@ -852,6 +852,36 @@ fn test_object_table() -> Result<(), &'static str> {
     ) {
         return Err("closed handle still accessible");
     }
+
+    // Verify RAII PipeObject::pair EOF on writer drop and BrokenPipe on reader drop.
+    {
+        let (r_end, w_end) = PipeObject::pair(128);
+        if w_end.write(b"eof-test").map_err(|_| "pair write failed")? != 8 {
+            return Err("pair write length mismatch");
+        }
+        drop(w_end);
+        let mut pbuf = [0u8; 16];
+        let n1 = r_end.read(&mut pbuf).map_err(|_| "pair read 1 failed")?;
+        if &pbuf[..n1] != b"eof-test" {
+            return Err("pair payload mismatch");
+        }
+        let n2 = r_end.read(&mut pbuf).map_err(|_| "pair read eof failed")?;
+        if n2 != 0 {
+            return Err("pair did not deliver EOF after writer closed");
+        }
+    }
+    {
+        let (r_end, w_end) = PipeObject::pair(128);
+        drop(r_end);
+        if !matches!(w_end.write(b"x"), Err(error::KernelError::BrokenPipe)) {
+            return Err("pair did not return BrokenPipe after reader closed");
+        }
+    }
+    // Verify auto-reset EventObject consumes signal once.
+    let auto_ev = EventObject::with_mode(false, true);
+    if !auto_ev.try_consume() || auto_ev.try_consume() {
+        return Err("auto-reset EventObject did not consume signal atomically");
+    }
     Ok(())
 }
 
@@ -1079,6 +1109,7 @@ fn map_kernel_err(err: error::KernelError) -> roket_linux::HostError {
             roket_linux::HostError::BrokenPipe
         }
         error::KernelError::NotConnected => roket_linux::HostError::NotConnected,
+        error::KernelError::TimedOut => roket_linux::HostError::TimedOut,
         _ => roket_linux::HostError::NotSupported,
     }
 }
@@ -1120,11 +1151,18 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         if flags.write {
             rights = rights | object::Rights::WRITE;
         }
+        let mut status_bits = 0u32;
+        if flags.nonblock {
+            status_bits |= object::HandleStatus::NONBLOCK;
+        }
+        if flags.append {
+            status_bits |= object::HandleStatus::APPEND;
+        }
         let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
         let handle = proc
             .objects
             .lock_irqsave()
-            .insert_from(3, obj, rights)
+            .insert_from_with_flags(3, obj, rights, flags.cloexec, status_bits)
             .map_err(map_kernel_err)?;
         Ok(handle.0)
     }
@@ -1290,22 +1328,27 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
 
     fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, roket_linux::HostError> {
         let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
-        let obj = proc
+        let (obj, status) = proc
             .objects
             .lock_irqsave()
-            .get(object::HandleId(handle), object::Rights::READ)
+            .get_with_status(object::HandleId(handle), object::Rights::READ)
             .map_err(map_kernel_err)?;
-        obj.read(buf).map_err(map_kernel_err)
+        let nonblock = (status & object::HandleStatus::NONBLOCK) != 0;
+        obj.read_with_mode(buf, nonblock).map_err(map_kernel_err)
     }
 
     fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, roket_linux::HostError> {
         let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
-        let obj = proc
+        let (obj, status) = proc
             .objects
             .lock_irqsave()
-            .get(object::HandleId(handle), object::Rights::WRITE)
+            .get_with_status(object::HandleId(handle), object::Rights::WRITE)
             .map_err(map_kernel_err)?;
-        obj.write(data).map_err(map_kernel_err)
+        let nonblock = (status & object::HandleStatus::NONBLOCK) != 0;
+        if (status & object::HandleStatus::APPEND) != 0 {
+            let _ = obj.seek(object::SeekFrom::End(0));
+        }
+        obj.write_with_mode(data, nonblock).map_err(map_kernel_err)
     }
 
     fn seek_handle(
@@ -1373,11 +1416,98 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         Ok(new_h.0)
     }
 
+    fn dup_handle_from(
+        &self,
+        old: u32,
+        min_fd: u32,
+        cloexec: bool,
+    ) -> Result<u32, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let new_h = proc
+            .objects
+            .lock_irqsave()
+            .duplicate_from(
+                object::HandleId(old),
+                min_fd as usize,
+                object::Rights::ALL,
+                cloexec,
+            )
+            .map_err(map_kernel_err)?;
+        Ok(new_h.0)
+    }
+
     fn dup_handle_to(&self, old: u32, new: u32) -> Result<(), roket_linux::HostError> {
         let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
         proc.objects
             .lock_irqsave()
             .duplicate_to(object::HandleId(old), object::HandleId(new))
+            .map_err(map_kernel_err)
+    }
+
+    fn dup_handle_to_with_flags(
+        &self,
+        old: u32,
+        new: u32,
+        cloexec: bool,
+    ) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        proc.objects
+            .lock_irqsave()
+            .duplicate_to_with_flags(object::HandleId(old), object::HandleId(new), cloexec)
+            .map_err(map_kernel_err)
+    }
+
+    fn get_cloexec(&self, handle: u32) -> Result<bool, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        proc.objects
+            .lock_irqsave()
+            .get_cloexec(object::HandleId(handle))
+            .map_err(map_kernel_err)
+    }
+
+    fn set_cloexec(&self, handle: u32, cloexec: bool) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        proc.objects
+            .lock_irqsave()
+            .set_cloexec(object::HandleId(handle), cloexec)
+            .map_err(map_kernel_err)
+    }
+
+    fn get_handle_flags(
+        &self,
+        handle: u32,
+    ) -> Result<roket_linux::HandleFlags, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let (bits, rights) = proc
+            .objects
+            .lock_irqsave()
+            .get_status_and_rights(object::HandleId(handle))
+            .map_err(map_kernel_err)?;
+        Ok(roket_linux::HandleFlags {
+            readable: rights.contains(object::Rights::READ),
+            writable: rights.contains(object::Rights::WRITE),
+            nonblock: (bits & object::HandleStatus::NONBLOCK) != 0,
+            append: (bits & object::HandleStatus::APPEND) != 0,
+        })
+    }
+
+    fn set_handle_flags(
+        &self,
+        handle: u32,
+        nonblock: bool,
+        append: bool,
+    ) -> Result<(), roket_linux::HostError> {
+        let mut bits = 0u32;
+        if nonblock {
+            bits |= object::HandleStatus::NONBLOCK;
+        }
+        if append {
+            bits |= object::HandleStatus::APPEND;
+        }
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        proc.objects
+            .lock_irqsave()
+            .set_status_bits(object::HandleId(handle), bits)
             .map_err(map_kernel_err)
     }
 
@@ -1403,21 +1533,34 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         }
     }
 
-    fn create_pipe(&self) -> Result<(u32, u32), roket_linux::HostError> {
+    fn create_pipe(
+        &self,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(u32, u32), roket_linux::HostError> {
         let proc = task::current_process().ok_or(roket_linux::HostError::OutOfMemory)?;
-        let pipe: Arc<dyn object::KernelObject> = Arc::new(object::PipeObject::new(4096));
+        let (read_end, write_end) = object::PipeObject::pair(4096);
+        let status_bits = if nonblock {
+            object::HandleStatus::NONBLOCK
+        } else {
+            0
+        };
         let mut table = proc.objects.lock_irqsave();
         let rfd = table
-            .insert_from(
+            .insert_from_with_flags(
                 3,
-                Arc::clone(&pipe),
+                read_end,
                 object::Rights::READ | object::Rights::DUP | object::Rights::CLOSE,
+                cloexec,
+                status_bits,
             )
             .map_err(map_kernel_err)?;
-        let wfd = match table.insert_from(
+        let wfd = match table.insert_from_with_flags(
             3,
-            pipe,
+            write_end,
             object::Rights::WRITE | object::Rights::DUP | object::Rights::CLOSE,
+            cloexec,
+            status_bits,
         ) {
             Ok(h) => h,
             Err(err) => {
@@ -1426,6 +1569,20 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
             }
         };
         Ok((rfd.0, wfd.0))
+    }
+
+    fn futex_wait(
+        &self,
+        uaddr: u64,
+        expected: u32,
+        timeout_ns: Option<u64>,
+    ) -> Result<bool, roket_linux::HostError> {
+        sync::wait::wait_on_user_addr(uaddr, 4, u64::from(expected), timeout_ns)
+            .map_err(map_kernel_err)
+    }
+
+    fn futex_wake(&self, uaddr: u64, max_wake: usize) -> Result<usize, roket_linux::HostError> {
+        sync::wait::wake_user_addr(uaddr, 4, max_wake).map_err(map_kernel_err)
     }
 
     fn close_handle(&self, handle: u32) -> Result<(), roket_linux::HostError> {
@@ -1586,14 +1743,10 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
     }
 
     fn wait_process(&self, pid: u64) -> Result<(u64, i32), roket_linux::HostError> {
-        let target = task::ProcessId(pid);
-        for _ in 0..1024 {
-            if let Some((exit_code, _freed)) = task::reap_process(target) {
-                return Ok((pid, exit_code as i32));
-            }
-            task::yield_now();
+        match task::wait_for_process_exit(task::ProcessId(pid), None) {
+            Ok(exit_code) => Ok((pid, exit_code as i32)),
+            Err(_) => Err(roket_linux::HostError::NoChild),
         }
-        Err(roket_linux::HostError::NoChild)
     }
 
     fn set_tls_base(&self, addr: u64) -> Result<(), roket_linux::HostError> {
@@ -1704,6 +1857,8 @@ fn map_kernel_err_win(err: error::KernelError) -> roket_windows::HostError {
         error::KernelError::PermissionDenied => roket_windows::HostError::PermissionDenied,
         error::KernelError::BadAddress => roket_windows::HostError::BadAddress,
         error::KernelError::InvalidArgument => roket_windows::HostError::InvalidArgument,
+        error::KernelError::BrokenPipe => roket_windows::HostError::BrokenPipe,
+        error::KernelError::TimedOut => roket_windows::HostError::TimedOut,
         _ => roket_windows::HostError::NotSupported,
     }
 }
@@ -1808,23 +1963,13 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
     }
 
     fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, roket_windows::HostError> {
-        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
-        let obj = proc
-            .objects
-            .lock_irqsave()
-            .get(object::HandleId(handle), object::Rights::READ)
-            .map_err(map_kernel_err_win)?;
-        obj.read(buf).map_err(map_kernel_err_win)
+        <Self as roket_linux::SyscallHost>::read_handle(self, handle, buf)
+            .map_err(map_linux_err_to_win)
     }
 
     fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, roket_windows::HostError> {
-        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
-        let obj = proc
-            .objects
-            .lock_irqsave()
-            .get(object::HandleId(handle), object::Rights::WRITE)
-            .map_err(map_kernel_err_win)?;
-        obj.write(data).map_err(map_kernel_err_win)
+        <Self as roket_linux::SyscallHost>::write_handle(self, handle, data)
+            .map_err(map_linux_err_to_win)
     }
 
     fn seek_handle(
@@ -1848,6 +1993,92 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
 
     fn dup_handle(&self, handle: u32) -> Result<u32, roket_windows::HostError> {
         <Self as roket_linux::SyscallHost>::dup_handle(self, handle).map_err(map_linux_err_to_win)
+    }
+
+    fn is_pipe_handle(&self, handle: u32) -> bool {
+        let Some(proc) = task::current_process() else {
+            return false;
+        };
+        let table = proc.objects.lock_irqsave();
+        table
+            .get(object::HandleId(handle), object::Rights::READ)
+            .or_else(|_| table.get(object::HandleId(handle), object::Rights::WRITE))
+            .is_ok_and(|o| o.kind() == object::ObjectKind::Pipe)
+    }
+
+    fn create_pipe(&self, capacity: usize) -> Result<(u32, u32), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::OutOfMemory)?;
+        let (read_end, write_end) = object::PipeObject::pair(capacity);
+        let mut table = proc.objects.lock_irqsave();
+        let rfd = table
+            .insert_from(
+                3,
+                read_end,
+                object::Rights::READ | object::Rights::DUP | object::Rights::CLOSE,
+            )
+            .map_err(map_kernel_err_win)?;
+        let wfd = match table.insert_from(
+            3,
+            write_end,
+            object::Rights::WRITE | object::Rights::DUP | object::Rights::CLOSE,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = table.close(rfd);
+                return Err(map_kernel_err_win(err));
+            }
+        };
+        Ok((rfd.0, wfd.0))
+    }
+
+    fn create_event(
+        &self,
+        manual_reset: bool,
+        initial: bool,
+        name: Option<&str>,
+    ) -> Result<(u32, bool), roket_windows::HostError> {
+        let (ev, existed) = match name {
+            Some(n) => sync::wait::open_or_create_named_event(n, manual_reset, initial)
+                .map_err(map_kernel_err_win)?,
+            None => (
+                Arc::new(object::EventObject::with_mode(manual_reset, initial)),
+                false,
+            ),
+        };
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let obj: Arc<dyn object::KernelObject> = ev;
+        let kh = proc
+            .objects
+            .lock_irqsave()
+            .insert_from(
+                3,
+                obj,
+                object::Rights::READ
+                    | object::Rights::WRITE
+                    | object::Rights::WAIT
+                    | object::Rights::DUP
+                    | object::Rights::CLOSE,
+            )
+            .map_err(map_kernel_err_win)?;
+        Ok((kh.0, existed))
+    }
+
+    fn set_event(&self, handle: u32, signaled: bool) -> Result<(), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::WRITE)
+            .map_err(map_kernel_err_win)?;
+        let Some(ev) = obj.as_event() else {
+            return Err(roket_windows::HostError::InvalidArgument);
+        };
+        if signaled {
+            ev.signal();
+        } else {
+            ev.reset();
+        }
+        Ok(())
     }
 
     fn spawn_process(
@@ -1892,20 +2123,32 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
         Ok((child_pid.0, kh.0))
     }
 
-    fn wait_process_handle(&self, handle: u32) -> Result<i32, roket_windows::HostError> {
+    fn wait_handle(
+        &self,
+        handle: u32,
+        timeout_ns: Option<u64>,
+    ) -> Result<(), roket_windows::HostError> {
         let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
         let obj = proc
             .objects
             .lock_irqsave()
             .get(object::HandleId(handle), object::Rights::WAIT)
             .map_err(map_kernel_err_win)?;
-        if obj.kind() != object::ObjectKind::Process {
-            return Err(roket_windows::HostError::InvalidArgument);
+        match obj.kind() {
+            object::ObjectKind::Process => {
+                let target_pid = task::ProcessId(obj.meta().size);
+                task::wait_for_process_exit(target_pid, timeout_ns)
+                    .map(|_| ())
+                    .map_err(map_kernel_err_win)
+            }
+            object::ObjectKind::Event => {
+                let Some(ev) = obj.as_event() else {
+                    return Err(roket_windows::HostError::InvalidArgument);
+                };
+                ev.wait_timeout(timeout_ns).map_err(map_kernel_err_win)
+            }
+            _ => Err(roket_windows::HostError::InvalidArgument),
         }
-        let target_pid = obj.meta().size;
-        let (_, code) = <Self as roket_linux::SyscallHost>::wait_process(self, target_pid)
-            .map_err(map_linux_err_to_win)?;
-        Ok(code)
     }
 
     fn close_handle(&self, handle: u32) -> Result<(), roket_windows::HostError> {
@@ -2085,10 +2328,12 @@ fn map_kernel_err_mac(err: error::KernelError) -> roket_macos::HostError {
         }
         error::KernelError::WouldBlock => roket_macos::HostError::WouldBlock,
         error::KernelError::Busy => roket_macos::HostError::Busy,
+        error::KernelError::TimedOut => roket_macos::HostError::TimedOut,
+        error::KernelError::BrokenPipe => roket_macos::HostError::BrokenPipe,
         error::KernelError::Interrupted => roket_macos::HostError::WouldBlock,
-        error::KernelError::IoError
-        | error::KernelError::BrokenPipe
-        | error::KernelError::NotConnected => roket_macos::HostError::IoError,
+        error::KernelError::IoError | error::KernelError::NotConnected => {
+            roket_macos::HostError::IoError
+        }
         error::KernelError::Memory(_) => roket_macos::HostError::OutOfMemory,
     }
 }
@@ -2106,10 +2351,11 @@ fn map_linux_err_to_win(err: roket_linux::HostError) -> roket_windows::HostError
         }
         roket_linux::HostError::AlreadyExists => roket_windows::HostError::AlreadyExists,
         roket_linux::HostError::Busy => roket_windows::HostError::Busy,
+        roket_linux::HostError::BrokenPipe => roket_windows::HostError::BrokenPipe,
+        roket_linux::HostError::TimedOut => roket_windows::HostError::TimedOut,
         roket_linux::HostError::WouldBlock
         | roket_linux::HostError::CrossDevice
         | roket_linux::HostError::NotSupported
-        | roket_linux::HostError::BrokenPipe
         | roket_linux::HostError::NotConnected => roket_windows::HostError::NotSupported,
         roket_linux::HostError::OutOfMemory => roket_windows::HostError::OutOfMemory,
     }
@@ -2131,9 +2377,9 @@ fn map_linux_err_to_mac(err: roket_linux::HostError) -> roket_macos::HostError {
         roket_linux::HostError::OutOfMemory => roket_macos::HostError::OutOfMemory,
         roket_linux::HostError::NotSupported => roket_macos::HostError::NotSupported,
         roket_linux::HostError::NoChild => roket_macos::HostError::NotFound,
-        roket_linux::HostError::BrokenPipe | roket_linux::HostError::NotConnected => {
-            roket_macos::HostError::IoError
-        }
+        roket_linux::HostError::BrokenPipe => roket_macos::HostError::BrokenPipe,
+        roket_linux::HostError::TimedOut => roket_macos::HostError::TimedOut,
+        roket_linux::HostError::NotConnected => roket_macos::HostError::IoError,
     }
 }
 
@@ -2167,11 +2413,18 @@ impl roket_macos::SyscallHost for NeutralSyscallHost {
         if flags.write {
             rights = rights | object::Rights::WRITE;
         }
+        let mut status_bits = 0u32;
+        if flags.nonblock {
+            status_bits |= object::HandleStatus::NONBLOCK;
+        }
+        if flags.append {
+            status_bits |= object::HandleStatus::APPEND;
+        }
         let proc = task::current_process().ok_or(roket_macos::HostError::BadHandle)?;
         let handle = proc
             .objects
             .lock_irqsave()
-            .insert_from(3, obj, rights)
+            .insert_from_with_flags(3, obj, rights, flags.cloexec, status_bits)
             .map_err(map_kernel_err_mac)?;
         Ok(handle.0)
     }
@@ -2304,9 +2557,79 @@ impl roket_macos::SyscallHost for NeutralSyscallHost {
         <Self as roket_linux::SyscallHost>::dup_handle(self, old).map_err(map_linux_err_to_mac)
     }
 
+    fn dup_handle_from(
+        &self,
+        old: u32,
+        min_fd: u32,
+        cloexec: bool,
+    ) -> Result<u32, roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::dup_handle_from(self, old, min_fd, cloexec)
+            .map_err(map_linux_err_to_mac)
+    }
+
     fn dup_handle_to(&self, old: u32, new: u32) -> Result<(), roket_macos::HostError> {
         <Self as roket_linux::SyscallHost>::dup_handle_to(self, old, new)
             .map_err(map_linux_err_to_mac)
+    }
+
+    fn get_cloexec(&self, handle: u32) -> Result<bool, roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::get_cloexec(self, handle)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn set_cloexec(&self, handle: u32, cloexec: bool) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::set_cloexec(self, handle, cloexec)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn get_handle_flags(
+        &self,
+        handle: u32,
+    ) -> Result<roket_macos::HandleFlags, roket_macos::HostError> {
+        let lf = <Self as roket_linux::SyscallHost>::get_handle_flags(self, handle)
+            .map_err(map_linux_err_to_mac)?;
+        Ok(roket_macos::HandleFlags {
+            readable: lf.readable,
+            writable: lf.writable,
+            nonblock: lf.nonblock,
+            append: lf.append,
+        })
+    }
+
+    fn set_handle_flags(
+        &self,
+        handle: u32,
+        nonblock: bool,
+        append: bool,
+    ) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::set_handle_flags(self, handle, nonblock, append)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn create_pipe(&self) -> Result<(u32, u32), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::create_pipe(self, false, false)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn ulock_wait(
+        &self,
+        width_bytes: usize,
+        addr: u64,
+        expected: u64,
+        timeout_ns: Option<u64>,
+    ) -> Result<bool, roket_macos::HostError> {
+        sync::wait::wait_on_user_addr(addr, width_bytes, expected, timeout_ns)
+            .map_err(map_kernel_err_mac)
+    }
+
+    fn ulock_wake(
+        &self,
+        width_bytes: usize,
+        addr: u64,
+        wake_all: bool,
+    ) -> Result<usize, roket_macos::HostError> {
+        let max_wake = if wake_all { usize::MAX } else { 1 };
+        sync::wait::wake_user_addr(addr, width_bytes, max_wake).map_err(map_kernel_err_mac)
     }
 
     fn next_dir_entry(

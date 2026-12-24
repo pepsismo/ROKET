@@ -33,6 +33,7 @@ pub enum HostError {
     InvalidArgument,
     BrokenPipe,
     NotConnected,
+    TimedOut,
     NotSupported,
 }
 
@@ -111,6 +112,18 @@ pub struct OpenFlags {
     pub create: bool,
     pub truncate: bool,
     pub directory: bool,
+    pub cloexec: bool,
+    pub nonblock: bool,
+    pub append: bool,
+}
+
+/// Neutral open-file-description flags queried by `fcntl(F_GETFL)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleFlags {
+    pub readable: bool,
+    pub writable: bool,
+    pub nonblock: bool,
+    pub append: bool,
 }
 
 /// Neutral datagram socket flavour requested by the personality.
@@ -159,9 +172,23 @@ pub trait SyscallHost {
     fn stat_handle(&self, handle: u32) -> Result<HandleStat, HostError>;
     fn poll_handle(&self, handle: u32) -> Result<(bool, bool), HostError>;
     fn dup_handle(&self, old: u32) -> Result<u32, HostError>;
+    fn dup_handle_from(&self, old: u32, min_fd: u32, cloexec: bool) -> Result<u32, HostError>;
     fn dup_handle_to(&self, old: u32, new: u32) -> Result<(), HostError>;
+    fn dup_handle_to_with_flags(&self, old: u32, new: u32, cloexec: bool)
+        -> Result<(), HostError>;
+    fn get_cloexec(&self, handle: u32) -> Result<bool, HostError>;
+    fn set_cloexec(&self, handle: u32, cloexec: bool) -> Result<(), HostError>;
+    fn get_handle_flags(&self, handle: u32) -> Result<HandleFlags, HostError>;
+    fn set_handle_flags(&self, handle: u32, nonblock: bool, append: bool) -> Result<(), HostError>;
     fn next_dir_entry(&self, handle: u32, name_buf: &mut [u8]) -> Result<Option<(usize, bool)>, HostError>;
-    fn create_pipe(&self) -> Result<(u32, u32), HostError>;
+    fn create_pipe(&self, cloexec: bool, nonblock: bool) -> Result<(u32, u32), HostError>;
+    fn futex_wait(
+        &self,
+        uaddr: u64,
+        expected: u32,
+        timeout_ns: Option<u64>,
+    ) -> Result<bool, HostError>;
+    fn futex_wake(&self, uaddr: u64, max_wake: usize) -> Result<usize, HostError>;
     fn close_handle(&self, handle: u32) -> Result<(), HostError>;
     fn map_anonymous(
         &self,
