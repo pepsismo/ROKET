@@ -66,4 +66,6 @@ Guías relacionadas:
 
 ## Licencia
 
-Este README no declara una licencia. Consultá al responsable del proyecto antes de reutilizar o redistribuir el código.
+El código original de ROKET se distribuye bajo **GNU General Public License v2.0 solamente** (`GPL-2.0-only`). Consultá [`LICENSE`](LICENSE) para ver el texto completo. Las versiones modificadas que se distribuyan deben cumplir los términos de GPL-2.0, incluido proporcionar el código fuente correspondiente.
+
+ROKET toma como referencias técnicas las interfaces y comportamientos documentados por **Linux**, **Wine**, **ReactOS**, **Darling** y **XNU**. Se mencionan para describir compatibilidad e investigación de ABI; eso no implica afiliación, aprobación ni patrocinio de esos proyectos. Sus nombres y marcas pertenecen a sus respectivos titulares. La licencia de ROKET no reemplaza ni cambia las licencias de código, herramientas, firmware, documentación u otros materiales de terceros que puedan incorporarse o distribuirse junto con el proyecto: esos componentes conservan sus propios avisos y condiciones.
