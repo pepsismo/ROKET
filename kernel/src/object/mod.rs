@@ -170,10 +170,36 @@ pub trait KernelObject: Send + Sync {
     fn as_event(&self) -> Option<&EventObject> {
         None
     }
+
+    /// Neutral console primitives (cooked/raw + window size in cells).
+    /// Personalities translate their ABI structs (termios, winsize) onto these.
+    fn console_mode(&self) -> Result<crate::drivers::keyboard::ConsoleMode, KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn set_console_mode(
+        &self,
+        _mode: crate::drivers::keyboard::ConsoleMode,
+    ) -> Result<(), KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn console_size(&self) -> Result<(u16, u16), KernelError> {
+        Err(KernelError::NotSupported)
+    }
 }
 
 /// Kernel console stream backed by `COM1`.
 pub struct ConsoleObject;
+
+impl ConsoleObject {
+    fn read_byte_raw(&self) -> Option<u8> {
+        serial::COM1
+            .lock_irqsave()
+            .try_read_byte()
+            .or_else(crate::drivers::keyboard::try_read_byte)
+    }
+}
 
 impl KernelObject for ConsoleObject {
     fn kind(&self) -> ObjectKind {
@@ -181,23 +207,34 @@ impl KernelObject for ConsoleObject {
     }
 
     fn poll_status(&self) -> (bool, bool) {
-        (false, true)
+        let readable = crate::drivers::keyboard::has_input()
+            || serial::COM1.lock_irqsave().has_byte();
+        (readable, true)
     }
 
     fn read(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
+        self.read_with_mode(buf, false)
+    }
+
+    fn read_with_mode(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, KernelError> {
         if buf.is_empty() {
             return Ok(0);
         }
+        let mode = crate::drivers::keyboard::console_get_mode();
+        let mut filled = 0usize;
         loop {
-            let byte_opt = serial::COM1
-                .lock_irqsave()
-                .try_read_byte()
-                .or_else(crate::drivers::keyboard::try_read_byte);
+            // Serial bytes go through cooked echo unless raw; keyboard bytes
+            // already honour the mode inside the driver.
+            let byte_opt = self.read_byte_raw();
             if let Some(raw) = byte_opt {
-                let ch = if raw == b'\r' { b'\n' } else { raw };
-                // Echo printable characters and newlines (backspace is echoed by the shell
-                // only when the input buffer is non-empty, protecting the prompt).
-                if ch == b'\n' || (0x20..=0x7E).contains(&ch) {
+                let ch = if mode.raw {
+                    raw
+                } else if raw == b'\r' {
+                    b'\n'
+                } else {
+                    raw
+                };
+                if mode.echo && !mode.raw && (ch == b'\n' || (0x20..=0x7Eu8).contains(&ch)) {
                     {
                         let mut port = serial::COM1.lock_irqsave();
                         if ch == b'\n' {
@@ -207,8 +244,30 @@ impl KernelObject for ConsoleObject {
                     }
                     crate::drivers::fb_console::write_bytes(&[ch]);
                 }
-                buf[0] = ch;
-                return Ok(1);
+                buf[filled] = ch;
+                filled += 1;
+                if filled == buf.len() {
+                    return Ok(filled);
+                }
+                if mode.raw {
+                    // Raw/VT readers drain what is already queued without
+                    // blocking (incl. the rest of an escape sequence).
+                    if let Some(more) = self.read_byte_raw() {
+                        buf[filled] = if mode.raw || more != b'\r' { more } else { b'\n' };
+                        return Ok(filled + 1);
+                    }
+                    return Ok(filled);
+                }
+                if filled > 0 {
+                    return Ok(filled);
+                }
+                continue;
+            }
+            if filled > 0 {
+                return Ok(filled);
+            }
+            if nonblock {
+                return Err(KernelError::WouldBlock);
             }
             crate::task::yield_now();
         }
@@ -232,6 +291,22 @@ impl KernelObject for ConsoleObject {
         }
         crate::drivers::fb_console::write_bytes(buf);
         Ok(buf.len())
+    }
+
+    fn console_mode(&self) -> Result<crate::drivers::keyboard::ConsoleMode, KernelError> {
+        Ok(crate::drivers::keyboard::console_get_mode())
+    }
+
+    fn set_console_mode(
+        &self,
+        mode: crate::drivers::keyboard::ConsoleMode,
+    ) -> Result<(), KernelError> {
+        crate::drivers::keyboard::console_set_mode(mode);
+        Ok(())
+    }
+
+    fn console_size(&self) -> Result<(u16, u16), KernelError> {
+        Ok(crate::drivers::keyboard::console_size())
     }
 }
 

@@ -41,6 +41,12 @@ impl SerialPort {
         unsafe { (inb(self.base + 5) & 0x20) != 0 }
     }
 
+    /// Non-destructive readiness check (LSR data-ready bit only).
+    pub fn has_byte(&self) -> bool {
+        // SAFETY: Reading COM1 LSR (base + 5) is side-effect-free.
+        unsafe { (inb(self.base + 5) & 0x01) != 0 }
+    }
+
     pub fn try_read_byte(&self) -> Option<u8> {
         // SAFETY: Reading COM1 LSR (base + 5) and RBR (base + 0) when DR (bit 0)
         // is set is valid in CPL0.

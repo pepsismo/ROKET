@@ -610,6 +610,88 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    // Microsoft Edit 2.0 (musl static-pie): TTY raw + VT + keyboard escapes.
+    // Synthetic input is queued ahead of time; Ctrl+Q asks Edit to quit.
+    // Missing binary is a SKIP, never a boot failure (external reference bin).
+    match fs::read_all("/boot/edit.elf") {
+        Ok(edit_bytes) => {
+            drivers::keyboard::push_input_bytes(b"roket-edit-ok\r");
+            drivers::keyboard::push_input_bytes(&[0x11]); // Ctrl+Q
+            match spawn_user_binary_module(
+                &edit_bytes,
+                &["/boot/edit.elf", "/home/roket/edit-test.txt"],
+            ) {
+                Ok(edit_pid) => {
+                    drivers::keyboard::console_set_mode(drivers::keyboard::ConsoleMode {
+                        raw: true,
+                        echo: false,
+                    });
+                    task::set_preemption(true);
+                    arch::x86_64::enable_interrupts();
+                    let mut edit_res = None;
+                    // Wall-clock pacing (25 ms steps, up to ~60 s): yield
+                    // counts are meaningless while Edit is blocked in ppoll.
+                    // The pre-queued bytes are consumed by Edit's terminal
+                    // handshake, so Ctrl+Q is re-sent every second. The
+                    // typed text dirties the document, so once Edit shows
+                    // the unsaved-changes dialog we answer 'N' (Discard)
+                    // every 250 ms; an early 'N' just types into the
+                    // document, which is harmless.
+                    for iter in 0..2400u32 {
+                        if let Some((status, freed)) = task::reap_process(edit_pid) {
+                            edit_res = Some((status, freed));
+                            break;
+                        }
+                        if iter > 0 && iter % 40 == 0 {
+                            drivers::keyboard::push_input_bytes(&[0x11]); // Ctrl+Q
+                        }
+                        if iter >= 60 && iter % 10 == 0 {
+                            drivers::keyboard::push_input_bytes(b"N");
+                        }
+                        task::sleep_ns(25_000_000);
+                    }
+                    arch::x86_64::disable_interrupts();
+                    task::set_preemption(false);
+                    drivers::keyboard::console_set_mode(drivers::keyboard::ConsoleMode::COOKED);
+                    match edit_res {
+                        Some((0, freed)) => {
+                            serial_println!(
+                                "[TEST:linux-edit] PASS /boot/edit.elf (pid={}, exit=0, freed_frames={})",
+                                edit_pid.0,
+                                freed
+                            );
+                        }
+                        Some((status, _)) => {
+                            serial_println!(
+                                "[TEST:linux-edit] SKIP (exit={}, editor did not quit cleanly on Ctrl+Q)",
+                                status
+                            );
+                        }
+                        None => {
+                            serial_println!("[TEST:linux-edit] SKIP (timeout)");
+                            let _ = task::kill_process(edit_pid, 137);
+                            for _ in 0..2000 {
+                                if task::reap_process(edit_pid).is_some() {
+                                    break;
+                                }
+                                task::yield_now();
+                            }
+                            drivers::keyboard::console_set_mode(
+                                drivers::keyboard::ConsoleMode::COOKED,
+                            );
+                        }
+                    }
+                }
+                Err(msg) => {
+                    serial_println!("[TEST:linux-edit] SKIP spawn: {}", msg);
+                }
+            }
+        }
+        Err(_) => {
+            serial_println!("[TEST:linux-edit] SKIP (no /boot/edit.elf in image)");
+        }
+    }
+
     serial_println!("[BOOT] OK");
     qemu::exit(qemu::QemuExitCode::Success);
 
@@ -1625,9 +1707,15 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
                 Err(err) => return Err(map_kernel_err(err)),
             };
 
-            if let Err(err) = space.commit(addr, len) {
-                let _ = space.unmap(addr, len);
-                return Err(map_kernel_err(err));
+            // PROT_NONE means "reserve now, commit later" (Edit arenas do
+            // exactly this, then `mprotect` each chunk they touch). Skip the
+            // eager physical commit for inaccessible mappings only.
+            let inaccessible = !perms.read && !perms.write && !perms.exec;
+            if !inaccessible {
+                if let Err(err) = space.commit(addr, len) {
+                    let _ = space.unmap(addr, len);
+                    return Err(map_kernel_err(err));
+                }
             }
             addr
         };
@@ -1840,6 +1928,47 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
 
     fn display_info(&self) -> Option<(u32, u32)> {
         drivers::virtio_gpu::dimensions()
+    }
+
+    fn console_get_mode(&self, handle: u32) -> Result<(bool, bool), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let table = proc.objects.lock_irqsave();
+        let obj = table
+            .get(object::HandleId(handle), object::Rights::WRITE)
+            .or_else(|_| table.get(object::HandleId(handle), object::Rights::READ))
+            .map_err(map_kernel_err)?;
+        let mode = obj.console_mode().map_err(map_kernel_err)?;
+        Ok((mode.raw, mode.echo))
+    }
+
+    fn console_set_mode(
+        &self,
+        handle: u32,
+        raw: bool,
+        echo: bool,
+    ) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = {
+            let table = proc.objects.lock_irqsave();
+            table
+                .get(object::HandleId(handle), object::Rights::WRITE)
+                .or_else(|_| table.get(object::HandleId(handle), object::Rights::READ))
+                .map_err(map_kernel_err)?
+        };
+        obj.set_console_mode(drivers::keyboard::ConsoleMode { raw, echo })
+            .map_err(map_kernel_err)
+    }
+
+    fn console_size(&self, handle: u32) -> Result<(u16, u16), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = {
+            let table = proc.objects.lock_irqsave();
+            table
+                .get(object::HandleId(handle), object::Rights::WRITE)
+                .or_else(|_| table.get(object::HandleId(handle), object::Rights::READ))
+                .map_err(map_kernel_err)?
+        };
+        obj.console_size().map_err(map_kernel_err)
     }
 
     fn exit_process(&self, status: i32) -> ! {

@@ -1,3 +1,5 @@
+extern crate alloc;
+
 use crate::drivers::virtio_gpu;
 use crate::sync::spinlock::SpinLock;
 
@@ -16,6 +18,24 @@ const COLOR_BANNER_BG: u32 = 0x00_0E_74_90;
 const COLOR_BANNER_FG: u32 = 0x00_FF_FF_FF;
 const COLOR_CURSOR: u32 = 0x00_38_BD_F8;
 
+/// One text cell: glyph, foreground and background (0x00_RR_GG_BB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    ch: u8,
+    fg: u32,
+    bg: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VtState {
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+    Dcs,
+}
+
 struct FbConsole {
     enabled: bool,
     width: u32,
@@ -24,6 +44,21 @@ struct FbConsole {
     rows: u32,
     col: u32,
     row: u32,
+    fg: u32,
+    bg: u32,
+    bold: bool,
+    cursor_visible: bool,
+    vt: VtState,
+    csi_params: [i32; 16],
+    csi_count: u8,
+    csi_private: bool,
+    csi_cur: i32,
+    csi_has_cur: bool,
+    /// Alternate-screen snapshot (cells), swapped on CSI ?1049h/l.
+    alt_cells: alloc::vec::Vec<Cell>,
+    alt_active: bool,
+    saved_col: u32,
+    saved_row: u32,
 }
 
 impl FbConsole {
@@ -36,7 +71,311 @@ impl FbConsole {
             rows: 0,
             col: 0,
             row: 0,
+            fg: COLOR_FG,
+            bg: COLOR_BG,
+            bold: false,
+            cursor_visible: true,
+            vt: VtState::Ground,
+            csi_params: [0; 16],
+            csi_count: 0,
+            csi_private: false,
+            csi_cur: 0,
+            csi_has_cur: false,
+            alt_cells: alloc::vec::Vec::new(),
+            alt_active: false,
+            saved_col: 0,
+            saved_row: 0,
         }
+    }
+
+    fn param(&self, idx: usize, default: i32) -> i32 {
+        if idx < self.csi_count as usize {
+            let v = self.csi_params[idx];
+            if v == 0 { default } else { v }
+        } else {
+            default
+        }
+    }
+
+    fn sgr_color(color: u32, bold: bool) -> u32 {
+        if bold {
+            // Brighten standard palette.
+            let r = color & 0x00FF0000;
+            let g = color & 0x0000FF00;
+            let b = color & 0x000000FF;
+            let bright = |c: u32| (c.saturating_mul(3) / 2).min(0xFF);
+            0x00_000000 | (bright(r >> 16) << 16) | (bright(g >> 8) << 8) | bright(b)
+        } else {
+            color
+        }
+    }
+
+    fn apply_sgr(&mut self) {
+        if self.csi_count == 0 {
+            self.fg = COLOR_FG;
+            self.bg = COLOR_BG;
+            self.bold = false;
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.csi_count as usize {
+            let p = self.csi_params[i];
+            match p {
+                0 => {
+                    self.fg = COLOR_FG;
+                    self.bg = COLOR_BG;
+                    self.bold = false;
+                }
+                1 => self.bold = true,
+                22 => self.bold = false,
+                30..=37 => self.fg = ANSI16[(p - 30) as usize],
+                39 => self.fg = COLOR_FG,
+                40..=47 => self.bg = ANSI16[(p - 40) as usize],
+                49 => self.bg = COLOR_BG,
+                90..=97 => self.fg = ANSI16[(p - 90 + 8) as usize],
+                100..=107 => self.bg = ANSI16[(p - 100 + 8) as usize],
+                38 | 48 => {
+                    let is_fg = p == 38;
+                    if i + 1 < self.csi_count as usize {
+                        match self.csi_params[i + 1] {
+                            5 => {
+                                if i + 2 < self.csi_count as usize {
+                                    let c = color256(self.csi_params[i + 2]);
+                                    if is_fg { self.fg = c; } else { self.bg = c; }
+                                    i += 2;
+                                }
+                            }
+                            2 => {
+                                if i + 4 < self.csi_count as usize {
+                                    let r = self.csi_params[i + 2].clamp(0, 255) as u32;
+                                    let g = self.csi_params[i + 3].clamp(0, 255) as u32;
+                                    let b = self.csi_params[i + 4].clamp(0, 255) as u32;
+                                    let c = (r << 16) | (g << 8) | b;
+                                    if is_fg { self.fg = c; } else { self.bg = c; }
+                                    i += 4;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if self.bold && self.fg != COLOR_FG {
+            // bold brightens the current fg for palette colors; truecolor left alone
+        }
+    }
+
+    fn snapshot_cells(&self) -> alloc::vec::Vec<Cell> {
+        // We do not keep a full cell model for the main screen (legacy path
+        // draws directly). For alt-screen we only need to restore a blank
+        // screen plus banner state; snapshot is best-effort via framebuffer.
+        // Simpler correct approach: record nothing, clear both screens.
+        let _ = self;
+        alloc::vec::Vec::new()
+    }
+
+    fn enter_alt(&mut self) {
+        if !self.alt_active {
+            self.alt_active = true;
+            self.alt_cells = self.snapshot_cells();
+            self.erase_all();
+        }
+    }
+
+    fn exit_alt(&mut self) {
+        if self.alt_active {
+            self.alt_active = false;
+            self.erase_all();
+        }
+    }
+
+    fn erase_all(&mut self) {
+        if self.enabled {
+            virtio_gpu::fill_rect(0, BANNER_H, self.width, self.height.saturating_sub(BANNER_H), COLOR_BG);
+        }
+        self.col = 0;
+        self.row = 0;
+    }
+
+    fn erase_line(&mut self, mode: i32) {
+        if !self.enabled {
+            return;
+        }
+        let (x, y) = self.cell_xy(self.col, self.row);
+        match mode {
+            1 => virtio_gpu::fill_rect(PADDING_X, y, x - PADDING_X, CELL_H, COLOR_BG),
+            2 => virtio_gpu::fill_rect(PADDING_X, y, self.cols * CELL_W, CELL_H, COLOR_BG),
+            _ => {
+                let w = (self.cols * CELL_W).saturating_sub((self.col) * CELL_W);
+                virtio_gpu::fill_rect(x, y, w, CELL_H, COLOR_BG);
+            }
+        }
+    }
+
+    fn erase_display(&mut self, mode: i32) {
+        if !self.enabled {
+            if mode >= 2 {
+                self.col = 0;
+                self.row = 0;
+            }
+            return;
+        }
+        match mode {
+            1 => {
+                // above + cursor line
+                for r in 0..=self.row.min(self.rows.saturating_sub(1)) {
+                    let (_, y) = self.cell_xy(0, r);
+                    virtio_gpu::fill_rect(PADDING_X, y, self.cols * CELL_W, CELL_H, COLOR_BG);
+                }
+            }
+            2 | 3 => self.erase_all(),
+            _ => {
+                // cursor to end: rest of line + lines below
+                self.erase_line(0);
+                for r in (self.row + 1)..self.rows {
+                    let (_, y) = self.cell_xy(0, r);
+                    virtio_gpu::fill_rect(PADDING_X, y, self.cols * CELL_W, CELL_H, COLOR_BG);
+                }
+            }
+        }
+    }
+
+    fn clamp_cursor(&mut self) {
+        if self.rows > 0 {
+            self.row = self.row.min(self.rows - 1);
+        }
+        if self.cols > 0 {
+            self.col = self.col.min(self.cols - 1);
+        }
+    }
+
+    fn handle_csi(&mut self, final_byte: u8) {
+        match final_byte {
+            b'H' | b'f' => {
+                let r = self.param(0, 1).max(1) as u32;
+                let c = self.param(1, 1).max(1) as u32;
+                self.row = r - 1;
+                self.col = c - 1;
+                self.clamp_cursor();
+            }
+            b'A' => {
+                let n = self.param(0, 1).max(0) as u32;
+                self.row = self.row.saturating_sub(n);
+            }
+            b'B' => {
+                let n = self.param(0, 1).max(0) as u32;
+                self.row = self.row.saturating_add(n);
+                self.clamp_cursor();
+            }
+            b'C' => {
+                let n = self.param(0, 1).max(0) as u32;
+                self.col = self.col.saturating_add(n);
+                self.clamp_cursor();
+            }
+            b'D' => {
+                let n = self.param(0, 1).max(0) as u32;
+                self.col = self.col.saturating_sub(n);
+            }
+            b'E' => {
+                let n = self.param(0, 1).max(0) as u32;
+                self.row = self.row.saturating_add(n);
+                self.col = 0;
+                self.clamp_cursor();
+            }
+            b'F' => {
+                let n = self.param(0, 1).max(0) as u32;
+                self.row = self.row.saturating_sub(n);
+                self.col = 0;
+            }
+            b'G' => {
+                let c = self.param(0, 1).max(1) as u32;
+                self.col = c - 1;
+                self.clamp_cursor();
+            }
+            b'd' => {
+                let r = self.param(0, 1).max(1) as u32;
+                self.row = r - 1;
+                self.clamp_cursor();
+            }
+            b'J' => self.erase_display(self.param(0, 0)),
+            b'K' => self.erase_line(self.param(0, 0)),
+            b'm' => {
+                if !self.csi_private {
+                    self.apply_sgr();
+                }
+            }
+            b'q' | b'h' | b'l' => {
+                if self.csi_private {
+                    let mode = self.param(0, 0);
+                    match (mode, final_byte) {
+                        (25, b'h') => self.cursor_visible = true,
+                        (25, b'l') => self.cursor_visible = false,
+                        (1049, b'h') | (47, b'h') => self.enter_alt(),
+                        (1049, b'l') | (47, b'l') => self.exit_alt(),
+                        _ => {} // 2026 sync-output and others: ignore
+                    }
+                }
+            }
+            b'n' => {
+                if !self.csi_private && self.param(0, 0) == 6 {
+                    // Device status report: reply CSI {row};{col}R
+                    let mut reply = [0u8; 16];
+                    let s = format_csi_pos(self.row + 1, self.col + 1);
+                    reply[..s.len()].copy_from_slice(&s);
+                    crate::drivers::keyboard::push_input_bytes(&s);
+                }
+            }
+            b'c' => {
+                if !self.csi_private && self.param(0, 0) == 0 {
+                    // Primary Device Attributes: reply CSI ?<attrs>c.
+                    // Minimal xterm-like set (VT100 + 256 colors + UTF-8).
+                    crate::drivers::keyboard::push_input_bytes(b"\x1b[?62;4;6;22c");
+                }
+            }
+            b's' => {
+                self.saved_col = self.col;
+                self.saved_row = self.row;
+            }
+            b'u' => {
+                self.col = self.saved_col;
+                self.row = self.saved_row;
+                self.clamp_cursor();
+            }
+            _ => {}
+        }
+        self.csi_count = 0;
+        self.csi_private = false;
+        self.csi_cur = 0;
+        self.csi_has_cur = false;
+    }
+
+    fn draw_cell(&mut self, ch: u8) {
+        if !self.enabled {
+            // VT-only mode (no framebuffer yet): track the cursor, no glyphs.
+            let cols = if self.cols > 0 { self.cols } else { 80 };
+            if self.col >= cols {
+                self.col = 0;
+                let rows = if self.rows > 0 { self.rows } else { 25 };
+                if self.row + 1 < rows {
+                    self.row += 1;
+                }
+            }
+            self.col += 1;
+            return;
+        }
+        if self.col >= self.cols {
+            let _ = self.newline();
+        }
+        let (x, y) = self.cell_xy(self.col, self.row);
+        let fg = if self.bold { Self::sgr_color(self.fg, true) } else { self.fg };
+        virtio_gpu::fill_rect(x, y, CELL_W, CELL_H, self.bg);
+        if ch != b' ' {
+            virtio_gpu::draw_glyph_8x8(x, y, glyph_for(ch), fg, self.bg);
+        }
+        self.col += 1;
     }
 
     fn cell_xy(&self, col: u32, row: u32) -> (u32, u32) {
@@ -44,9 +383,11 @@ impl FbConsole {
     }
 
     fn draw_cursor(&self, visible: bool) {
+        if !visible || !self.cursor_visible || !self.enabled {
+            return;
+        }
         let (x, y) = self.cell_xy(self.col, self.row);
-        let color = if visible { COLOR_CURSOR } else { COLOR_BG };
-        virtio_gpu::fill_rect(x, y + 8, CELL_W, 2, color);
+        virtio_gpu::fill_rect(x, y + 8, CELL_W, 2, COLOR_CURSOR);
     }
 
     fn draw_banner(&self) {
@@ -62,7 +403,9 @@ impl FbConsole {
     }
 
     fn clear_body(&mut self) {
-        virtio_gpu::fill_rect(0, BANNER_H, self.width, self.height - BANNER_H, COLOR_BG);
+        if self.enabled {
+            virtio_gpu::fill_rect(0, BANNER_H, self.width, self.height - BANNER_H, COLOR_BG);
+        }
         self.col = 0;
         self.row = 0;
         self.draw_cursor(true);
@@ -76,13 +419,19 @@ impl FbConsole {
         } else {
             let y_start = BANNER_H + PADDING_Y;
             let y_end = y_start + self.rows * CELL_H;
-            virtio_gpu::scroll_rows_up(y_start, y_end, CELL_H, COLOR_BG);
+            if self.enabled {
+                virtio_gpu::scroll_rows_up(y_start, y_end, CELL_H, COLOR_BG);
+            }
             true
         }
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) {
-        if !self.enabled || bytes.is_empty() {
+        // The VT state machine (incl. CPR/DA replies queued to the input)
+        // must run even before the framebuffer console is activated:
+        // headless boot tests drive a VT-only terminal. Drawing itself is
+        // a no-op without geometry (see draw_cell/erase_* guards).
+        if bytes.is_empty() {
             return;
         }
         self.draw_cursor(false);
@@ -94,6 +443,86 @@ impl FbConsole {
         extend_dirty(&mut dirty_min_y, &mut dirty_max_y, h, self.row);
 
         for &b in bytes {
+            // VT escape state machine (consumes ESC sequences; programs in
+            // raw mode such as Edit speak VT, cooked shell output is plain).
+            match self.vt {
+                VtState::Esc => {
+                    self.vt = match b {
+                        b'[' => { self.csi_count = 0; self.csi_private = false; self.csi_cur = 0; self.csi_has_cur = false; VtState::Csi }
+                        b']' => VtState::Osc,
+                        b'P' | b'X' | b'^' | b'_' => VtState::Dcs,
+                        b'7' => { self.saved_col = self.col; self.saved_row = self.row; VtState::Ground }
+                        b'8' => { self.col = self.saved_col; self.row = self.saved_row; VtState::Ground }
+                        b'D' => { self.row = self.row.saturating_add(1); self.clamp_cursor(); VtState::Ground }
+                        b'E' => { self.row = self.row.saturating_add(1); self.col = 0; self.clamp_cursor(); VtState::Ground }
+                        b'M' => { self.row = self.row.saturating_sub(1); VtState::Ground }
+                        b'c' => { self.erase_all(); self.fg = COLOR_FG; self.bg = COLOR_BG; VtState::Ground }
+                        _ => VtState::Ground,
+                    };
+                    continue;
+                }
+                VtState::Csi => {
+                    if b == 0x1B {
+                        self.vt = VtState::Esc;
+                        self.csi_count = 0;
+                        continue;
+                    }
+                    if (0x30..=0x3F).contains(&b) {
+                        if b == b'?' {
+                            self.csi_private = true;
+                        } else if b == b';' {
+                            if self.csi_count < 16 {
+                                self.csi_params[self.csi_count as usize] = if self.csi_has_cur { self.csi_cur } else { 0 };
+                                self.csi_count += 1;
+                            }
+                            self.csi_cur = 0;
+                            self.csi_has_cur = false;
+                        } else if b.is_ascii_digit() {
+                            self.csi_cur = self.csi_cur.saturating_mul(10).saturating_add((b - b'0') as i32);
+                            self.csi_has_cur = true;
+                        }
+                        // ':' and '<'..='?' intermediates are consumed silently.
+                        continue;
+                    }
+                    if (0x20..=0x2F).contains(&b) {
+                        continue; // intermediate bytes (e.g. space before q)
+                    }
+                    if (0x40..=0x7E).contains(&b) {
+                        if self.csi_has_cur && self.csi_count < 16 {
+                            self.csi_params[self.csi_count as usize] = self.csi_cur;
+                            self.csi_count += 1;
+                        }
+                        self.handle_csi(b);
+                        self.vt = VtState::Ground;
+                        extend_dirty(&mut dirty_min_y, &mut dirty_max_y, h, self.row);
+                        continue;
+                    }
+                    continue;
+                }
+                VtState::Osc => {
+                    if b == 0x1B {
+                        self.vt = VtState::OscEsc;
+                    } else if b == 0x07 {
+                        self.vt = VtState::Ground;
+                    }
+                    continue;
+                }
+                VtState::OscEsc => {
+                    self.vt = if b == b'\\' { VtState::Ground } else { VtState::Esc };
+                    continue;
+                }
+                VtState::Dcs => {
+                    if b == 0x1B {
+                        self.vt = VtState::Esc;
+                    }
+                    continue;
+                }
+                VtState::Ground => {}
+            }
+            if b == 0x1B {
+                self.vt = VtState::Esc;
+                continue;
+            }
             match b {
                 b'\r' => {
                     self.col = 0;
@@ -110,17 +539,20 @@ impl FbConsole {
                     if self.col > 0 {
                         self.col -= 1;
                         let (x, y) = self.cell_xy(self.col, self.row);
-                        virtio_gpu::fill_rect(x, y, CELL_W, CELL_H, COLOR_BG);
+                        virtio_gpu::fill_rect(x, y, CELL_W, CELL_H, self.bg);
                         extend_dirty(&mut dirty_min_y, &mut dirty_max_y, h, self.row);
                     }
                 }
                 0x0C => {
                     self.clear_body();
+                    // clear_body reseeds colours: keep explicit current colours.
+                    self.fg = COLOR_FG;
+                    self.bg = COLOR_BG;
                     dirty_min_y = BANNER_H;
                     dirty_max_y = h;
                 }
                 b'\t' => {
-                    let spaces = 4 - (self.col % 4);
+                    let spaces = 8 - (self.col % 8);
                     for _ in 0..spaces {
                         if self.col >= self.cols {
                             if self.newline() {
@@ -130,23 +562,14 @@ impl FbConsole {
                             break;
                         }
                         let (x, y) = self.cell_xy(self.col, self.row);
-                        virtio_gpu::fill_rect(x, y, CELL_W, CELL_H, COLOR_BG);
+                        virtio_gpu::fill_rect(x, y, CELL_W, CELL_H, self.bg);
                         self.col += 1;
                     }
                     extend_dirty(&mut dirty_min_y, &mut dirty_max_y, h, self.row);
                 }
                 0x20..=0x7E => {
-                    if self.col >= self.cols {
-                        if self.newline() {
-                            dirty_min_y = BANNER_H;
-                            dirty_max_y = h;
-                        }
-                    }
-                    let (x, y) = self.cell_xy(self.col, self.row);
-                    virtio_gpu::fill_rect(x, y, CELL_W, CELL_H, COLOR_BG);
-                    virtio_gpu::draw_glyph_8x8(x, y, glyph_for(b), COLOR_FG, COLOR_BG);
+                    self.draw_cell(b);
                     extend_dirty(&mut dirty_min_y, &mut dirty_max_y, h, self.row);
-                    self.col += 1;
                 }
                 _ => {}
             }
@@ -155,7 +578,7 @@ impl FbConsole {
         extend_dirty(&mut dirty_min_y, &mut dirty_max_y, h, self.row);
         self.draw_cursor(true);
 
-        if dirty_max_y > dirty_min_y {
+        if self.enabled && dirty_max_y > dirty_min_y {
             virtio_gpu::flush_lines(dirty_min_y, dirty_max_y - dirty_min_y);
         }
     }
@@ -170,6 +593,60 @@ fn extend_dirty(min_y: &mut u32, max_y: &mut u32, height: u32, row: u32) {
     if y1 > *max_y {
         *max_y = y1;
     }
+}
+
+/// xterm ANSI 16-colour palette (0x00_RR_GG_BB).
+static ANSI16: [u32; 16] = [
+    0x00_00_00_00, 0x00_A8_00_00, 0x00_00_A8_00, 0x00_A8_54_00,
+    0x00_00_00_A8, 0x00_A8_00_A8, 0x00_00_A8_A8, 0x00_A8_A8_A8,
+    0x00_54_54_54, 0x00_FF_54_54, 0x00_54_FF_54, 0x00_FF_FF_54,
+    0x00_54_54_FF, 0x00_FF_54_FF, 0x00_54_FF_FF, 0x00_FF_FF_FF,
+];
+
+fn color256(n: i32) -> u32 {
+    match n {
+        0..=15 => ANSI16[n as usize],
+        16..=231 => {
+            let v = n - 16;
+            let levels = [0u32, 95, 135, 175, 215, 255];
+            let r = levels[(v / 36) as usize];
+            let g = levels[((v / 6) % 6) as usize];
+            let b = levels[(v % 6) as usize];
+            (r << 16) | (g << 8) | b
+        }
+        232..=255 => {
+            let g = 8 + 10 * (n as u32 - 232);
+            (g << 16) | (g << 8) | g
+        }
+        _ => COLOR_FG,
+    }
+}
+
+fn format_csi_pos(row: u32, col: u32) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::with_capacity(16);
+    out.push(0x1B);
+    out.push(b'[');
+    let push_num = |out: &mut alloc::vec::Vec<u8>, mut n: u32| {
+        if n == 0 {
+            out.push(b'0');
+            return;
+        }
+        let mut buf = [0u8; 10];
+        let mut i = 0;
+        while n > 0 {
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            i += 1;
+        }
+        for k in (0..i).rev() {
+            out.push(buf[k]);
+        }
+    };
+    push_num(&mut out, row);
+    out.push(b';');
+    push_num(&mut out, col);
+    out.push(b'R');
+    out
 }
 
 static CONSOLE: SpinLock<FbConsole> = SpinLock::new(FbConsole::new());
@@ -192,6 +669,24 @@ pub fn init() {
     con.clear_body();
     drop(con);
     virtio_gpu::flush_lines(0, h);
+}
+
+/// Cell geometry of the text console; falls back to 80x25 without a scanout.
+pub fn size_cells() -> (u16, u16) {
+    let con = CONSOLE.lock_irqsave();
+    if con.enabled && con.cols > 0 && con.rows > 0 {
+        return (con.cols.min(u16::MAX as u32) as u16, con.rows.min(u16::MAX as u32) as u16);
+    }
+    if let Some((w, h)) = virtio_gpu::dimensions() {
+        if w >= 160 && h >= 80 {
+            let cols = (w.saturating_sub(PADDING_X * 2)) / CELL_W;
+            let rows = (h.saturating_sub(BANNER_H + PADDING_Y * 2)) / CELL_H;
+            if cols > 0 && rows > 0 {
+                return (cols.min(u16::MAX as u32) as u16, rows.min(u16::MAX as u32) as u16);
+            }
+        }
+    }
+    (80, 25)
 }
 
 /// Writes UTF-8/ASCII bytes to the framebuffer console if enabled.

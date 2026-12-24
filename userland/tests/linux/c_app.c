@@ -166,8 +166,40 @@ static int run_c_tests(void) {
     }
 
     /* 3c2. Test libc startup syscalls: ioctl (16), newfstatat (262), set_robust_list (273), prlimit64 (302) */
-    if (syscall3(16, 1, 0x5401, 0) != -25) { /* -ENOTTY */
+    /* TCGETS on stdout (console): valid termios (36-byte kernel struct). */
+    uint8_t tio[36];
+    if (syscall3(16, 1, 0x5401, (long)(uintptr_t)tio) != 0) {
         return 28;
+    }
+    /* TIOCGWINSZ: non-zero rows/cols. */
+    uint16_t wsz[4] = { 0, 0, 0, 0 };
+    if (syscall3(16, 1, 0x5413, (long)(uintptr_t)wsz) != 0 || wsz[0] == 0 || wsz[1] == 0) {
+        return 28;
+    }
+    /* TCGETS with NULL arg must fault (-EFAULT), like a real kernel. */
+    if (syscall3(16, 1, 0x5401, 0) != -14) { /* -EFAULT */
+        return 28;
+    }
+    /* TCSETS round-trip: raw then cooked restore. */
+    {
+        uint8_t raw_tio[36] = {0};
+        /* c_lflag at offset 12: clear ICANON(0x2)|ECHO(0x8) => raw. */
+        raw_tio[12] = 0;
+        if (syscall3(16, 1, 0x5402, (long)(uintptr_t)raw_tio) != 0) {
+            return 28;
+        }
+        uint8_t chk[36];
+        if (syscall3(16, 1, 0x5401, (long)(uintptr_t)chk) != 0) {
+            return 28;
+        }
+        if ((chk[12] & 0x2) != 0 || (chk[12] & 0x8) != 0) {
+            return 28; /* ICANON|ECHO must be clear in raw mode */
+        }
+        uint8_t cooked_tio[36] = {0};
+        cooked_tio[12] = 0x2 | 0x8; /* ICANON|ECHO */
+        if (syscall3(16, 1, 0x5402, (long)(uintptr_t)cooked_tio) != 0) {
+            return 28;
+        }
     }
     uint8_t st2[144];
     if (syscall6(262, -100, (long)(uintptr_t)cfg_path, (long)(uintptr_t)st2, 0, 0, 0) != 0) {

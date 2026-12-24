@@ -50,6 +50,8 @@ USER_LIBROKET_SO="$USER_LINUX_DIR/libroket.so"
 USER_LD_ROKET_SO="$USER_LINUX_DIR/ld-roket.so"
 USER_DYN_APP_ELF="$USER_LINUX_DIR/dyn_app.elf"
 USER_NET_OPTS_ELF="$USER_LINUX_DIR/net_opts.elf"
+USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
+EDIT_SRC="${EDIT_SRC:-$HOME/Projects/refs/edit/target/x86_64-unknown-linux-musl/release/edit}"
 USER_WIN_EXE="$USER_LINUX_DIR/hello_win.exe"
 USER_WIN32_EXE="$USER_LINUX_DIR/win32_app.exe"
 USER_ROKET_EXT_DLL="$USER_LINUX_DIR/roket_ext.dll"
@@ -81,6 +83,14 @@ gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--dynamic-linker=/lib/ld-roket.so -Wl,-z,norelro -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/linux/dyn_app.c" -L"$USER_LINUX_DIR" -lroket -o "$USER_DYN_APP_ELF"
+# Microsoft Edit 2.0 (static-pie musl) is an external reference binary: copy it
+# only when already built locally so the build stays reproducible offline.
+if [[ -f "$EDIT_SRC" ]]; then
+    cp "$EDIT_SRC" "$USER_EDIT_ELF"
+    echo "[BUILD] edit.elf (Microsoft Edit, musl static-pie) copiado desde $EDIT_SRC"
+else
+    echo "[BUILD] Aviso: no se encontró Edit en $EDIT_SRC; se omite /boot/edit.elf (definir EDIT_SRC)."
+fi
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/linux/net_opts.c" -o "$USER_NET_OPTS_ELF"
@@ -212,6 +222,11 @@ mcopy -i "$UEFI_IMG" "$USER_SH_ELF" ::/bin/roket-sh.elf
 mcopy -i "$UEFI_IMG" "$USER_FB_DEMO_ELF" ::/bin/fb_demo.elf
 mcopy -i "$UEFI_IMG" "$USER_DYN_APP_ELF" ::/bin/dyn_app.elf
 mcopy -i "$UEFI_IMG" "$USER_NET_OPTS_ELF" ::/bin/net_opts.elf
+if [[ -f "$USER_EDIT_ELF" ]]; then
+    printf 'roket-edit-test\nsegunda linea\n' > "$BUILD_DIR/edit-test.txt"
+    mcopy -i "$UEFI_IMG" "$USER_EDIT_ELF" ::/boot/edit.elf
+    mcopy -i "$UEFI_IMG" "$BUILD_DIR/edit-test.txt" ::/home/roket/edit-test.txt
+fi
 mcopy -i "$UEFI_IMG" "$USER_MAC_BIN" ::/bin/hello_mac.macho
 mcopy -i "$UEFI_IMG" "$USER_MAC_C_BIN" ::/bin/mac_app.macho
 mcopy -i "$UEFI_IMG" "$USER_LD_ROKET_SO" ::/lib/ld-roket.so
@@ -258,6 +273,10 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_FB_DEMO_ELF" "$ISO_ROOT/bin/fb_demo.elf"
         cp "$USER_DYN_APP_ELF" "$ISO_ROOT/bin/dyn_app.elf"
         cp "$USER_NET_OPTS_ELF" "$ISO_ROOT/bin/net_opts.elf"
+        if [[ -f "$USER_EDIT_ELF" ]]; then
+            cp "$USER_EDIT_ELF" "$ISO_ROOT/boot/edit.elf"
+            printf 'roket-edit-test\nsegunda linea\n' > "$ISO_ROOT/home/roket/edit-test.txt"
+        fi
         cp "$USER_MAC_BIN" "$ISO_ROOT/bin/hello_mac.macho"
         cp "$USER_MAC_C_BIN" "$ISO_ROOT/bin/mac_app.macho"
         cp "$USER_LD_ROKET_SO" "$ISO_ROOT/lib/ld-roket.so"

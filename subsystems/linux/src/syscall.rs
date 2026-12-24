@@ -1,12 +1,14 @@
 use core::mem::{offset_of, size_of};
 
 use crate::errno::{
-    EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ENOSYS, ENOTTY, ERANGE, ESPIPE, ESRCH, to_neg_errno,
+    EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ENOENT, ENOSYS, ENOTTY, ERANGE, ESPIPE, ESRCH,
+    to_neg_errno,
 };
 use crate::{HandleKind, HostError, MapPerms, OpenFlags, SeekWhence, SocketKind, SyscallHost};
 
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
+const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
 const SYS_STAT: u64 = 4;
 const SYS_FSTAT: u64 = 5;
@@ -23,6 +25,7 @@ const SYS_IOCTL: u64 = 16;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
 const SYS_PIPE: u64 = 22;
+const SYS_MREMAP: u64 = 25;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_NANOSLEEP: u64 = 35;
@@ -42,6 +45,7 @@ const SYS_WAIT4: u64 = 61;
 const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
+const SYS_FSYNC: u64 = 74;
 const SYS_TRUNCATE: u64 = 76;
 const SYS_FTRUNCATE: u64 = 77;
 const SYS_GETCWD: u64 = 79;
@@ -50,8 +54,14 @@ const SYS_RENAME: u64 = 82;
 const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
 const SYS_UNLINK: u64 = 87;
+const SYS_READLINK: u64 = 89;
+const SYS_GETTIMEOFDAY: u64 = 96;
+const SYS_GETRLIMIT: u64 = 97;
+const SYS_SYSINFO: u64 = 99;
+const SYS_SIGALTSTACK: u64 = 131;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
+const SYS_TKILL: u64 = 200;
 const SYS_FUTEX: u64 = 202;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
@@ -1076,6 +1086,22 @@ fn sys_wait4(ops: &dyn SyscallHost, pid_raw: u64, wstatus_ptr: u64) -> i64 {
 
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
 
+// TTY ioctls (asm-generic/ioctls.h). Kernel `struct termios` is 36 bytes:
+// c_iflag/c_oflag/c_cflag/c_lflag (u32 each), c_line (u8), c_cc[19].
+const TCGETS: u64 = 0x5401;
+const TCSETS: u64 = 0x5402;
+const TCSETSW: u64 = 0x5403;
+const TCSETSF: u64 = 0x5404;
+const TIOCGWINSZ: u64 = 0x5413;
+const TIOCSWINSZ: u64 = 0x5414;
+const TERMIOS_KERNEL_LEN: usize = 36;
+const C_LFLAG_OFF: usize = 12;
+const C_CC_OFF: usize = 17;
+const TC_ECHO: u32 = 0x8;
+const TC_ICANON: u32 = 0x2;
+const TC_VMIN: usize = 6;
+const TC_VTIME: usize = 5;
+
 const AF_INET: u64 = 2;
 const SOCK_TYPE_MASK: u64 = 0xF;
 const SOCK_STREAM: u64 = 1;
@@ -1322,7 +1348,76 @@ fn sys_ioctl(ops: &dyn SyscallHost, fd_raw: u64, req: u64, arg_ptr: u64) -> i64 
             Err(err) => to_neg_errno(err),
         };
     }
-    -ENOTTY
+    if matches!(req, TCGETS | TCSETS | TCSETSW | TCSETSF | TIOCGWINSZ | TIOCSWINSZ) {
+        if arg_ptr == 0 {
+            return -EFAULT;
+        }
+    }
+    match req {
+        TCGETS => match ops.console_get_mode(fd) {
+            Ok((raw, echo)) => {
+                let mut t = [0u8; TERMIOS_KERNEL_LEN];
+                // Sane cooked defaults; raw clears ICANON|ECHO, VMIN=1/VTIME=0.
+                let mut iflag: u32 = 0x0100 | 0x0400; // ICRNL|IXON (cooked only below)
+                let mut lflag: u32 = 0;
+                if !raw {
+                    lflag |= TC_ICANON | TC_ECHO; // ICANON|ECHO cooked
+                    iflag |= 0x0001; // BRKINT
+                } else if echo {
+                    lflag |= TC_ECHO;
+                }
+                t[0..4].copy_from_slice(&iflag.to_le_bytes());
+                t[4..8].copy_from_slice(&0x1u32.to_le_bytes()); // OPOST
+                t[8..12].copy_from_slice(&0x30u32.to_le_bytes()); // CS8
+                t[12..16].copy_from_slice(&lflag.to_le_bytes());
+                t[C_CC_OFF + TC_VMIN] = 1;
+                t[C_CC_OFF + TC_VTIME] = 0;
+                match ops.copy_to_user(arg_ptr, &t) {
+                    Ok(()) => 0,
+                    Err(err) => to_neg_errno(err),
+                }
+            }
+            Err(HostError::NotSupported) => -ENOTTY,
+            Err(err) => to_neg_errno(err),
+        },
+        TCSETS | TCSETSW | TCSETSF => {
+            let mut t = [0u8; TERMIOS_KERNEL_LEN];
+            if let Err(err) = ops.copy_from_user(&mut t, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let lflag = u32::from_le_bytes([t[C_LFLAG_OFF], t[C_LFLAG_OFF + 1], t[C_LFLAG_OFF + 2], t[C_LFLAG_OFF + 3]]);
+            let echo = (lflag & TC_ECHO) != 0;
+            let raw = (lflag & TC_ICANON) == 0;
+            match ops.console_set_mode(fd, raw, echo) {
+                Ok(()) => 0,
+                Err(HostError::NotSupported) => -ENOTTY,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        TIOCGWINSZ => match ops.console_size(fd) {
+            Ok((cols, rows)) => {
+                let mut ws = [0u8; 8]; // ws_row, ws_col, ws_xpixel, ws_ypixel (u16 each)
+                ws[0..2].copy_from_slice(&rows.to_le_bytes());
+                ws[2..4].copy_from_slice(&cols.to_le_bytes());
+                match ops.copy_to_user(arg_ptr, &ws) {
+                    Ok(()) => 0,
+                    Err(err) => to_neg_errno(err),
+                }
+            }
+            Err(HostError::NotSupported) => -ENOTTY,
+            Err(err) => to_neg_errno(err),
+        },
+        TIOCSWINSZ => {
+            // Consoles here have a fixed geometry; accept-and-ignore like a
+            // successful setattr on a real VT would (size comes from fb).
+            match ops.console_size(fd) {
+                Ok(_) => 0,
+                Err(HostError::NotSupported) => -ENOTTY,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        _ => -ENOTTY,
+    }
 }
 
 fn sys_newfstatat(
@@ -1366,6 +1461,93 @@ fn sys_newfstatat(
     let res = sys_fstat(ops, u64::from(fd), stat_ptr);
     let _ = ops.close_handle(fd);
     res
+}
+
+fn sys_gettimeofday(ops: &dyn SyscallHost, tv_ptr: u64, tz_ptr: u64) -> i64 {
+    if tv_ptr != 0 {
+        let ns = ops.monotonic_ns();
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&((ns / 1_000_000_000) as i64).to_le_bytes());
+        raw[8..16].copy_from_slice(&(((ns % 1_000_000_000) / 1000) as i64).to_le_bytes());
+        if let Err(err) = ops.copy_to_user(tv_ptr, &raw) {
+            return to_neg_errno(err);
+        }
+    }
+    if tz_ptr != 0 {
+        let raw = [0u8; 8]; // timezone: 0 minutes west, no DST
+        if let Err(err) = ops.copy_to_user(tz_ptr, &raw) {
+            return to_neg_errno(err);
+        }
+    }
+    0
+}
+
+fn sys_sysinfo(ops: &dyn SyscallHost, info_ptr: u64) -> i64 {
+    if info_ptr == 0 {
+        return -EFAULT;
+    }
+    // struct sysinfo (112 bytes): uptime, loads[3], totalram, freeram, ...
+    let uptime = (ops.monotonic_ns() / 1_000_000_000) as i64;
+    let mut raw = [0u8; 112];
+    raw[0..8].copy_from_slice(&uptime.to_le_bytes());
+    raw[40..48].copy_from_slice(&128u64.to_le_bytes()); // totalram (MB-ish units)
+    raw[48..56].copy_from_slice(&64u64.to_le_bytes()); // freeram
+    raw[104..106].copy_from_slice(&1u16.to_le_bytes()); // procs
+    raw[108..110].copy_from_slice(&1u16.to_le_bytes()); // mem_unit = 1 byte
+    raw[40..48].copy_from_slice(&(128u64 * 1024 * 1024).to_le_bytes());
+    raw[48..56].copy_from_slice(&(64u64 * 1024 * 1024).to_le_bytes());
+    match ops.copy_to_user(info_ptr, &raw) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_sigaltstack(ops: &dyn SyscallHost, ss_ptr: u64, oss_ptr: u64) -> i64 {
+    // No alternate signal stacks yet: report a disabled previous stack.
+    if oss_ptr != 0 {
+        // struct sigaltstack { void *ss_sp; int ss_flags; size_t ss_size; } = 24 bytes
+        let mut raw = [0u8; 24];
+        raw[8..12].copy_from_slice(&2i32.to_le_bytes()); // SS_DISABLE
+        if let Err(err) = ops.copy_to_user(oss_ptr, &raw) {
+            return to_neg_errno(err);
+        }
+    }
+    if ss_ptr != 0 {
+        let mut raw = [0u8; 24];
+        if let Err(err) = ops.copy_from_user(&mut raw, ss_ptr) {
+            return to_neg_errno(err);
+        }
+        let flags = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if flags != 2 {
+            // Installing a real altstack is not supported yet.
+            return -ENOSYS;
+        }
+    }
+    0
+}
+
+fn sys_readlink(ops: &dyn SyscallHost, path_ptr: u64, buf_ptr: u64, bufsize_raw: u64) -> i64 {
+    // No symlinks in the hybrid VFS: validate the buffer like the kernel does,
+    // then report ENOENT (musl/realpath treat this as "not a link").
+    if buf_ptr == 0 || bufsize_raw == 0 {
+        return -EFAULT;
+    }
+    let mut buf = [0u8; MAX_PATH_LEN];
+    match copy_user_cstr(ops, path_ptr, &mut buf) {
+        Ok(_) => -ENOENT,
+        Err(e) => e,
+    }
+}
+
+fn sys_fsync(ops: &dyn SyscallHost, fd_raw: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    // VirtIO-blk writes are already synchronous; nothing to flush.
+    match ops.stat_handle(fd) {
+        Ok(_) => 0,
+        Err(err) => to_neg_errno(err),
+    }
 }
 
 fn sys_set_robust_list(len: u64) -> i64 {
@@ -1812,6 +1994,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
     match nr {
         SYS_READ => sys_read(ops, args[0], args[1], args[2]),
         SYS_WRITE => sys_write(ops, args[0], args[1], args[2]),
+        SYS_OPEN => sys_openat(ops, AT_FDCWD as i64 as u64, args[0], args[1]),
         SYS_CLOSE => sys_close(ops, args[0]),
         SYS_STAT | SYS_LSTAT => sys_newfstatat(ops, AT_FDCWD as i64 as u64, args[0], args[1], 0),
         SYS_FSTAT => sys_fstat(ops, args[0], args[1]),
@@ -1827,6 +2010,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_WRITEV => sys_writev(ops, args[0], args[1], args[2]),
         SYS_ACCESS => sys_faccessat(ops, AT_FDCWD as i64 as u64, args[0], args[1]),
         SYS_PIPE => sys_pipe2(ops, args[0], 0),
+        SYS_MREMAP => -ENOSYS, // no VMA remap primitive yet; musl tolerates ENOSYS here
         SYS_DUP => sys_dup(ops, args[0]),
         SYS_DUP2 => sys_dup2(ops, args[0], args[1]),
         SYS_NANOSLEEP => sys_nanosleep(ops, args[0], args[1]),
@@ -1843,9 +2027,11 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_EXECVE => sys_execve(ops, args[0], args[1], args[2]),
         SYS_WAIT4 => sys_wait4(ops, args[0], args[1]),
         SYS_KILL => sys_kill(ops, args[0], args[1]),
+        SYS_TKILL => sys_kill(ops, ops.current_pid(), args[1]),
         SYS_TGKILL => sys_kill(ops, args[0], args[2]),
         SYS_UNAME => sys_uname(ops, args[0]),
         SYS_FCNTL => sys_fcntl(ops, args[0], args[1], args[2]),
+        SYS_FSYNC => sys_fsync(ops, args[0]),
         SYS_TRUNCATE => sys_truncate(ops, args[0], args[1]),
         SYS_FTRUNCATE => sys_ftruncate(ops, args[0], args[1]),
         SYS_GETCWD => sys_getcwd(ops, args[0], args[1]),
@@ -1861,6 +2047,11 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_MKDIR => sys_mkdirat(ops, AT_FDCWD as i64 as u64, args[0]),
         SYS_RMDIR => sys_unlinkat(ops, AT_FDCWD as i64 as u64, args[0], AT_REMOVEDIR),
         SYS_UNLINK => sys_unlinkat(ops, AT_FDCWD as i64 as u64, args[0], 0),
+        SYS_READLINK => sys_readlink(ops, args[0], args[1], args[2]),
+        SYS_GETTIMEOFDAY => sys_gettimeofday(ops, args[0], args[1]),
+        SYS_GETRLIMIT => sys_prlimit64(ops, args[0], args[1]),
+        SYS_SYSINFO => sys_sysinfo(ops, args[0]),
+        SYS_SIGALTSTACK => sys_sigaltstack(ops, args[0], args[1]),
         SYS_ARCH_PRCTL => sys_arch_prctl(ops, args[0], args[1]),
         SYS_GETTID | SYS_SET_TID_ADDRESS => ops.current_tid() as i64,
         SYS_FUTEX => sys_futex(ops, args[0], args[1], args[2], args[3]),

@@ -1,6 +1,90 @@
 use crate::arch::x86_64::port::inb;
 use crate::sync::spinlock::SpinLock;
 
+/// Neutral console line discipline shared by every personality (no ABI types).
+///
+/// `cooked` (default): echo on, `\r`->`\n`, one byte per `read` wakeup.
+/// `raw`: no echo, no translation; multi-byte escape sequences stay queued
+/// inside the keyboard driver (see `try_read_byte`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsoleMode {
+    pub raw: bool,
+    pub echo: bool,
+}
+
+impl ConsoleMode {
+    pub const COOKED: Self = Self { raw: false, echo: true };
+}
+
+impl Default for ConsoleMode {
+    fn default() -> Self {
+        Self::COOKED
+    }
+}
+
+static CONSOLE_MODE: SpinLock<ConsoleMode> = SpinLock::new(ConsoleMode::COOKED);
+
+pub fn console_get_mode() -> ConsoleMode {
+    *CONSOLE_MODE.lock_irqsave()
+}
+
+pub fn console_set_mode(mode: ConsoleMode) {
+    *CONSOLE_MODE.lock_irqsave() = mode;
+}
+
+/// Window size in cells derived from the VirtIO-gpu framebuffer geometry,
+/// falling back to a sane 80x25 when no scanout is attached (headless tests).
+pub fn console_size() -> (u16, u16) {
+    crate::drivers::fb_console::size_cells()
+}
+
+/// Pushes bytes into the VT reply queue (cursor-position reports). They are
+/// delivered to the next console reader ahead of physical input.
+pub fn push_input_bytes(bytes: &[u8]) {
+    let mut q = INPUT_QUEUE.lock_irqsave();
+    for &b in bytes {
+        q.push_back(b);
+    }
+}
+
+const INPUT_QUEUE_CAP: usize = 256;
+
+struct InputQueue {
+    buf: [u8; INPUT_QUEUE_CAP],
+    head: usize,
+    len: usize,
+}
+
+impl InputQueue {
+    const fn new() -> Self {
+        Self { buf: [0; INPUT_QUEUE_CAP], head: 0, len: 0 }
+    }
+
+    fn push_back(&mut self, b: u8) {
+        if self.len < INPUT_QUEUE_CAP {
+            let idx = (self.head + self.len) % INPUT_QUEUE_CAP;
+            self.buf[idx] = b;
+            self.len += 1;
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<u8> {
+        if self.len == 0 {
+            return None;
+        }
+        let b = self.buf[self.head];
+        self.head = (self.head + 1) % INPUT_QUEUE_CAP;
+        self.len -= 1;
+        Some(b)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+static INPUT_QUEUE: SpinLock<InputQueue> = SpinLock::new(InputQueue::new());
+
 const PS2_DATA_PORT: u16 = 0x60;
 const PS2_STATUS_PORT: u16 = 0x64;
 const STATUS_OBF: u8 = 0x01;
@@ -10,7 +94,13 @@ struct KeyboardState {
     left_shift: bool,
     right_shift: bool,
     caps_lock: bool,
+    ctrl: bool,
+    alt: bool,
     extended: bool,
+    /// Pending bytes of a multi-byte escape sequence being delivered.
+    esc_buf: [u8; 8],
+    esc_len: u8,
+    esc_pos: u8,
 }
 
 impl KeyboardState {
@@ -19,7 +109,12 @@ impl KeyboardState {
             left_shift: false,
             right_shift: false,
             caps_lock: false,
+            ctrl: false,
+            alt: false,
             extended: false,
+            esc_buf: [0; 8],
+            esc_len: 0,
+            esc_pos: 0,
         }
     }
 
@@ -30,9 +125,55 @@ impl KeyboardState {
 
 static KEYBOARD: SpinLock<KeyboardState> = SpinLock::new(KeyboardState::new());
 
+fn queue_escape(state: &mut KeyboardState, seq: &[u8]) -> Option<u8> {
+    state.esc_buf[..seq.len()].copy_from_slice(seq);
+    state.esc_len = seq.len() as u8;
+    state.esc_pos = 0;
+    pop_escape(state)
+}
+
+fn pop_escape(state: &mut KeyboardState) -> Option<u8> {
+    if state.esc_pos < state.esc_len {
+        let b = state.esc_buf[state.esc_pos as usize];
+        state.esc_pos += 1;
+        if state.esc_pos >= state.esc_len {
+            state.esc_len = 0;
+            state.esc_pos = 0;
+        }
+        Some(b)
+    } else {
+        None
+    }
+}
+
+/// Immediate byte (from the VT reply queue) without touching hardware.
+pub fn try_read_injected_byte() -> Option<u8> {
+    INPUT_QUEUE.lock_irqsave().pop_front()
+}
+
+pub fn has_input() -> bool {
+    if !INPUT_QUEUE.lock_irqsave().is_empty() {
+        return true;
+    }
+    // SAFETY: Port 0x64 is the standard x86 i8042 keyboard status register (CPL0).
+    let status = unsafe { inb(PS2_STATUS_PORT) };
+    (status & STATUS_OBF) != 0 && (status & STATUS_AUX) == 0
+}
+
 /// Polls the i8042 PS/2 keyboard controller for a decoded ASCII byte (Scancode Set 1).
+/// In raw mode, arrows/Home/End/Del/PgUp/PgDn/F-keys become xterm escape
+/// sequences and Ctrl+letter becomes `0x01..=0x1A`; in cooked mode the legacy
+/// single-byte behaviour is preserved.
 pub fn try_read_byte() -> Option<u8> {
+    if let Some(b) = try_read_injected_byte() {
+        return Some(b);
+    }
+    let raw_mode = console_get_mode().raw;
     let mut state = KEYBOARD.lock_irqsave();
+
+    if let Some(b) = pop_escape(&mut state) {
+        return Some(b);
+    }
 
     for _ in 0..16 {
         // SAFETY: Port 0x64 is the standard x86 i8042 keyboard status register (CPL0).
@@ -54,6 +195,30 @@ pub fn try_read_byte() -> Option<u8> {
 
         if state.extended {
             state.extended = false;
+            if (scancode & 0x80) != 0 {
+                continue;
+            }
+            if raw_mode {
+                // xterm: extended arrows/Home/End/Del/PgUp/PgDn.
+                let seq: Option<&[u8]> = match scancode {
+                    0x48 => Some(b"\x1b[A"),        // Up
+                    0x50 => Some(b"\x1b[B"),        // Down
+                    0x4D => Some(b"\x1b[C"),        // Right
+                    0x4B => Some(b"\x1b[D"),        // Left
+                    0x47 => Some(b"\x1b[H"),        // Home
+                    0x4F => Some(b"\x1b[F"),        // End
+                    0x53 => Some(b"\x1b[3~"),       // Del
+                    0x49 => Some(b"\x1b[5~"),       // PgUp
+                    0x51 => Some(b"\x1b[6~"),       // PgDn
+                    0x1C => return Some(b'\r'),     // keypad Enter
+                    0x35 => Some(b"/"),             // keypad /
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    return queue_escape(&mut state, seq);
+                }
+                continue;
+            }
             // Handle numeric keypad Enter / Slash if sent as extended scancodes.
             if scancode == 0x1C {
                 return Some(b'\n');
@@ -69,6 +234,8 @@ pub fn try_read_byte() -> Option<u8> {
             match scancode & 0x7F {
                 0x2A => state.left_shift = false,
                 0x36 => state.right_shift = false,
+                0x1D => state.ctrl = false,
+                0x38 => state.alt = false,
                 _ => {}
             }
             continue;
@@ -88,15 +255,78 @@ pub fn try_read_byte() -> Option<u8> {
                 state.caps_lock = !state.caps_lock;
                 continue;
             }
+            0x1D => {
+                state.ctrl = true;
+                continue;
+            }
+            0x38 => {
+                state.alt = true;
+                continue;
+            }
             _ => {}
         }
 
+        if raw_mode {
+            if state.ctrl {
+                if let Some(code) = ctrl_code(scancode) {
+                    if state.alt {
+                        return queue_escape(&mut state, &[0x1B, code]);
+                    }
+                    return Some(code);
+                }
+                continue;
+            }
+            // F1..F10 (non-extended scancodes) and Esc key.
+            let fseq: Option<&[u8]> = match scancode {
+                0x3B => Some(b"\x1bOP"),  // F1
+                0x3C => Some(b"\x1bOQ"),  // F2
+                0x3D => Some(b"\x1bOR"),  // F3
+                0x3E => Some(b"\x1bOS"),  // F4
+                0x3F => Some(b"\x1b[15~"), // F5
+                0x40 => Some(b"\x1b[17~"), // F6
+                0x41 => Some(b"\x1b[18~"), // F7
+                0x42 => Some(b"\x1b[19~"), // F8
+                0x43 => Some(b"\x1b[20~"), // F9
+                0x44 => Some(b"\x1b[21~"), // F10
+                0x01 => Some(b"\x1b"),    // Esc
+                _ => None,
+            };
+            if let Some(seq) = fseq {
+                let first = queue_escape(&mut state, seq);
+                if state.alt {
+                    return queue_escape(&mut state, &[0x1B]);
+                }
+                return first;
+            }
+        }
+
         if let Some(ch) = translate_scancode(scancode, state.shift_active(), state.caps_lock) {
+            if raw_mode && state.alt && ch != b'\n' {
+                return queue_escape(&mut state, &[0x1B, ch]);
+            }
             return Some(ch);
         }
     }
 
     None
+}
+
+fn ctrl_code(scancode: u8) -> Option<u8> {
+    // Ctrl+letter -> 0x01..=0x1A (letter rows use the same scancodes as translate).
+    let base = translate_scancode(scancode, false, false)?;
+    if (b'a'..=b'z').contains(&base) {
+        Some(base - b'a' + 1)
+    } else {
+        match base {
+            b'[' => Some(0x1B),
+            b'\\' => Some(0x1C),
+            b']' => Some(0x1D),
+            b'^' => Some(0x1E),
+            b'_' => Some(0x1F),
+            b' ' => Some(0),
+            _ => None,
+        }
+    }
 }
 
 fn translate_scancode(sc: u8, shift: bool, caps: bool) -> Option<u8> {

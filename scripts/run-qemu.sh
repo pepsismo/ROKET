@@ -118,7 +118,7 @@ fi
 
 BASE_ARGS=(
     -machine q35
-    -m 256M
+    -m 1024M
     -no-reboot
     -monitor none
     -serial stdio
