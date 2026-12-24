@@ -1,7 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Minimal genuine SysV x86_64 ELF64 dynamic linker (/boot/ld-roket.so) */
+/* Minimal genuine SysV x86_64 ELF64 dynamic linker (/lib/ld-roket.so) */
 
 typedef struct {
     uint32_t p_type;
@@ -103,15 +103,22 @@ static uint64_t resolve_in_libs(const LoadedSo *libs, int nlibs, const char *nam
 
 static void load_one_so(const char *soname, uint64_t lib_base, LoadedSo *out) {
     char path[128];
-    const char *pfx = "/boot/";
-    size_t p = 0;
-    if (soname[0] != '/') {
-        for (size_t i = 0; pfx[i]; i++) path[p++] = pfx[i];
+    long fd = -1;
+    if (soname[0] == '/') {
+        size_t p = 0;
+        for (size_t i = 0; soname[i] && p + 1 < sizeof(path); i++) path[p++] = soname[i];
+        path[p] = '\0';
+        fd = sc6(257, -100, (long)(uintptr_t)path, 0, 0, 0, 0);
+    } else {
+        const char *dirs[3] = { "/lib/", "/usr/lib/", "/boot/" };
+        for (int d = 0; d < 3 && fd < 0; d++) {
+            size_t p = 0;
+            for (size_t i = 0; dirs[d][i] && p + 1 < sizeof(path); i++) path[p++] = dirs[d][i];
+            for (size_t i = 0; soname[i] && p + 1 < sizeof(path); i++) path[p++] = soname[i];
+            path[p] = '\0';
+            fd = sc6(257, -100, (long)(uintptr_t)path, 0, 0, 0, 0);
+        }
     }
-    for (size_t i = 0; soname[i] && p + 1 < sizeof(path); i++) path[p++] = soname[i];
-    path[p] = '\0';
-
-    long fd = sc6(257, -100, (long)(uintptr_t)path, 0, 0, 0, 0);
     if (fd < 0) die(80);
 
     uint8_t st[144];

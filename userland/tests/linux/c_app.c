@@ -255,13 +255,13 @@ static int run_c_tests(void) {
     if (syscall3(4, (long)(uintptr_t)lfn_final, (long)(uintptr_t)lfn_st, 0) != 0 || *(int64_t *)(lfn_st + 48) != 16) return 71;
     if (syscall3(76, (long)(uintptr_t)lfn_final, 12, 0) != 0) return 72;
 
-    /* Cross-personality hybrid test: Linux fork() -> child execve("/boot/hello_win.exe", "--hybrid") -> parent wait4() */
+    /* Cross-personality hybrid test: Linux fork() -> child execve("/c/Windows/System32/hello_win.exe", "--hybrid") */
     long child_pid = syscall3(57, 0, 0, 0);
     if (child_pid < 0) {
         return 26;
     }
     if (child_pid == 0) {
-        const char *win_path = "/boot/hello_win.exe";
+        const char *win_path = "/c/Windows/System32/hello_win.exe";
         const char *win_argv[3] = { win_path, "--hybrid", NULL };
         syscall3(59, (long)(uintptr_t)win_path, (long)(uintptr_t)win_argv, 0);
         sys_exit_group(99);
@@ -281,7 +281,7 @@ static int run_c_tests(void) {
     if ((dir_mode & 0170000) != 0040000) { /* S_IFDIR */
         return 41;
     }
-    if (syscall3(21, (long)(uintptr_t)"/boot/limine/limine.conf", 0, 0) != 0) {
+    if (syscall3(21, (long)(uintptr_t)"/etc/os-release", 0, 0) != 0) {
         return 42;
     }
     if (syscall3(21, (long)(uintptr_t)"/boot/does_not_exist.xyz", 0, 0) >= 0) {

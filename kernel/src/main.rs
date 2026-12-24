@@ -453,16 +453,16 @@ pub extern "C" fn _start() -> ! {
     // Load Linux ELF64, Windows PE32+, and macOS Mach-O 64-bit executables directly
     // from VirtIO-blk FAT32 disk and execute all five concurrently on the neutral scheduler.
     let disk_binaries = [
-        "/boot/hello.elf",
-        "/boot/c_app.elf",
-        "/boot/hello_win.exe",
-        "/boot/win32_app.exe",
-        "/boot/hello_mac.macho",
+        "/bin/hello.elf",
+        "/bin/c_app.elf",
+        "/c/Windows/System32/hello_win.exe",
+        "/c/Windows/System32/win32_app.exe",
+        "/bin/hello_mac.macho",
     ];
     let switches_before = task::context_switch_count();
     let mut spawned: Vec<(task::ProcessId, &str)> = Vec::new();
     for path in disk_binaries {
-        let image_bytes = match fs::fat32::read_file(path) {
+        let image_bytes = match fs::read_all(path) {
             Ok(bytes) => bytes,
             Err(err) => {
                 serial_println!("[TEST:exec] FAIL reading {} from disk: {:?}", path, err);
@@ -564,10 +564,10 @@ pub extern "C" fn _start() -> ! {
     }
     serial_println!("[TEST:reclaim] PASS (reaped_frames={})", total_reaped_frames);
 
-    // Run hybrid shell (`roket-sh.elf --test`) from VirtIO-blk FAT32 disk.
-    match fs::fat32::read_file("/boot/roket-sh.elf") {
+    // Run hybrid shell (`/bin/roket-sh.elf --test`) from VirtIO-blk FAT32 disk.
+    match fs::read_all("/bin/roket-sh.elf") {
         Ok(sh_bytes) => {
-            match spawn_user_binary_module(&sh_bytes, &["/boot/roket-sh.elf", "--test"]) {
+            match spawn_user_binary_module(&sh_bytes, &["/bin/roket-sh.elf", "--test"]) {
                 Ok(sh_pid) => {
                     task::set_preemption(true);
                     arch::x86_64::enable_interrupts();
@@ -584,7 +584,7 @@ pub extern "C" fn _start() -> ! {
                     match sh_res {
                         Some((0, freed)) => {
                             serial_println!(
-                                "[TEST:shell-exec] PASS /boot/roket-sh.elf (pid={}, exit=0, freed_frames={})",
+                                "[TEST:shell-exec] PASS /bin/roket-sh.elf (pid={}, exit=0, freed_frames={})",
                                 sh_pid.0,
                                 freed
                             );
@@ -614,10 +614,10 @@ pub extern "C" fn _start() -> ! {
     qemu::exit(qemu::QemuExitCode::Success);
 
     // If `isa-debug-exit` is not attached (--gui or --interactive mode), switch the
-    // VirtIO-gpu scanout into the interactive text console and launch `/boot/roket-sh.elf`.
+    // VirtIO-gpu scanout into the interactive text console and launch `/bin/roket-sh.elf`.
     drivers::fb_console::init();
-    if let Ok(sh_bytes) = fs::fat32::read_file("/boot/roket-sh.elf") {
-        if let Ok(sh_pid) = spawn_user_binary_module(&sh_bytes, &["/boot/roket-sh.elf"]) {
+    if let Ok(sh_bytes) = fs::read_all("/bin/roket-sh.elf") {
+        if let Ok(sh_pid) = spawn_user_binary_module(&sh_bytes, &["/bin/roket-sh.elf"]) {
             task::set_preemption(true);
             arch::x86_64::enable_interrupts();
             loop {
@@ -2397,7 +2397,7 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
                 }
             }
             let (launch_ip, interp_base) = if let Some(interp_path) = parsed.interp_path {
-                let interp_bytes = fs::fat32::read_file(interp_path)
+                let interp_bytes = fs::read_all(interp_path)
                     .map_err(|_| "read PT_INTERP dynamic linker failed")?;
                 let ibase: u64 = 0x0000_7FFF_B000_0000;
                 let iparsed = roket_linux::parse_binary_at(&interp_bytes, ibase)
@@ -2454,7 +2454,11 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
                     entry_ip: parsed.entry_ip,
                 },
                 &argv_bytes,
-                &[b"PATH=/boot"],
+                &[
+                    b"PATH=/bin:/c/Windows/System32",
+                    b"HOME=/home/roket",
+                    b"LD_LIBRARY_PATH=/lib:/usr/lib",
+                ],
             )
             .map_err(|_| "build_initial_stack failed")?;
 
@@ -2518,18 +2522,30 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
                     {
                         return Ok((base, exp));
                     }
-                    let mut sys32_path = String::from("/c/Windows/System32/");
-                    sys32_path.push_str(dll_name);
-                    let mut boot_path = String::from("/boot/");
-                    boot_path.push_str(dll_name);
-                    let (dll_bytes, resolved_dll_path) = match fs::read_all(&sys32_path) {
-                        Ok(b) => (b, sys32_path),
-                        Err(_) => (
-                            fs::read_all(&boot_path)
-                                .map_err(|_| roket_windows::HostError::NotSupported)?,
-                            boot_path,
-                        ),
-                    };
+                    let exe_dir = argv
+                        .first()
+                        .and_then(|a| a.rfind('/').filter(|&idx| idx > 0).map(|idx| &a[..idx]));
+                    let mut candidates: Vec<String> = Vec::with_capacity(4);
+                    if let Some(dir) = exe_dir {
+                        let mut p = String::from(dir);
+                        p.push('/');
+                        p.push_str(dll_name);
+                        candidates.push(p);
+                    }
+                    for prefix in ["/c/Windows/System32/", "/c/Windows/", "/boot/"] {
+                        let mut p = String::from(prefix);
+                        p.push_str(dll_name);
+                        candidates.push(p);
+                    }
+                    let mut found_dll = None;
+                    for cand in candidates {
+                        if let Ok(b) = fs::read_all(&cand) {
+                            found_dll = Some((b, cand));
+                            break;
+                        }
+                    }
+                    let (dll_bytes, resolved_dll_path) =
+                        found_dll.ok_or(roket_windows::HostError::NotSupported)?;
                     let dll_base =
                         0x0000_0003_0000_0000u64 + (loaded_dlls.len() as u64) * 0x1000_0000;
                     let dll_parsed =
@@ -2633,9 +2649,35 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
             if parsed.dylib_count > 0 {
                 let mut loaded_dylibs: Vec<Vec<u8>> = Vec::with_capacity(parsed.dylib_count);
                 let mut dylib_biases: Vec<u64> = Vec::with_capacity(parsed.dylib_count);
+                let exe_dir = argv
+                    .first()
+                    .and_then(|a| a.rfind('/').filter(|&idx| idx > 0).map(|idx| &a[..idx]));
                 for (slot, dpath) in parsed.iter_dylibs().enumerate() {
-                    let dbytes = fs::fat32::read_file(dpath)
-                        .map_err(|_| "read Mach-O LC_LOAD_DYLIB failed")?;
+                    let basename = dpath.rsplit('/').next().unwrap_or(dpath);
+                    let mut candidates: Vec<String> = Vec::with_capacity(5);
+                    if dpath.starts_with('/') {
+                        candidates.push(String::from(dpath));
+                    }
+                    if let Some(dir) = exe_dir {
+                        let mut p = String::from(dir);
+                        p.push('/');
+                        p.push_str(basename);
+                        candidates.push(p);
+                    }
+                    for prefix in ["/usr/lib/", "/lib/", "/boot/"] {
+                        let mut p = String::from(prefix);
+                        p.push_str(basename);
+                        candidates.push(p);
+                    }
+                    let mut found_dylib = None;
+                    for cand in candidates {
+                        if let Ok(b) = fs::read_all(&cand) {
+                            found_dylib = Some((b, cand));
+                            break;
+                        }
+                    }
+                    let (dbytes, resolved_dpath) =
+                        found_dylib.ok_or("read Mach-O LC_LOAD_DYLIB failed")?;
                     let dbias = 0x0001_2000_0000u64 + (slot as u64) * 0x1000_0000;
                     let dparsed = roket_macos::parse_dylib(&dbytes, dbias)
                         .map_err(|_| "parse Mach-O MH_DYLIB failed")?;
@@ -2651,7 +2693,7 @@ fn load_binary_image(image: &[u8], argv: &[&str]) -> Result<LoadedBinary, &'stat
                     }
                     serial_println!(
                         "[BOOT] Mach-O MH_DYLIB loaded: {} (segments={})",
-                        dpath,
+                        resolved_dpath,
                         dparsed.segment_count
                     );
                     loaded_dylibs.push(dbytes);

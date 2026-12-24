@@ -527,6 +527,32 @@ static int cmd_echo(int argc, char **argv) {
     return 0;
 }
 
+static int resolve_in_path(const char *cmd, char *out, size_t cap) {
+    const char *dirs[3] = { "/bin/", "/c/Windows/System32/", "/boot/" };
+    const char *exts[4] = { "", ".elf", ".exe", ".macho" };
+    int has_dot = 0;
+    for (size_t i = 0; cmd[i]; i++) {
+        if (cmd[i] == '.') {
+            has_dot = 1;
+            break;
+        }
+    }
+    int max_ext = has_dot ? 1 : 4;
+    for (int d = 0; d < 3; d++) {
+        for (int e = 0; e < max_ext; e++) {
+            size_t p = 0;
+            for (size_t i = 0; dirs[d][i] && p + 1 < cap; i++) out[p++] = dirs[d][i];
+            for (size_t i = 0; cmd[i] && p + 1 < cap; i++) out[p++] = cmd[i];
+            for (size_t i = 0; exts[e][i] && p + 1 < cap; i++) out[p++] = exts[e][i];
+            out[p] = '\0';
+            if (syscall3(21, (long)(uintptr_t)out, 0, 0) == 0) {
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
 static int cmd_exec(char **argv) {
     char path[128];
     normalize_path(argv[0], path, sizeof(path));
@@ -674,20 +700,15 @@ static int run_line(char *line) {
         return 0;
     }
     if (s_ieq(argv[0], "exit") || s_ieq(argv[0], "quit")) sys_exit(0);
-    if (argv[0][0] == '/' || argv[0][0] == '\\') return cmd_exec(argv);
+    if (argv[0][0] == '/' || argv[0][0] == '\\' || (argv[0][0] == '.' && argv[0][1] == '/')) {
+        return cmd_exec(argv);
+    }
 
-    // Allow launching binaries in /boot/ by bare filename (e.g. `win32_app.exe`, `hello.elf`, `hello_mac.macho`).
-    size_t cmd_len = s_len(argv[0]);
-    if ((cmd_len > 4 && (s_ieq(argv[0] + cmd_len - 4, ".exe") || s_ieq(argv[0] + cmd_len - 4, ".elf")))
-        || (cmd_len > 6 && s_ieq(argv[0] + cmd_len - 6, ".macho"))) {
-        char full[128];
-        const char *prefix = "/boot/";
-        size_t j = 0;
-        for (size_t i = 0; prefix[i]; i++) full[j++] = prefix[i];
-        for (size_t i = 0; argv[0][i] && j + 1 < sizeof(full); i++) full[j++] = argv[0][i];
-        full[j] = '\0';
+    // Search hybrid PATH (/bin, /c/Windows/System32, /boot) with optional .elf/.exe/.macho extension.
+    char resolved[128];
+    if (resolve_in_path(argv[0], resolved, sizeof(resolved)) == 0) {
         char *orig = argv[0];
-        argv[0] = full;
+        argv[0] = resolved;
         int rc = cmd_exec(argv);
         argv[0] = orig;
         return rc;
@@ -720,21 +741,22 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         char l14[] = "del COPY.TXT";
         char l15[] = "cd ..";
         char l16[] = "rmdir ROKETDIR";
-        char l17[] = "/boot/win32_app.exe";
-        char l18[] = "/boot/fb_demo.elf";
-        char l19[] = "/boot/win_gfx.exe";
+        char l17[] = "win32_app.exe";
+        char l18[] = "fb_demo";
+        char l19[] = "win_gfx";
         char l20[] = "ping 10.0.2.2";
-        char l21[] = "/boot/win_net.exe";
-        char l22[] = "/boot/mac_app.macho";
+        char l21[] = "win_net.exe";
+        char l22[] = "mac_app";
         char l23[] = "http 10.0.2.100 /";
-        char l24[] = "/boot/dyn_app.elf";
-        char l25[] = "/boot/net_opts.elf";
+        char l24[] = "dyn_app";
+        char l25[] = "net_opts";
         char l26[] = "ls /dev";
-        char l27[] = "cd /c/Temp";
-        char l28[] = "cat WIN32.TXT";
-        char l29[] = "cd \"/c/Program Files/RoketDemo\"";
-        char l30[] = "cat config.json";
-        char l31[] = "cd /boot";
+        char l27[] = "cat /etc/os-release";
+        char l28[] = "cd /c/Temp";
+        char l29[] = "cat WIN32.TXT";
+        char l30[] = "cd \"/c/Program Files/RoketDemo\"";
+        char l31[] = "cat config.json";
+        char l32[] = "cd /home/roket";
         if (run_line(l1) != 0) sys_exit(1);
         if (run_line(l2) != 0) sys_exit(2);
         if (run_line(l3) != 0) sys_exit(3);
@@ -766,12 +788,14 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l29) != 0) sys_exit(29);
         if (run_line(l30) != 0) sys_exit(30);
         if (run_line(l31) != 0) sys_exit(31);
-        puts_raw("[TEST:roket-sh] PASS (uname+cd+ls+dir+type+hybrid-vfs-c+lfn+rename+truncate+devfs+gfx+ping+tcp-http+ws2+mac-c+dyn-so+net-opts+exec-win32)\n");
+        if (run_line(l32) != 0) sys_exit(32);
+        puts_raw("[TEST:roket-sh] PASS (fhs+path+pathext+hybrid-vfs-c+lfn+rename+truncate+devfs+gfx+ping+tcp-http+ws2+mac-c+dyn-so+net-opts+exec-win32)\n");
         sys_exit(0);
     }
 
+    (void)syscall3(80, (long)(uintptr_t)"/home/roket", 0, 0);
     puts_raw("Welcome to roket hybrid shell (Linux ELF64 + Windows PE32+ + macOS Mach-O)\n");
-    puts_raw("Try: cd /boot, ls, dir, cd limine, cat limine.conf, cd .., help\n\n");
+    puts_raw("Try: ls /, ls /bin, dir /c/Windows/System32, cat /etc/os-release, fb_demo, win_gfx, help\n\n");
     char line[128];
     char cwd[128];
     for (;;) {

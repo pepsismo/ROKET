@@ -79,7 +79,7 @@ gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,norelro -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/linux/ld_roket.c" -o "$USER_LD_ROKET_SO"
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
-    -Wl,--build-id=none -Wl,--dynamic-linker=/boot/ld-roket.so -Wl,-z,norelro -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+    -Wl,--build-id=none -Wl,--dynamic-linker=/lib/ld-roket.so -Wl,-z,norelro -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/linux/dyn_app.c" -L"$USER_LINUX_DIR" -lroket -o "$USER_DYN_APP_ELF"
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
@@ -122,12 +122,12 @@ python3 "$ROOT_DIR/userland/tests/macos/pack_macho.py" "$USER_LINUX_DIR/hello_ma
 gcc -O2 -nostdlib -fno-builtin -fPIC -fno-plt -fno-stack-protector \
     -Wl,--build-id=none -Wl,-z,separate-code -Wl,-T,"$ROOT_DIR/userland/tests/macos/dylib.ld" -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/macos/libroket_mac.c" -o "$USER_LINUX_DIR/libroket_mac.elf"
-python3 "$ROOT_DIR/userland/tests/macos/elf_to_macho.py" --dylib /boot/libroket.dylib \
+python3 "$ROOT_DIR/userland/tests/macos/elf_to_macho.py" --dylib /usr/lib/libroket.dylib \
     "$USER_LINUX_DIR/libroket_mac.elf" "$USER_MAC_DYLIB"
 gcc -O2 -nostdlib -fno-builtin -fPIC -fno-plt -fno-stack-protector \
     -Wl,--build-id=none -Wl,-z,separate-code -Wl,-T,"$ROOT_DIR/userland/tests/macos/mac_app.ld" -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/macos/mac_app.c" -o "$USER_LINUX_DIR/mac_app.elf"
-python3 "$ROOT_DIR/userland/tests/macos/elf_to_macho.py" --load-dylib /boot/libroket.dylib \
+python3 "$ROOT_DIR/userland/tests/macos/elf_to_macho.py" --load-dylib /usr/lib/libroket.dylib \
     "$USER_LINUX_DIR/mac_app.elf" "$USER_MAC_C_BIN"
 
 mkdir -p "$BUILD_DIR"
@@ -156,6 +156,33 @@ mount=/c
 os=roket-hybrid
 EOF
 
+OS_RELEASE="$BUILD_DIR/os-release"
+cat > "$OS_RELEASE" <<'EOF'
+NAME="roket OS"
+ID=roket
+VERSION_ID="0.1.0"
+PRETTY_NAME="roket Hybrid OS 0.1.0 (Linux ELF64 + Windows PE32+ + macOS Mach-O)"
+EOF
+
+ETC_HOSTNAME="$BUILD_DIR/hostname"
+echo "roket" > "$ETC_HOSTNAME"
+
+ETC_RESOLV="$BUILD_DIR/resolv.conf"
+echo "nameserver 10.0.2.3" > "$ETC_RESOLV"
+
+ETC_PASSWD="$BUILD_DIR/passwd"
+cat > "$ETC_PASSWD" <<'EOF'
+root:x:0:0:root:/root:/bin/roket-sh.elf
+roket:x:1000:1000:roket:/home/roket:/bin/roket-sh.elf
+EOF
+
+HOME_README="$BUILD_DIR/README.txt"
+cat > "$HOME_README" <<'EOF'
+Welcome to roket Hybrid OS!
+- Unix root: /bin, /lib, /usr/lib, /etc, /dev, /tmp, /home/roket
+- Windows C: volume mounted at /c (C:\Windows\System32, C:\Program Files, C:\Temp)
+EOF
+
 # 1. Imagen UEFI FAT32 (usa dosfstools + mtools; no requiere root ni xorriso)
 UEFI_IMG="$BUILD_DIR/roket-uefi.img"
 echo "[BUILD] Generando imagen UEFI FAT32 en $UEFI_IMG..."
@@ -163,28 +190,41 @@ rm -f "$UEFI_IMG"
 dd if=/dev/zero of="$UEFI_IMG" bs=1M count=64 status=none
 mkfs.fat -F 32 -n ROKET "$UEFI_IMG" >/dev/null
 mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
+    ::/bin ::/lib ::/usr ::/usr/lib ::/etc ::/home ::/home/roket \
     ::/c ::/c/Windows ::/c/Windows/System32 "::/c/Program Files" ::/c/Users ::/c/Users/roket ::/c/Temp
+
+# /boot: exclusivamente bootloader y kernel
 mcopy -i "$UEFI_IMG" "$LIMINE_DIR/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$UEFI_IMG" "$LIMINE_CONF" ::/boot/limine/limine.conf
+mcopy -i "$UEFI_IMG" "$KERNEL_ELF" ::/boot/roket-kernel
+
+# /etc y /home/roket
+mcopy -i "$UEFI_IMG" "$OS_RELEASE" ::/etc/os-release
+mcopy -i "$UEFI_IMG" "$ETC_HOSTNAME" ::/etc/hostname
+mcopy -i "$UEFI_IMG" "$ETC_RESOLV" ::/etc/resolv.conf
+mcopy -i "$UEFI_IMG" "$ETC_PASSWD" ::/etc/passwd
+mcopy -i "$UEFI_IMG" "$HOME_README" ::/home/roket/README.txt
+
+# /bin, /lib y /usr/lib (Unix: Linux ELF64 + macOS Mach-O)
+mcopy -i "$UEFI_IMG" "$USER_HELLO_ELF" ::/bin/hello.elf
+mcopy -i "$UEFI_IMG" "$USER_C_APP_ELF" ::/bin/c_app.elf
+mcopy -i "$UEFI_IMG" "$USER_SH_ELF" ::/bin/roket-sh.elf
+mcopy -i "$UEFI_IMG" "$USER_FB_DEMO_ELF" ::/bin/fb_demo.elf
+mcopy -i "$UEFI_IMG" "$USER_DYN_APP_ELF" ::/bin/dyn_app.elf
+mcopy -i "$UEFI_IMG" "$USER_NET_OPTS_ELF" ::/bin/net_opts.elf
+mcopy -i "$UEFI_IMG" "$USER_MAC_BIN" ::/bin/hello_mac.macho
+mcopy -i "$UEFI_IMG" "$USER_MAC_C_BIN" ::/bin/mac_app.macho
+mcopy -i "$UEFI_IMG" "$USER_LD_ROKET_SO" ::/lib/ld-roket.so
+mcopy -i "$UEFI_IMG" "$USER_LIBROKET_SO" ::/lib/libroket.so
+mcopy -i "$UEFI_IMG" "$USER_MAC_DYLIB" ::/usr/lib/libroket.dylib
+
+# /c (Volumen C:\ de Windows PE32+)
 mcopy -i "$UEFI_IMG" "$SYSTEM_INI" ::/c/Windows/system.ini
 mcopy -i "$UEFI_IMG" "$USER_ROKET_EXT_DLL" ::/c/Windows/System32/roket_ext.dll
-mcopy -i "$UEFI_IMG" "$KERNEL_ELF" ::/boot/roket-kernel
-mcopy -i "$UEFI_IMG" "$USER_HELLO_ELF" ::/boot/hello.elf
-mcopy -i "$UEFI_IMG" "$USER_C_APP_ELF" ::/boot/c_app.elf
-mcopy -i "$UEFI_IMG" "$USER_SH_ELF" ::/boot/roket-sh.elf
-mcopy -i "$UEFI_IMG" "$USER_FB_DEMO_ELF" ::/boot/fb_demo.elf
-mcopy -i "$UEFI_IMG" "$USER_LIBROKET_SO" ::/boot/libroket.so
-mcopy -i "$UEFI_IMG" "$USER_LD_ROKET_SO" ::/boot/ld-roket.so
-mcopy -i "$UEFI_IMG" "$USER_DYN_APP_ELF" ::/boot/dyn_app.elf
-mcopy -i "$UEFI_IMG" "$USER_NET_OPTS_ELF" ::/boot/net_opts.elf
-mcopy -i "$UEFI_IMG" "$USER_WIN_EXE" ::/boot/hello_win.exe
-mcopy -i "$UEFI_IMG" "$USER_WIN32_EXE" ::/boot/win32_app.exe
-mcopy -i "$UEFI_IMG" "$USER_ROKET_EXT_DLL" ::/boot/roket_ext.dll
-mcopy -i "$UEFI_IMG" "$USER_WIN_GFX_EXE" ::/boot/win_gfx.exe
-mcopy -i "$UEFI_IMG" "$USER_WIN_NET_EXE" ::/boot/win_net.exe
-mcopy -i "$UEFI_IMG" "$USER_MAC_BIN" ::/boot/hello_mac.macho
-mcopy -i "$UEFI_IMG" "$USER_MAC_DYLIB" ::/boot/libroket.dylib
-mcopy -i "$UEFI_IMG" "$USER_MAC_C_BIN" ::/boot/mac_app.macho
+mcopy -i "$UEFI_IMG" "$USER_WIN_EXE" ::/c/Windows/System32/hello_win.exe
+mcopy -i "$UEFI_IMG" "$USER_WIN32_EXE" ::/c/Windows/System32/win32_app.exe
+mcopy -i "$UEFI_IMG" "$USER_WIN_GFX_EXE" ::/c/Windows/System32/win_gfx.exe
+mcopy -i "$UEFI_IMG" "$USER_WIN_NET_EXE" ::/c/Windows/System32/win_net.exe
 
 # 2. Imagen ISO híbrida UEFI+BIOS (si xorriso está disponible o se pidió explícitamente)
 if [[ "$BUILD_ISO" != "no" ]]; then
@@ -194,34 +234,42 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         echo "[BUILD] Generando ISO híbrida en $ISO_OUT..."
         rm -rf "$ISO_ROOT" "$ISO_OUT"
         mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT" \
+            "$ISO_ROOT/bin" "$ISO_ROOT/lib" "$ISO_ROOT/usr/lib" \
+            "$ISO_ROOT/etc" "$ISO_ROOT/home/roket" \
             "$ISO_ROOT/c/Windows/System32" "$ISO_ROOT/c/Program Files" \
             "$ISO_ROOT/c/Users/roket" "$ISO_ROOT/c/Temp"
 
         cp "$KERNEL_ELF" "$ISO_ROOT/boot/roket-kernel"
-        cp "$SYSTEM_INI" "$ISO_ROOT/c/Windows/system.ini"
-        cp "$USER_ROKET_EXT_DLL" "$ISO_ROOT/c/Windows/System32/roket_ext.dll"
-        # Mismos binarios de usuario que la imagen UEFI FAT32.
-        cp "$USER_HELLO_ELF" "$ISO_ROOT/boot/hello.elf"
-        cp "$USER_C_APP_ELF" "$ISO_ROOT/boot/c_app.elf"
-        cp "$USER_SH_ELF" "$ISO_ROOT/boot/roket-sh.elf"
-        cp "$USER_FB_DEMO_ELF" "$ISO_ROOT/boot/fb_demo.elf"
-        cp "$USER_LIBROKET_SO" "$ISO_ROOT/boot/libroket.so"
-        cp "$USER_LD_ROKET_SO" "$ISO_ROOT/boot/ld-roket.so"
-        cp "$USER_DYN_APP_ELF" "$ISO_ROOT/boot/dyn_app.elf"
-        cp "$USER_NET_OPTS_ELF" "$ISO_ROOT/boot/net_opts.elf"
-        cp "$USER_WIN_EXE" "$ISO_ROOT/boot/hello_win.exe"
-        cp "$USER_WIN32_EXE" "$ISO_ROOT/boot/win32_app.exe"
-        cp "$USER_ROKET_EXT_DLL" "$ISO_ROOT/boot/roket_ext.dll"
-        cp "$USER_WIN_GFX_EXE" "$ISO_ROOT/boot/win_gfx.exe"
-        cp "$USER_WIN_NET_EXE" "$ISO_ROOT/boot/win_net.exe"
-        cp "$USER_MAC_BIN" "$ISO_ROOT/boot/hello_mac.macho"
-        cp "$USER_MAC_DYLIB" "$ISO_ROOT/boot/libroket.dylib"
-        cp "$USER_MAC_C_BIN" "$ISO_ROOT/boot/mac_app.macho"
         cp "$LIMINE_CONF" "$ISO_ROOT/boot/limine/limine.conf"
         cp "$LIMINE_DIR/limine-bios.sys" "$ISO_ROOT/boot/limine/"
         cp "$LIMINE_DIR/limine-bios-cd.bin" "$ISO_ROOT/boot/limine/"
         cp "$LIMINE_DIR/limine-uefi-cd.bin" "$ISO_ROOT/boot/limine/"
         cp "$LIMINE_DIR/BOOTX64.EFI" "$ISO_ROOT/EFI/BOOT/"
+
+        cp "$OS_RELEASE" "$ISO_ROOT/etc/os-release"
+        cp "$ETC_HOSTNAME" "$ISO_ROOT/etc/hostname"
+        cp "$ETC_RESOLV" "$ISO_ROOT/etc/resolv.conf"
+        cp "$ETC_PASSWD" "$ISO_ROOT/etc/passwd"
+        cp "$HOME_README" "$ISO_ROOT/home/roket/README.txt"
+
+        cp "$USER_HELLO_ELF" "$ISO_ROOT/bin/hello.elf"
+        cp "$USER_C_APP_ELF" "$ISO_ROOT/bin/c_app.elf"
+        cp "$USER_SH_ELF" "$ISO_ROOT/bin/roket-sh.elf"
+        cp "$USER_FB_DEMO_ELF" "$ISO_ROOT/bin/fb_demo.elf"
+        cp "$USER_DYN_APP_ELF" "$ISO_ROOT/bin/dyn_app.elf"
+        cp "$USER_NET_OPTS_ELF" "$ISO_ROOT/bin/net_opts.elf"
+        cp "$USER_MAC_BIN" "$ISO_ROOT/bin/hello_mac.macho"
+        cp "$USER_MAC_C_BIN" "$ISO_ROOT/bin/mac_app.macho"
+        cp "$USER_LD_ROKET_SO" "$ISO_ROOT/lib/ld-roket.so"
+        cp "$USER_LIBROKET_SO" "$ISO_ROOT/lib/libroket.so"
+        cp "$USER_MAC_DYLIB" "$ISO_ROOT/usr/lib/libroket.dylib"
+
+        cp "$SYSTEM_INI" "$ISO_ROOT/c/Windows/system.ini"
+        cp "$USER_ROKET_EXT_DLL" "$ISO_ROOT/c/Windows/System32/roket_ext.dll"
+        cp "$USER_WIN_EXE" "$ISO_ROOT/c/Windows/System32/hello_win.exe"
+        cp "$USER_WIN32_EXE" "$ISO_ROOT/c/Windows/System32/win32_app.exe"
+        cp "$USER_WIN_GFX_EXE" "$ISO_ROOT/c/Windows/System32/win_gfx.exe"
+        cp "$USER_WIN_NET_EXE" "$ISO_ROOT/c/Windows/System32/win_net.exe"
 
         xorriso -as mkisofs -R -r -J \
             -b boot/limine/limine-bios-cd.bin \

@@ -97,8 +97,8 @@ __attribute__((used)) static void mac_c_main(void) {
     darwin_ret_t fk = bsd_call4(2, 0, 0, 0, 0);
     if (fk.err) bsd_exit(10);
     if (fk.rdx == 1) {
-        /* Child process: launch a Linux ELF64 binary from a macOS Mach-O process! */
-        const char *child_path = "/boot/hello.elf";
+        /* Child process: launch /bin/hello.elf (Linux ELF64) from a macOS Mach-O process! */
+        const char *child_path = "/bin/hello.elf";
         const char *child_argv[2] = { child_path, NULL };
         bsd_call4(59, (uint64_t)(uintptr_t)child_path, (uint64_t)(uintptr_t)child_argv, 0, 0);
         bsd_exit(99);
