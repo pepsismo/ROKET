@@ -928,6 +928,7 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         while (pos + 1 < sizeof(line)) {
             char ch = 0;
             long n = syscall3(0, 0, (long)(uintptr_t)&ch, 1);
+            if (n == -11) continue; /* EAGAIN: transient, keep reading */
             if (n <= 0) break;
             if (ch == '\n' || ch == '\r') break;
             if (ch == '\b' || ch == 127) {

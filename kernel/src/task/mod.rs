@@ -564,7 +564,11 @@ pub fn exec_replace_current(
         (proc_arc, old, t.arch.kernel_stack_top)
     };
 
-    proc_arc.objects.lock_irqsave().close_cloexec();
+    {
+        let mut objects = proc_arc.objects.lock_irqsave();
+        objects.clear_status_on_exec();
+        objects.close_cloexec();
+    }
 
     let clean_fpu = FxSaveArea::new_clean();
     syscall::set_active_personality(personality.0);

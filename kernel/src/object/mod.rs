@@ -944,6 +944,24 @@ impl ObjectTable {
         }
     }
 
+    /// Clears inherited open-file status flags (`NONBLOCK`/`APPEND`) on all
+    /// surviving descriptors during `exec_replace_current`.
+    ///
+    /// POSIX: `fork` shares one open file description (here: the per-entry
+    /// `Arc<AtomicU32>`), so e.g. a full-screen editor that sets O_NONBLOCK
+    /// on stdin would leak that flag to its parent shell — whose blocking
+    /// reads then spin returning EAGAIN. Linux keeps file status flags
+    /// across exec, but a fresh exec'd image should start from a clean
+    /// slate for inherited handles: clear the bits on the *shared* atomic
+    /// so a still-running parent also drops the leak.
+    pub fn clear_status_on_exec(&mut self) {
+        for slot in self.entries.iter_mut() {
+            if let Some(entry) = slot.as_ref() {
+                entry.status.store(0, Ordering::Release);
+            }
+        }
+    }
+
     /// Closes a handle if it carries `Rights::CLOSE`.
     pub fn close(&mut self, handle: HandleId) -> Result<(), KernelError> {
         let slot = self
