@@ -88,8 +88,22 @@ try:
     spam = buf.count(b"roket:/home/roket>")
     assert spam < 20, f"prompt spam regression: {spam} prompts printed"
     sendkey("ctrl-q", 3)
-    drain(5)
-    open("/tmp/roket-ps2.log","wb").write(buf); print("after ctrl-q bytes:", len(buf), flush=True)
+    drain(3)
+    # Verify shell recovered cooked + blocking stdin AFTER Edit exits (no prompt spam,
+    # and typing `uname <enter>` echoes and executes cleanly).
+    prompts_before = buf.count(b"roket:/home/roket>")
+    drain(2)
+    prompts_after_idle = buf.count(b"roket:/home/roket>")
+    assert prompts_after_idle - prompts_before <= 1, (
+        f"post-Edit prompt spam regression: {prompts_before} -> {prompts_after_idle}"
+    )
+    for k in ["u", "n", "a", "m", "e"]:
+        sendkey(k, 0.2)
+    sendkey("ret", 2)
+    drain(2)
+    open("/tmp/roket-ps2.log","wb").write(buf); print("after ctrl-q+uname bytes:", len(buf), flush=True)
+    tail = buf[-512:]
+    assert b"6.6.0-roket" in tail, f"shell did not execute command after exiting Edit: {tail!r}"
 finally:
     if proc.poll() is None:
         proc.terminate()

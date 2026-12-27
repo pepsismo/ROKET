@@ -33,11 +33,15 @@ impl VmaPerms {
         if self.contains(Self::WRITE) && self.contains(Self::EXEC) {
             return Err(KernelError::PermissionDenied);
         }
+        let accessible =
+            self.contains(Self::READ) || self.contains(Self::WRITE) || self.contains(Self::EXEC);
         let mut flags = PageFlags::PRESENT;
         if self.contains(Self::WRITE) {
             flags = flags | PageFlags::WRITABLE;
         }
-        if self.contains(Self::USER) {
+        // Only grant CPL3 access when at least one of R/W/X is enabled so
+        // `PROT_NONE` pages fault in Ring 3 instead of remaining readable.
+        if self.contains(Self::USER) && accessible {
             flags = flags | PageFlags::USER;
         }
         if !self.contains(Self::EXEC) {
@@ -220,51 +224,111 @@ impl AddressSpace {
         Ok(start)
     }
 
-    /// Commits physical backing for `[start, start+len)` inside a Reserved
-    /// VMA by allocating zeroed frames and mapping them into the active page
-    /// tables (lazy commit: ranges never committed never consume frames).
-    /// Re-committing an already mapped page is a no-op. On failure the pages
-    /// mapped by this call are rolled back.
+    /// Splits any VMA containing `addr` strictly in its interior `(v.start, v.end)`
+    /// into `[v.start, addr)` and `[addr, v.end)` with identical metadata.
+    fn split_at(&mut self, addr: VirtAddr) {
+        let a = addr.as_u64();
+        if let Some(idx) = self
+            .vmas
+            .iter()
+            .position(|v| v.start.as_u64() < a && a < v.end.as_u64())
+        {
+            let orig = self.vmas[idx];
+            self.vmas[idx].end = addr;
+            let tail = Vma {
+                start: addr,
+                end: orig.end,
+                perms: orig.perms,
+                backing: orig.backing,
+                state: orig.state,
+            };
+            self.vmas.insert(idx + 1, tail);
+        }
+    }
+
+    /// Verifies that `[start, end)` is completely covered by contiguous VMAs in `self.vmas`,
+    /// returning the `[first_idx..last_idx_exclusive)` range after splitting at boundaries.
+    fn isolate_subrange(&mut self, start: VirtAddr, end: VirtAddr) -> Result<(usize, usize), KernelError> {
+        let s = start.as_u64();
+        let e = end.as_u64();
+        if s >= e {
+            return Err(KernelError::InvalidArgument);
+        }
+        // Check contiguous coverage before mutating VMA list.
+        let mut cursor = s;
+        for v in &self.vmas {
+            if v.end.as_u64() <= cursor {
+                continue;
+            }
+            if v.start.as_u64() > cursor {
+                return Err(KernelError::NotFound);
+            }
+            cursor = v.end.as_u64().min(e);
+            if cursor == e {
+                break;
+            }
+        }
+        if cursor < e {
+            return Err(KernelError::NotFound);
+        }
+
+        self.split_at(start);
+        self.split_at(end);
+
+        let first = self
+            .vmas
+            .iter()
+            .position(|v| v.start.as_u64() == s)
+            .ok_or(KernelError::NotFound)?;
+        let last = self
+            .vmas
+            .iter()
+            .position(|v| v.end.as_u64() == e)
+            .ok_or(KernelError::NotFound)?
+            + 1;
+        Ok((first, last))
+    }
+
+    /// Commits physical backing for `[start, start+len)` inside one or more
+    /// `Reserved` (or already `Committed`) VMAs, splitting VMA boundaries so
+    /// untouched tail regions remain `Reserved`.
     pub fn commit(&mut self, start: VirtAddr, len: usize) -> Result<(), KernelError> {
         if len == 0 || (len % PAGE_SIZE) != 0 || !start.is_page_aligned() {
             return Err(KernelError::InvalidArgument);
         }
+        let end_u64 = start
+            .as_u64()
+            .checked_add(len as u64)
+            .ok_or(KernelError::BadAddress)?;
+        let (first, last) = self.isolate_subrange(start, VirtAddr(end_u64))?;
 
-        let idx = self
-            .vmas
-            .iter()
-            .position(|v| {
-                v.start.as_u64() <= start.as_u64()
-                    && start.as_u64() + len as u64 <= v.end.as_u64()
-            })
-            .ok_or(KernelError::NotFound)?;
-
-        let flags = self.vmas[idx].perms.to_page_flags()?;
-        let page_count = len / PAGE_SIZE;
-        let mut mapped: alloc::vec::Vec<VirtAddr> = alloc::vec::Vec::new();
-
-        for i in 0..page_count {
-            let vaddr = VirtAddr(start.as_u64() + (i * PAGE_SIZE) as u64);
-            let phys = match frame::alloc_zeroed_frame() {
-                Ok(p) => p,
-                Err(err) => {
-                    for rollback_v in mapped.drain(..) {
-                        if let Ok(prev_p) = paging::unmap_page(rollback_v) {
-                            let _ = frame::dealloc_frame(prev_p);
-                        }
-                    }
-                    return Err(err.into());
+        let mut mapped: Vec<VirtAddr> = Vec::new();
+        for idx in first..last {
+            let flags = self.vmas[idx].perms.to_page_flags()?;
+            if self.vmas[idx].state == VmaState::Committed {
+                continue;
+            }
+            let seg_start = self.vmas[idx].start.as_u64();
+            let seg_pages = self.vmas[idx].len() / PAGE_SIZE;
+            for i in 0..seg_pages {
+                let vaddr = VirtAddr(seg_start + (i * PAGE_SIZE) as u64);
+                if paging::translate(vaddr).is_some() {
+                    let _ = paging::protect_page(vaddr, flags);
+                    continue;
                 }
-            };
-
-            match paging::map_page(vaddr, phys, flags) {
-                Ok(()) => mapped.push(vaddr),
-                Err(_) => {
-                    let already_mapped = paging::is_user_accessible(vaddr, false);
-                    let _ = frame::dealloc_frame(phys);
-                    if already_mapped {
-                        continue;
+                let phys = match frame::alloc_zeroed_frame() {
+                    Ok(p) => p,
+                    Err(err) => {
+                        for rollback_v in mapped.drain(..) {
+                            if let Ok(prev_p) = paging::unmap_page(rollback_v) {
+                                let _ = frame::dealloc_frame(prev_p);
+                            }
+                        }
+                        return Err(err.into());
                     }
+                };
+                if paging::map_page(vaddr, phys, flags).is_err() {
+                    let _ = frame::dealloc_frame(phys);
                     for rollback_v in mapped.drain(..) {
                         if let Ok(prev_p) = paging::unmap_page(rollback_v) {
                             let _ = frame::dealloc_frame(prev_p);
@@ -272,10 +336,10 @@ impl AddressSpace {
                     }
                     return Err(KernelError::OutOfMemory);
                 }
+                mapped.push(vaddr);
             }
+            self.vmas[idx].state = VmaState::Committed;
         }
-
-        self.vmas[idx].state = VmaState::Committed;
         Ok(())
     }
 
@@ -287,58 +351,93 @@ impl AddressSpace {
         }
     }
 
-    /// Updates protection flags for `[start, start+len)` in the active PML4.
-    /// Ranges inside a still-Reserved VMA are committed first (physically
-    /// backed with the new permissions), mirroring Windows `VirtualAlloc`
-    /// MEM_COMMIT and POSIX `mprotect` on a `PROT_NONE` reservation.
+    /// Updates protection flags for `[start, start+len)` in the active PML4,
+    /// splitting VMA boundaries and lazily committing any `Reserved` subranges
+    /// being made accessible (supporting multi-chunk arena growth).
     pub fn protect(&mut self, start: VirtAddr, len: usize, new_perms: VmaPerms) -> Result<(), KernelError> {
         if len == 0 || (len % PAGE_SIZE) != 0 || !start.is_page_aligned() {
             return Err(KernelError::InvalidArgument);
         }
-        // Lazily commit any Reserved range being made accessible.
-        let idx = self
-            .vmas
-            .iter()
-            .position(|v| {
-                v.start.as_u64() <= start.as_u64()
-                    && start.as_u64() + len as u64 <= v.end.as_u64()
-            })
-            .ok_or(KernelError::NotFound)?;
-        if self.vmas[idx].state == VmaState::Reserved {
-            self.vmas[idx].perms = new_perms;
-            return self.commit(start, len);
-        }
         let page_flags = new_perms.to_page_flags()?;
-        let page_count = len / PAGE_SIZE;
-        for i in 0..page_count {
-            let vaddr = VirtAddr(start.as_u64() + (i * PAGE_SIZE) as u64);
-            paging::protect_page(vaddr, page_flags)?;
-        }
-        if let Some(vma) = self.vmas.iter_mut().find(|v| v.start == start && v.len() == len) {
-            vma.perms = new_perms;
+        let end_u64 = start
+            .as_u64()
+            .checked_add(len as u64)
+            .ok_or(KernelError::BadAddress)?;
+        let (first, last) = self.isolate_subrange(start, VirtAddr(end_u64))?;
+        let accessible = new_perms.contains(VmaPerms::READ)
+            || new_perms.contains(VmaPerms::WRITE)
+            || new_perms.contains(VmaPerms::EXEC);
+
+        for idx in first..last {
+            self.vmas[idx].perms = new_perms;
+            let seg_start = self.vmas[idx].start.as_u64();
+            let seg_pages = self.vmas[idx].len() / PAGE_SIZE;
+
+            if self.vmas[idx].state == VmaState::Reserved {
+                if !accessible {
+                    continue;
+                }
+                let mut mapped: Vec<VirtAddr> = Vec::new();
+                for i in 0..seg_pages {
+                    let vaddr = VirtAddr(seg_start + (i * PAGE_SIZE) as u64);
+                    if paging::translate(vaddr).is_some() {
+                        paging::protect_page(vaddr, page_flags)?;
+                        continue;
+                    }
+                    let phys = match frame::alloc_zeroed_frame() {
+                        Ok(p) => p,
+                        Err(err) => {
+                            for rollback_v in mapped.drain(..) {
+                                if let Ok(prev_p) = paging::unmap_page(rollback_v) {
+                                    let _ = frame::dealloc_frame(prev_p);
+                                }
+                            }
+                            return Err(err.into());
+                        }
+                    };
+                    if paging::map_page(vaddr, phys, page_flags).is_err() {
+                        let _ = frame::dealloc_frame(phys);
+                        for rollback_v in mapped.drain(..) {
+                            if let Ok(prev_p) = paging::unmap_page(rollback_v) {
+                                let _ = frame::dealloc_frame(prev_p);
+                            }
+                        }
+                        return Err(KernelError::OutOfMemory);
+                    }
+                    mapped.push(vaddr);
+                }
+                self.vmas[idx].state = VmaState::Committed;
+            } else {
+                for i in 0..seg_pages {
+                    let vaddr = VirtAddr(seg_start + (i * PAGE_SIZE) as u64);
+                    paging::protect_page(vaddr, page_flags)?;
+                }
+            }
         }
         Ok(())
     }
 
-    /// Unmaps (if committed) and removes a VMA, returning its frames to the allocator.
+    /// Unmaps and removes all VMA subranges in `[start, start+len)`, freeing
+    /// physical frames only for `Committed` subranges (`O(1)` for `Reserved` arenas).
     pub fn unmap(&mut self, start: VirtAddr, len: usize) -> Result<(), KernelError> {
         if len == 0 || (len % PAGE_SIZE) != 0 || !start.is_page_aligned() {
             return Err(KernelError::InvalidArgument);
         }
+        let end_u64 = start
+            .as_u64()
+            .checked_add(len as u64)
+            .ok_or(KernelError::BadAddress)?;
+        let (first, last) = self.isolate_subrange(start, VirtAddr(end_u64))?;
 
-        let idx = self
-            .vmas
-            .iter()
-            .position(|v| v.start == start && v.len() == len)
-            .ok_or(KernelError::NotFound)?;
-
-        let vma = self.vmas.remove(idx);
-        if vma.state == VmaState::Committed {
-            let page_count = len / PAGE_SIZE;
-            for i in 0..page_count {
-                let vaddr = VirtAddr(start.as_u64() + (i * PAGE_SIZE) as u64);
-                if let Ok(phys) = paging::unmap_page(vaddr) {
-                    let _ = frame::dealloc_frame(phys);
+        for vma in self.vmas.drain(first..last) {
+            if vma.state == VmaState::Committed {
+                let seg_start = vma.start.as_u64();
+                let seg_pages = vma.len() / PAGE_SIZE;
+                for i in 0..seg_pages {
+                    let vaddr = VirtAddr(seg_start + (i * PAGE_SIZE) as u64);
+                    if let Ok(phys) = paging::unmap_page(vaddr) {
+                        let _ = frame::dealloc_frame(phys);
+                    }
                 }
             }
         }

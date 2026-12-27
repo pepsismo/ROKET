@@ -89,7 +89,7 @@ if [[ -f "$EDIT_SRC" ]]; then
     cp "$EDIT_SRC" "$USER_EDIT_ELF"
     echo "[BUILD] edit.elf (Microsoft Edit, musl static-pie) copiado desde $EDIT_SRC"
 else
-    echo "[BUILD] Aviso: no se encontró Edit en $EDIT_SRC; se omite /boot/edit.elf (definir EDIT_SRC)."
+    echo "[BUILD] Aviso: no se encontró Edit en $EDIT_SRC; se omite /bin/edit.elf (definir EDIT_SRC)."
 fi
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
@@ -224,7 +224,7 @@ mcopy -i "$UEFI_IMG" "$USER_DYN_APP_ELF" ::/bin/dyn_app.elf
 mcopy -i "$UEFI_IMG" "$USER_NET_OPTS_ELF" ::/bin/net_opts.elf
 if [[ -f "$USER_EDIT_ELF" ]]; then
     printf 'roket-edit-test\nsegunda linea\n' > "$BUILD_DIR/edit-test.txt"
-    mcopy -i "$UEFI_IMG" "$USER_EDIT_ELF" ::/boot/edit.elf
+    mcopy -i "$UEFI_IMG" "$USER_EDIT_ELF" ::/bin/edit.elf
     mcopy -i "$UEFI_IMG" "$BUILD_DIR/edit-test.txt" ::/home/roket/edit-test.txt
 fi
 mcopy -i "$UEFI_IMG" "$USER_MAC_BIN" ::/bin/hello_mac.macho
@@ -274,7 +274,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_DYN_APP_ELF" "$ISO_ROOT/bin/dyn_app.elf"
         cp "$USER_NET_OPTS_ELF" "$ISO_ROOT/bin/net_opts.elf"
         if [[ -f "$USER_EDIT_ELF" ]]; then
-            cp "$USER_EDIT_ELF" "$ISO_ROOT/boot/edit.elf"
+            cp "$USER_EDIT_ELF" "$ISO_ROOT/bin/edit.elf"
             printf 'roket-edit-test\nsegunda linea\n' > "$ISO_ROOT/home/roket/edit-test.txt"
         fi
         cp "$USER_MAC_BIN" "$ISO_ROOT/bin/hello_mac.macho"

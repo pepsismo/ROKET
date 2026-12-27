@@ -613,13 +613,14 @@ pub extern "C" fn _start() -> ! {
     // Microsoft Edit 2.0 (musl static-pie): TTY raw + VT + keyboard escapes.
     // Synthetic input is queued ahead of time; Ctrl+Q asks Edit to quit.
     // Missing binary is a SKIP, never a boot failure (external reference bin).
-    match fs::read_all("/boot/edit.elf") {
+    match fs::read_all("/bin/edit.elf") {
         Ok(edit_bytes) => {
+            drivers::keyboard::clear_pending_input();
             drivers::keyboard::push_input_bytes(b"roket-edit-ok\r");
             drivers::keyboard::push_input_bytes(&[0x11]); // Ctrl+Q
             match spawn_user_binary_module(
                 &edit_bytes,
-                &["/boot/edit.elf", "/home/roket/edit-test.txt"],
+                &["/bin/edit.elf", "/home/roket/edit-test.txt"],
             ) {
                 Ok(edit_pid) => {
                     drivers::keyboard::console_set_mode(drivers::keyboard::ConsoleMode {
@@ -629,14 +630,6 @@ pub extern "C" fn _start() -> ! {
                     task::set_preemption(true);
                     arch::x86_64::enable_interrupts();
                     let mut edit_res = None;
-                    // Wall-clock pacing (25 ms steps, up to ~60 s): yield
-                    // counts are meaningless while Edit is blocked in ppoll.
-                    // The pre-queued bytes are consumed by Edit's terminal
-                    // handshake, so Ctrl+Q is re-sent every second. The
-                    // typed text dirties the document, so once Edit shows
-                    // the unsaved-changes dialog we answer 'N' (Discard)
-                    // every 250 ms; an early 'N' just types into the
-                    // document, which is harmless.
                     for iter in 0..2400u32 {
                         if let Some((status, freed)) = task::reap_process(edit_pid) {
                             edit_res = Some((status, freed));
@@ -653,10 +646,11 @@ pub extern "C" fn _start() -> ! {
                     arch::x86_64::disable_interrupts();
                     task::set_preemption(false);
                     drivers::keyboard::console_set_mode(drivers::keyboard::ConsoleMode::COOKED);
+                    drivers::keyboard::clear_pending_input();
                     match edit_res {
                         Some((0, freed)) => {
                             serial_println!(
-                                "[TEST:linux-edit] PASS /boot/edit.elf (pid={}, exit=0, freed_frames={})",
+                                "[TEST:linux-edit] PASS /bin/edit.elf (pid={}, exit=0, freed_frames={})",
                                 edit_pid.0,
                                 freed
                             );
@@ -679,6 +673,7 @@ pub extern "C" fn _start() -> ! {
                             drivers::keyboard::console_set_mode(
                                 drivers::keyboard::ConsoleMode::COOKED,
                             );
+                            drivers::keyboard::clear_pending_input();
                         }
                     }
                 }
@@ -688,7 +683,7 @@ pub extern "C" fn _start() -> ! {
             }
         }
         Err(_) => {
-            serial_println!("[TEST:linux-edit] SKIP (no /boot/edit.elf in image)");
+            serial_println!("[TEST:linux-edit] SKIP (no /bin/edit.elf in image)");
         }
     }
 
@@ -858,6 +853,29 @@ fn test_vma_address_space() -> Result<(), &'static str> {
     space.unmap(base, len).map_err(|_| "unmap failed")?;
     if space.find_vma(base).is_some() || mm::paging::translate(base).is_some() {
         return Err("VMA still present after unmap");
+    }
+
+    // Verify multi-chunk VMA splitting across a large `Reserved` arena (Edit pattern):
+    // reserve 4 pages PROT_NONE, commit page 0 via `protect`, then commit page 1 via `protect`,
+    // leaving pages 2..4 Reserved, then unmap the entire 4-page arena cleanly.
+    let arena_len = mm::PAGE_SIZE * 4;
+    let arena_base = space
+        .reserve(None, arena_len, VmaPerms::USER, VmaBacking::Anonymous)
+        .map_err(|_| "arena reserve failed")?;
+    space
+        .protect(arena_base, mm::PAGE_SIZE, VmaPerms::READ | VmaPerms::WRITE)
+        .map_err(|_| "arena chunk 0 protect failed")?;
+    let chunk1 = mm::VirtAddr(arena_base.as_u64() + mm::PAGE_SIZE as u64);
+    space
+        .protect(chunk1, mm::PAGE_SIZE, VmaPerms::READ | VmaPerms::WRITE)
+        .map_err(|_| "arena chunk 1 protect failed")?;
+    let chunk2 = mm::VirtAddr(arena_base.as_u64() + (mm::PAGE_SIZE * 2) as u64);
+    if mm::paging::translate(chunk2).is_some() {
+        return Err("untouched Reserved tail was eagerly mapped");
+    }
+    space.unmap(arena_base, arena_len).map_err(|_| "arena unmap failed")?;
+    if space.find_vma(arena_base).is_some() || space.find_vma(chunk2).is_some() {
+        return Err("split arena VMA still present after unmap");
     }
     Ok(())
 }

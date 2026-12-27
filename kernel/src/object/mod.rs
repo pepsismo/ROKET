@@ -222,6 +222,7 @@ impl KernelObject for ConsoleObject {
         }
         let mode = crate::drivers::keyboard::console_get_mode();
         let mut filled = 0usize;
+        let mut spins = 0u32;
         loop {
             // Serial bytes go through cooked echo unless raw; keyboard bytes
             // already honour the mode inside the driver.
@@ -250,18 +251,18 @@ impl KernelObject for ConsoleObject {
                     return Ok(filled);
                 }
                 if mode.raw {
-                    // Raw/VT readers drain what is already queued without
-                    // blocking (incl. the rest of an escape sequence).
-                    if let Some(more) = self.read_byte_raw() {
-                        buf[filled] = if mode.raw || more != b'\r' { more } else { b'\n' };
-                        return Ok(filled + 1);
+                    // Drain all remaining queued raw/escape bytes without blocking
+                    // so multi-byte xterm sequences (e.g. `\x1b[A`, `\x1b[15~`) arrive intact.
+                    while filled < buf.len() {
+                        let Some(more) = self.read_byte_raw() else {
+                            break;
+                        };
+                        buf[filled] = more;
+                        filled += 1;
                     }
                     return Ok(filled);
                 }
-                if filled > 0 {
-                    return Ok(filled);
-                }
-                continue;
+                return Ok(filled);
             }
             if filled > 0 {
                 return Ok(filled);
@@ -269,7 +270,7 @@ impl KernelObject for ConsoleObject {
             if nonblock {
                 return Err(KernelError::WouldBlock);
             }
-            crate::task::yield_now();
+            crate::task::park_or_yield_step(&mut spins);
         }
     }
 
@@ -358,14 +359,14 @@ impl EventObject {
         }
         let start = crate::arch::x86_64::idt::timer_ticks();
         let deadline = timeout_ns.map(|ns| start.saturating_add(ns.div_ceil(10_000_000).max(1)));
-        let failsafe = start.saturating_add(1000);
         let mut spins = 0u32;
         loop {
             if self.try_consume() {
                 return Ok(());
             }
-            let now = crate::arch::x86_64::idt::timer_ticks();
-            if deadline.is_some_and(|dl| now >= dl) || now >= failsafe {
+            if let Some(dl) = deadline
+                && crate::arch::x86_64::idt::timer_ticks() >= dl
+            {
                 return if self.try_consume() {
                     Ok(())
                 } else {
@@ -423,8 +424,6 @@ impl KernelObject for PipeReadEnd {
         if buf.is_empty() {
             return Ok(0);
         }
-        let start = crate::arch::x86_64::idt::timer_ticks();
-        let failsafe = start.saturating_add(500);
         let mut spins = 0u32;
         loop {
             {
@@ -445,7 +444,7 @@ impl KernelObject for PipeReadEnd {
                 if self.inner.writers.load(Ordering::Acquire) == 0 {
                     return Ok(0);
                 }
-                if nonblock || crate::arch::x86_64::idt::timer_ticks() >= failsafe {
+                if nonblock {
                     return Err(KernelError::WouldBlock);
                 }
             }
@@ -511,8 +510,6 @@ impl KernelObject for PipeWriteEnd {
             return Ok(to_write);
         }
 
-        let start = crate::arch::x86_64::idt::timer_ticks();
-        let failsafe = start.saturating_add(500);
         let mut written = 0usize;
         let mut spins = 0u32;
         while written < buf.len() {
@@ -531,12 +528,6 @@ impl KernelObject for PipeWriteEnd {
                     if written == buf.len() {
                         return Ok(written);
                     }
-                } else if crate::arch::x86_64::idt::timer_ticks() >= failsafe {
-                    return if written > 0 {
-                        Ok(written)
-                    } else {
-                        Err(KernelError::WouldBlock)
-                    };
                 }
             }
             crate::task::park_or_yield_step(&mut spins);
@@ -940,24 +931,6 @@ impl ObjectTable {
         for slot in self.entries.iter_mut() {
             if slot.as_ref().is_some_and(|e| e.cloexec) {
                 *slot = None;
-            }
-        }
-    }
-
-    /// Clears inherited open-file status flags (`NONBLOCK`/`APPEND`) on all
-    /// surviving descriptors during `exec_replace_current`.
-    ///
-    /// POSIX: `fork` shares one open file description (here: the per-entry
-    /// `Arc<AtomicU32>`), so e.g. a full-screen editor that sets O_NONBLOCK
-    /// on stdin would leak that flag to its parent shell — whose blocking
-    /// reads then spin returning EAGAIN. Linux keeps file status flags
-    /// across exec, but a fresh exec'd image should start from a clean
-    /// slate for inherited handles: clear the bits on the *shared* atomic
-    /// so a still-running parent also drops the leak.
-    pub fn clear_status_on_exec(&mut self) {
-        for slot in self.entries.iter_mut() {
-            if let Some(entry) = slot.as_ref() {
-                entry.status.store(0, Ordering::Release);
             }
         }
     }

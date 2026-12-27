@@ -570,6 +570,22 @@ static int cmd_exec_in_child(char **argv) {
     sys_exit(127);
 }
 
+static void restore_shell_tty(void) {
+    /* Reset stdin (FD 0) to blocking mode in case a foreground TUI app (like Edit)
+     * enabled O_NONBLOCK on the shared open file description before exiting. */
+    syscall3(72, 0, 4, 0); /* fcntl(0, F_SETFL, 0) */
+    uint8_t cooked_tio[36];
+    for (int i = 0; i < 36; i++) cooked_tio[i] = 0;
+    /* c_iflag = BRKINT|ICRNL|IXON (0x0501), c_oflag = OPOST (1), c_cflag = CS8 (0x30),
+     * c_lflag = ICANON|ECHO (0x0A), c_cc[VMIN=6] = 1 */
+    cooked_tio[0] = 0x01; cooked_tio[1] = 0x05;
+    cooked_tio[4] = 0x01;
+    cooked_tio[8] = 0x30;
+    cooked_tio[12] = 0x0A;
+    cooked_tio[17 + 6] = 1;
+    syscall3(16, 0, 0x5402, (long)(uintptr_t)cooked_tio); /* ioctl(0, TCSETS, &cooked_tio) */
+}
+
 static int cmd_exec(char **argv) {
     char path[128];
     normalize_path(argv[0], path, sizeof(path));
@@ -591,6 +607,7 @@ static int cmd_exec(char **argv) {
     argv[0] = saved;
     int32_t wstatus = -1;
     long w = syscall6(61, pid, (long)(uintptr_t)&wstatus, 0, 0, 0, 0);
+    restore_shell_tty();
     if (w != pid) return -1;
     return (wstatus >> 8) & 0xFF;
 }
@@ -928,7 +945,10 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         while (pos + 1 < sizeof(line)) {
             char ch = 0;
             long n = syscall3(0, 0, (long)(uintptr_t)&ch, 1);
-            if (n == -11) continue; /* EAGAIN: transient, keep reading */
+            if (n == -11) {
+                restore_shell_tty();
+                continue;
+            }
             if (n <= 0) break;
             if (ch == '\n' || ch == '\r') break;
             if (ch == '\b' || ch == 127) {

@@ -84,20 +84,17 @@ pub fn wait_on_user_addr(
     };
 
     let start_ticks = idt::timer_ticks();
-    let deadline_ticks = match timeout_ns {
-        Some(ns) => Some(start_ticks.saturating_add(ns.div_ceil(10_000_000).max(1))),
-        None => None,
-    };
-    let failsafe_ticks = start_ticks.saturating_add(1000);
+    let deadline_ticks =
+        timeout_ns.map(|ns| start_ticks.saturating_add(ns.div_ceil(10_000_000).max(1)));
     let mut spins = 0u32;
 
     loop {
         if woken.load(Ordering::Acquire) {
             return Ok(true);
         }
-        let now = idt::timer_ticks();
-        let timed_out = deadline_ticks.is_some_and(|dl| now >= dl) || now >= failsafe_ticks;
-        if timed_out {
+        if let Some(dl) = deadline_ticks
+            && idt::timer_ticks() >= dl
+        {
             let mut queue = ADDR_WAITERS.lock_irqsave();
             queue.retain(|w| !Arc::ptr_eq(&w.woken, &woken));
             return if woken.load(Ordering::Acquire) {

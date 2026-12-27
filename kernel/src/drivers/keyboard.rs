@@ -81,6 +81,11 @@ impl InputQueue {
     fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
 }
 
 static INPUT_QUEUE: SpinLock<InputQueue> = SpinLock::new(InputQueue::new());
@@ -121,6 +126,10 @@ impl KeyboardState {
     fn shift_active(&self) -> bool {
         self.left_shift || self.right_shift
     }
+
+    fn has_pending_escape(&self) -> bool {
+        self.esc_pos < self.esc_len
+    }
 }
 
 static KEYBOARD: SpinLock<KeyboardState> = SpinLock::new(KeyboardState::new());
@@ -151,8 +160,19 @@ pub fn try_read_injected_byte() -> Option<u8> {
     INPUT_QUEUE.lock_irqsave().pop_front()
 }
 
+/// Clears any synthetic/injected input bytes and pending multi-byte escape sequence.
+pub fn clear_pending_input() {
+    INPUT_QUEUE.lock_irqsave().clear();
+    let mut kb = KEYBOARD.lock_irqsave();
+    kb.esc_len = 0;
+    kb.esc_pos = 0;
+}
+
 pub fn has_input() -> bool {
     if !INPUT_QUEUE.lock_irqsave().is_empty() {
+        return true;
+    }
+    if KEYBOARD.lock_irqsave().has_pending_escape() {
         return true;
     }
     // SAFETY: Port 0x64 is the standard x86 i8042 keyboard status register (CPL0).
@@ -196,7 +216,23 @@ pub fn try_read_byte() -> Option<u8> {
         if state.extended {
             state.extended = false;
             if (scancode & 0x80) != 0 {
+                match scancode & 0x7F {
+                    0x1D => state.ctrl = false, // Right Ctrl release
+                    0x38 => state.alt = false,  // Right Alt release
+                    _ => {}
+                }
                 continue;
+            }
+            match scancode {
+                0x1D => {
+                    state.ctrl = true; // Right Ctrl press
+                    continue;
+                }
+                0x38 => {
+                    state.alt = true; // Right Alt press
+                    continue;
+                }
+                _ => {}
             }
             if raw_mode {
                 // xterm: extended arrows/Home/End/Del/PgUp/PgDn.
@@ -266,16 +302,17 @@ pub fn try_read_byte() -> Option<u8> {
             _ => {}
         }
 
-        if raw_mode {
-            if state.ctrl {
-                if let Some(code) = ctrl_code(scancode) {
-                    if state.alt {
-                        return queue_escape(&mut state, &[0x1B, code]);
-                    }
-                    return Some(code);
+        if state.ctrl {
+            if let Some(code) = ctrl_code(scancode) {
+                if raw_mode && state.alt {
+                    return queue_escape(&mut state, &[0x1B, code]);
                 }
-                continue;
+                return Some(code);
             }
+            continue;
+        }
+
+        if raw_mode {
             // F1..F10 (non-extended scancodes) and Esc key.
             let fseq: Option<&[u8]> = match scancode {
                 0x3B => Some(b"\x1bOP"),  // F1
@@ -292,11 +329,13 @@ pub fn try_read_byte() -> Option<u8> {
                 _ => None,
             };
             if let Some(seq) = fseq {
-                let first = queue_escape(&mut state, seq);
-                if state.alt {
-                    return queue_escape(&mut state, &[0x1B]);
+                if state.alt && seq.len() < state.esc_buf.len() {
+                    let mut prefixed = [0u8; 8];
+                    prefixed[0] = 0x1B;
+                    prefixed[1..1 + seq.len()].copy_from_slice(seq);
+                    return queue_escape(&mut state, &prefixed[..1 + seq.len()]);
                 }
-                return first;
+                return queue_escape(&mut state, seq);
             }
         }
 

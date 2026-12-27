@@ -564,11 +564,7 @@ pub fn exec_replace_current(
         (proc_arc, old, t.arch.kernel_stack_top)
     };
 
-    {
-        let mut objects = proc_arc.objects.lock_irqsave();
-        objects.clear_status_on_exec();
-        objects.close_cloexec();
-    }
+    proc_arc.objects.lock_irqsave().close_cloexec();
 
     let clean_fpu = FxSaveArea::new_clean();
     syscall::set_active_personality(personality.0);
@@ -944,7 +940,6 @@ pub fn wait_for_process_exit(
     }
     let start = crate::arch::x86_64::idt::timer_ticks();
     let deadline = timeout_ns.map(|ns| start.saturating_add(ns.div_ceil(10_000_000).max(1)));
-    let failsafe = start.saturating_add(1500);
     let mut spins = 0u32;
     loop {
         if let Some((code, _)) = reap_process(pid) {
@@ -953,8 +948,9 @@ pub fn wait_for_process_exit(
         if !has_unreaped_process(pid) {
             return Err(KernelError::NotFound);
         }
-        let now = crate::arch::x86_64::idt::timer_ticks();
-        if deadline.is_some_and(|dl| now >= dl) || now >= failsafe {
+        if let Some(dl) = deadline
+            && crate::arch::x86_64::idt::timer_ticks() >= dl
+        {
             if let Some((code, _)) = reap_process(pid) {
                 return Ok(code);
             }

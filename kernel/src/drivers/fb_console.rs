@@ -18,14 +18,6 @@ const COLOR_BANNER_BG: u32 = 0x00_0E_74_90;
 const COLOR_BANNER_FG: u32 = 0x00_FF_FF_FF;
 const COLOR_CURSOR: u32 = 0x00_38_BD_F8;
 
-/// One text cell: glyph, foreground and background (0x00_RR_GG_BB).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Cell {
-    ch: u8,
-    fg: u32,
-    bg: u32,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VtState {
     Ground,
@@ -54,8 +46,6 @@ struct FbConsole {
     csi_private: bool,
     csi_cur: i32,
     csi_has_cur: bool,
-    /// Alternate-screen snapshot (cells), swapped on CSI ?1049h/l.
-    alt_cells: alloc::vec::Vec<Cell>,
     alt_active: bool,
     saved_col: u32,
     saved_row: u32,
@@ -81,7 +71,6 @@ impl FbConsole {
             csi_private: false,
             csi_cur: 0,
             csi_has_cur: false,
-            alt_cells: alloc::vec::Vec::new(),
             alt_active: false,
             saved_col: 0,
             saved_row: 0,
@@ -168,19 +157,9 @@ impl FbConsole {
         }
     }
 
-    fn snapshot_cells(&self) -> alloc::vec::Vec<Cell> {
-        // We do not keep a full cell model for the main screen (legacy path
-        // draws directly). For alt-screen we only need to restore a blank
-        // screen plus banner state; snapshot is best-effort via framebuffer.
-        // Simpler correct approach: record nothing, clear both screens.
-        let _ = self;
-        alloc::vec::Vec::new()
-    }
-
     fn enter_alt(&mut self) {
         if !self.alt_active {
             self.alt_active = true;
-            self.alt_cells = self.snapshot_cells();
             self.erase_all();
         }
     }
@@ -188,13 +167,23 @@ impl FbConsole {
     fn exit_alt(&mut self) {
         if self.alt_active {
             self.alt_active = false;
+            self.fg = COLOR_FG;
+            self.bg = COLOR_BG;
+            self.bold = false;
+            self.cursor_visible = true;
             self.erase_all();
         }
     }
 
     fn erase_all(&mut self) {
         if self.enabled {
-            virtio_gpu::fill_rect(0, BANNER_H, self.width, self.height.saturating_sub(BANNER_H), COLOR_BG);
+            virtio_gpu::fill_rect(
+                0,
+                BANNER_H,
+                self.width,
+                self.height.saturating_sub(BANNER_H),
+                self.bg,
+            );
         }
         self.col = 0;
         self.row = 0;
@@ -205,12 +194,16 @@ impl FbConsole {
             return;
         }
         let (x, y) = self.cell_xy(self.col, self.row);
+        let line_w = self.cols * CELL_W;
         match mode {
-            1 => virtio_gpu::fill_rect(PADDING_X, y, x - PADDING_X, CELL_H, COLOR_BG),
-            2 => virtio_gpu::fill_rect(PADDING_X, y, self.cols * CELL_W, CELL_H, COLOR_BG),
+            1 => {
+                let w = ((self.col.saturating_add(1)) * CELL_W).min(line_w);
+                virtio_gpu::fill_rect(PADDING_X, y, w, CELL_H, self.bg);
+            }
+            2 => virtio_gpu::fill_rect(PADDING_X, y, line_w, CELL_H, self.bg),
             _ => {
-                let w = (self.cols * CELL_W).saturating_sub((self.col) * CELL_W);
-                virtio_gpu::fill_rect(x, y, w, CELL_H, COLOR_BG);
+                let w = line_w.saturating_sub(self.col * CELL_W);
+                virtio_gpu::fill_rect(x, y, w, CELL_H, self.bg);
             }
         }
     }
@@ -225,19 +218,18 @@ impl FbConsole {
         }
         match mode {
             1 => {
-                // above + cursor line
-                for r in 0..=self.row.min(self.rows.saturating_sub(1)) {
+                for r in 0..self.row.min(self.rows) {
                     let (_, y) = self.cell_xy(0, r);
-                    virtio_gpu::fill_rect(PADDING_X, y, self.cols * CELL_W, CELL_H, COLOR_BG);
+                    virtio_gpu::fill_rect(PADDING_X, y, self.cols * CELL_W, CELL_H, self.bg);
                 }
+                self.erase_line(1);
             }
             2 | 3 => self.erase_all(),
             _ => {
-                // cursor to end: rest of line + lines below
                 self.erase_line(0);
                 for r in (self.row + 1)..self.rows {
                     let (_, y) = self.cell_xy(0, r);
-                    virtio_gpu::fill_rect(PADDING_X, y, self.cols * CELL_W, CELL_H, COLOR_BG);
+                    virtio_gpu::fill_rect(PADDING_X, y, self.cols * CELL_W, CELL_H, self.bg);
                 }
             }
         }
@@ -664,6 +656,16 @@ pub fn init() {
     con.height = h;
     con.cols = (w.saturating_sub(PADDING_X * 2)) / CELL_W;
     con.rows = (h.saturating_sub(BANNER_H + PADDING_Y * 2)) / CELL_H;
+    con.fg = COLOR_FG;
+    con.bg = COLOR_BG;
+    con.bold = false;
+    con.cursor_visible = true;
+    con.vt = VtState::Ground;
+    con.csi_count = 0;
+    con.csi_private = false;
+    con.csi_cur = 0;
+    con.csi_has_cur = false;
+    con.alt_active = false;
     con.enabled = true;
     con.draw_banner();
     con.clear_body();
