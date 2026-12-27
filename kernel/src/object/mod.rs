@@ -143,6 +143,19 @@ pub trait KernelObject: Send + Sync {
         Err(KernelError::NotSupported)
     }
 
+    /// Stream sockets: transitions a bound TCP socket into passive listening mode.
+    fn listen_stream(&self, _backlog: usize) -> Result<(), KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// Stream sockets: dequeues an established incoming TCP connection `(client_obj, peer_ip, peer_port)`.
+    fn accept_stream(
+        &self,
+        _nonblock: bool,
+    ) -> Result<(Arc<dyn KernelObject>, [u8; 4], u16), KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
     /// Datagram/stream sockets: sends `data` to `ip:port` (or connected peer).
     fn send_to(&self, _ip: [u8; 4], _port: u16, _data: &[u8]) -> Result<usize, KernelError> {
         Err(KernelError::NotSupported)

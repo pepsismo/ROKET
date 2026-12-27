@@ -1,4 +1,5 @@
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::drivers::virtio_net::{self, MAX_ETH_FRAME};
@@ -7,6 +8,7 @@ use crate::object::{KernelObject, ObjectKind};
 use crate::sync::spinlock::SpinLock;
 
 pub const LOCAL_IP: [u8; 4] = [10, 0, 2, 15];
+pub const LOOPBACK_IP: [u8; 4] = [127, 0, 0, 1];
 pub const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 pub const DNS_IP: [u8; 4] = [10, 0, 2, 3];
 pub const GUESTFWD_HTTP_IP: [u8; 4] = [10, 0, 2, 100];
@@ -37,8 +39,9 @@ const TCP_ACK: u8 = 0x10;
 const TCP_MAX_CHUNK: usize = 1200;
 const TCP_MAX_RX_STREAM: usize = 65_536;
 
-const MAX_SOCKETS: usize = 24;
+const MAX_SOCKETS: usize = 64;
 const MAX_QUEUED_DATAGRAMS: usize = 32;
+const MAX_LOOPBACK_PACKETS: usize = 64;
 pub const MAX_UDP_PAYLOAD: usize = MAX_ETH_FRAME - ETH_HEADER_LEN - IPV4_HEADER_LEN - 8;
 const RECV_SPIN_LIMIT: u32 = 3_000_000;
 
@@ -55,7 +58,9 @@ pub enum SocketKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TcpState {
     Closed,
+    Listen,
     SynSent,
+    SynReceived,
     Established,
     PeerClosed,
     Reset,
@@ -63,6 +68,7 @@ enum TcpState {
 
 struct TcpConn {
     state: TcpState,
+    local_ip: [u8; 4],
     remote_ip: [u8; 4],
     remote_port: u16,
     snd_una: u32,
@@ -71,12 +77,17 @@ struct TcpConn {
     rx_stream: VecDeque<u8>,
     read_closed: bool,
     write_closed: bool,
+    listen_backlog: usize,
+    accept_queue: VecDeque<u32>,
+    is_child: bool,
+    accepted: bool,
 }
 
 impl TcpConn {
     fn new() -> Self {
         Self {
             state: TcpState::Closed,
+            local_ip: LOCAL_IP,
             remote_ip: [0; 4],
             remote_port: 0,
             snd_una: 0,
@@ -85,6 +96,10 @@ impl TcpConn {
             rx_stream: VecDeque::new(),
             read_closed: false,
             write_closed: false,
+            listen_backlog: 0,
+            accept_queue: VecDeque::new(),
+            is_child: false,
+            accepted: false,
         }
     }
 }
@@ -107,6 +122,21 @@ struct Socket {
 static ARP_CACHE: SpinLock<Vec<([u8; 4], [u8; 6])>> = SpinLock::new(Vec::new());
 static SOCKETS: SpinLock<Vec<Socket>> = SpinLock::new(Vec::new());
 static NEXT_SOCKET_ID: SpinLock<u32> = SpinLock::new(1);
+static LOOPBACK_QUEUE: SpinLock<VecDeque<Vec<u8>>> = SpinLock::new(VecDeque::new());
+
+#[inline]
+fn is_local_ip(ip: [u8; 4]) -> bool {
+    ip[0] == 127 || ip == LOCAL_IP
+}
+
+#[inline]
+fn local_ip_for_dst(dst_ip: [u8; 4]) -> [u8; 4] {
+    if dst_ip[0] == 127 {
+        LOOPBACK_IP
+    } else {
+        LOCAL_IP
+    }
+}
 
 fn be_u16(b: &[u8], off: usize) -> u16 {
     u16::from_be_bytes([b[off], b[off + 1]])
@@ -271,6 +301,7 @@ fn send_tcp_segment(
     if seg_len > MAX_ETH_FRAME - ETH_HEADER_LEN - IPV4_HEADER_LEN {
         return Err(KernelError::InvalidArgument);
     }
+    let src_ip = local_ip_for_dst(dst_ip);
     let mut seg = Vec::with_capacity(seg_len);
     seg.resize(seg_len, 0);
     put_be_u16(&mut seg, 0, src_port);
@@ -285,12 +316,12 @@ fn send_tcp_segment(
     if !payload.is_empty() {
         seg[TCP_HEADER_LEN..].copy_from_slice(payload);
     }
-    let csum = tcp_checksum(LOCAL_IP, dst_ip, &seg);
+    let csum = tcp_checksum(src_ip, dst_ip, &seg);
     put_be_u16(&mut seg, 16, csum);
-    send_ipv4(dst_mac, dst_ip, IP_PROTO_TCP, &seg)
+    send_ipv4_from(src_ip, dst_mac, dst_ip, IP_PROTO_TCP, &seg)
 }
 
-fn handle_tcp(src_mac: [u8; 6], src_ip: [u8; 4], tcp: &[u8]) {
+fn handle_tcp(src_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4], tcp: &[u8]) {
     if tcp.len() < TCP_HEADER_LEN {
         return;
     }
@@ -305,69 +336,136 @@ fn handle_tcp(src_mac: [u8; 6], src_ip: [u8; 4], tcp: &[u8]) {
     let flags = tcp[13];
     let payload = &tcp[data_off..];
 
-    let mut ack_to_send: Option<(u16, u32, u32)> = None;
+    let mut reply_to_send: Option<(u16, u32, u32, u8)> = None;
     {
         let mut socks = SOCKETS.lock_irqsave();
-        let Some(s) = socks.iter_mut().find(|s| {
+        if let Some(s) = socks.iter_mut().find(|s| {
             s.kind == SocketKind::Tcp
+                && s.tcp.state != TcpState::Listen
                 && s.port == dst_port
                 && s.tcp.remote_ip == src_ip
                 && s.tcp.remote_port == src_port
-        }) else {
-            return;
-        };
-
-        if (flags & TCP_RST) != 0 {
-            s.tcp.state = TcpState::Reset;
-            return;
-        }
-
-        match s.tcp.state {
-            TcpState::SynSent => {
-                if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
-                    && seg_ack == s.tcp.snd_nxt
-                {
-                    s.tcp.snd_una = seg_ack;
-                    s.tcp.rcv_nxt = seg_seq.wrapping_add(1);
-                    s.tcp.state = TcpState::Established;
-                    ack_to_send = Some((s.port, s.tcp.snd_nxt, s.tcp.rcv_nxt));
-                }
+        }) {
+            if (flags & TCP_RST) != 0 {
+                s.tcp.state = TcpState::Reset;
+                return;
             }
-            TcpState::Established | TcpState::PeerClosed => {
-                if (flags & TCP_ACK) != 0 {
-                    let acked = seg_ack.wrapping_sub(s.tcp.snd_una);
-                    let in_flight = s.tcp.snd_nxt.wrapping_sub(s.tcp.snd_una);
-                    if acked <= in_flight {
+
+            match s.tcp.state {
+                TcpState::SynSent => {
+                    if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
+                        && seg_ack == s.tcp.snd_nxt
+                    {
                         s.tcp.snd_una = seg_ack;
+                        s.tcp.rcv_nxt = seg_seq.wrapping_add(1);
+                        s.tcp.state = TcpState::Established;
+                        reply_to_send = Some((s.port, s.tcp.snd_nxt, s.tcp.rcv_nxt, TCP_ACK));
                     }
                 }
-
-                if seg_seq == s.tcp.rcv_nxt {
-                    if !payload.is_empty() {
-                        let space = TCP_MAX_RX_STREAM.saturating_sub(s.tcp.rx_stream.len());
-                        let take = payload.len().min(space);
-                        for &b in &payload[..take] {
-                            s.tcp.rx_stream.push_back(b);
+                TcpState::SynReceived => {
+                    if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
+                        reply_to_send =
+                            Some((s.port, s.tcp.snd_una, s.tcp.rcv_nxt, TCP_SYN | TCP_ACK));
+                    } else if (flags & TCP_ACK) != 0 && seg_ack == s.tcp.snd_nxt {
+                        s.tcp.snd_una = seg_ack;
+                        s.tcp.state = TcpState::Established;
+                        if seg_seq == s.tcp.rcv_nxt {
+                            if !payload.is_empty() {
+                                let space =
+                                    TCP_MAX_RX_STREAM.saturating_sub(s.tcp.rx_stream.len());
+                                let take = payload.len().min(space);
+                                for &b in &payload[..take] {
+                                    s.tcp.rx_stream.push_back(b);
+                                }
+                                s.tcp.rcv_nxt = s.tcp.rcv_nxt.wrapping_add(take as u32);
+                            }
+                            if (flags & TCP_FIN) != 0 {
+                                s.tcp.rcv_nxt = s.tcp.rcv_nxt.wrapping_add(1);
+                                s.tcp.state = TcpState::PeerClosed;
+                            }
+                            if !payload.is_empty() || (flags & TCP_FIN) != 0 {
+                                reply_to_send =
+                                    Some((s.port, s.tcp.snd_nxt, s.tcp.rcv_nxt, TCP_ACK));
+                            }
                         }
-                        s.tcp.rcv_nxt = s.tcp.rcv_nxt.wrapping_add(take as u32);
                     }
-                    if (flags & TCP_FIN) != 0 && s.tcp.state == TcpState::Established {
-                        s.tcp.rcv_nxt = s.tcp.rcv_nxt.wrapping_add(1);
-                        s.tcp.state = TcpState::PeerClosed;
-                    }
-                    if !payload.is_empty() || (flags & TCP_FIN) != 0 {
-                        ack_to_send = Some((s.port, s.tcp.snd_nxt, s.tcp.rcv_nxt));
-                    }
-                } else if !payload.is_empty() || (flags & TCP_FIN) != 0 {
-                    ack_to_send = Some((s.port, s.tcp.snd_nxt, s.tcp.rcv_nxt));
                 }
+                TcpState::Established | TcpState::PeerClosed => {
+                    if (flags & TCP_ACK) != 0 {
+                        let acked = seg_ack.wrapping_sub(s.tcp.snd_una);
+                        let in_flight = s.tcp.snd_nxt.wrapping_sub(s.tcp.snd_una);
+                        if acked <= in_flight {
+                            s.tcp.snd_una = seg_ack;
+                        }
+                    }
+
+                    if seg_seq == s.tcp.rcv_nxt {
+                        if !payload.is_empty() {
+                            let space = TCP_MAX_RX_STREAM.saturating_sub(s.tcp.rx_stream.len());
+                            let take = payload.len().min(space);
+                            for &b in &payload[..take] {
+                                s.tcp.rx_stream.push_back(b);
+                            }
+                            s.tcp.rcv_nxt = s.tcp.rcv_nxt.wrapping_add(take as u32);
+                        }
+                        if (flags & TCP_FIN) != 0 && s.tcp.state == TcpState::Established {
+                            s.tcp.rcv_nxt = s.tcp.rcv_nxt.wrapping_add(1);
+                            s.tcp.state = TcpState::PeerClosed;
+                        }
+                        if !payload.is_empty() || (flags & TCP_FIN) != 0 {
+                            reply_to_send = Some((s.port, s.tcp.snd_nxt, s.tcp.rcv_nxt, TCP_ACK));
+                        }
+                    } else if !payload.is_empty() || (flags & TCP_FIN) != 0 {
+                        reply_to_send = Some((s.port, s.tcp.snd_nxt, s.tcp.rcv_nxt, TCP_ACK));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        } else if (flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN
+            && socks.len() < MAX_SOCKETS
+            && let Some(listener_idx) = socks.iter().position(|s| {
+                s.kind == SocketKind::Tcp && s.tcp.state == TcpState::Listen && s.port == dst_port
+            })
+        {
+            if socks[listener_idx].tcp.accept_queue.len() < socks[listener_idx].tcp.listen_backlog {
+                let child_id = {
+                    let mut next = NEXT_SOCKET_ID.lock_irqsave();
+                    let id = *next;
+                    *next = next.wrapping_add(1).max(1);
+                    id
+                };
+                let iss = 0x5060_7000u32.wrapping_add(child_id.wrapping_mul(0x1_0000));
+                let rcv_nxt = seg_seq.wrapping_add(1);
+                socks[listener_idx].tcp.accept_queue.push_back(child_id);
+                let mut child_tcp = TcpConn::new();
+                child_tcp.state = TcpState::SynReceived;
+                child_tcp.local_ip = dst_ip;
+                child_tcp.remote_ip = src_ip;
+                child_tcp.remote_port = src_port;
+                child_tcp.snd_una = iss;
+                child_tcp.snd_nxt = iss.wrapping_add(1);
+                child_tcp.rcv_nxt = rcv_nxt;
+                child_tcp.is_child = true;
+                child_tcp.accepted = false;
+                socks.push(Socket {
+                    id: child_id,
+                    kind: SocketKind::Tcp,
+                    port: dst_port,
+                    queue: VecDeque::new(),
+                    tcp: child_tcp,
+                });
+                reply_to_send = Some((dst_port, iss, rcv_nxt, TCP_SYN | TCP_ACK));
+            }
         }
     }
 
-    if let Some((lport, seq, ack)) = ack_to_send {
-        let _ = send_tcp_segment(src_mac, src_ip, lport, src_port, seq, ack, TCP_ACK, &[]);
+    if let Some((lport, seq, ack, rflags)) = reply_to_send {
+        let mac = if is_local_ip(src_ip) {
+            [0x02, 0, 0, 0, 0, 1]
+        } else {
+            src_mac
+        };
+        let _ = send_tcp_segment(mac, src_ip, lport, src_port, seq, ack, rflags, &[]);
     }
 }
 
@@ -413,13 +511,13 @@ fn handle_ipv4(src_mac: [u8; 6], ip: &[u8]) {
     let mut dst_ip = [0u8; 4];
     src_ip.copy_from_slice(&ip[12..16]);
     dst_ip.copy_from_slice(&ip[16..20]);
-    if dst_ip != LOCAL_IP {
+    if !is_local_ip(dst_ip) {
         return;
     }
     let body = &ip[ihl..total_len];
     match ip[9] {
         IP_PROTO_ICMP => handle_icmp(src_mac, src_ip, body),
-        IP_PROTO_TCP => handle_tcp(src_mac, src_ip, body),
+        IP_PROTO_TCP => handle_tcp(src_mac, src_ip, dst_ip, body),
         IP_PROTO_UDP => {
             if body.len() < 8 {
                 return;
@@ -444,8 +542,16 @@ fn handle_ipv4(src_mac: [u8; 6], ip: &[u8]) {
     }
 }
 
-/// Drains pending RX frames and dispatches ARP / ICMP / UDP / TCP to their handlers.
+/// Drains pending loopback and NIC RX frames and dispatches ARP / ICMP / UDP / TCP.
 pub fn poll() {
+    for _ in 0..32 {
+        let pkt_opt = LOOPBACK_QUEUE.lock_irqsave().pop_front();
+        let Some(pkt) = pkt_opt else {
+            break;
+        };
+        handle_ipv4([0x02, 0, 0, 0, 0, 1], &pkt);
+    }
+
     let Some(local_mac) = virtio_net::mac_address() else {
         return;
     };
@@ -501,18 +607,58 @@ pub fn arp_resolve(target_ip: [u8; 4]) -> Result<[u8; 6], KernelError> {
     Err(KernelError::IoError)
 }
 
+fn resolve_dst_mac(dst_ip: [u8; 4]) -> Result<[u8; 6], KernelError> {
+    if is_local_ip(dst_ip) {
+        return Ok([0x02, 0, 0, 0, 0, 1]);
+    }
+    arp_resolve(next_hop_for(dst_ip))
+}
+
 fn send_ipv4(
     dst_mac: [u8; 6],
     dst_ip: [u8; 4],
     proto: u8,
     payload: &[u8],
 ) -> Result<(), KernelError> {
-    let local_mac = virtio_net::mac_address().ok_or(KernelError::NotFound)?;
+    send_ipv4_from(local_ip_for_dst(dst_ip), dst_mac, dst_ip, proto, payload)
+}
+
+fn send_ipv4_from(
+    src_ip: [u8; 4],
+    dst_mac: [u8; 6],
+    dst_ip: [u8; 4],
+    proto: u8,
+    payload: &[u8],
+) -> Result<(), KernelError> {
     let total_ip_len = IPV4_HEADER_LEN + payload.len();
     let total_frame_len = ETH_HEADER_LEN + total_ip_len;
     if total_frame_len > MAX_ETH_FRAME {
         return Err(KernelError::InvalidArgument);
     }
+
+    if is_local_ip(dst_ip) {
+        let mut pkt = Vec::with_capacity(total_ip_len);
+        pkt.resize(total_ip_len, 0);
+        pkt[0] = 0x45;
+        put_be_u16(&mut pkt, 2, total_ip_len as u16);
+        put_be_u16(&mut pkt, 4, 0x1234);
+        put_be_u16(&mut pkt, 6, 0x4000);
+        pkt[8] = 64;
+        pkt[9] = proto;
+        pkt[12..16].copy_from_slice(&src_ip);
+        pkt[16..20].copy_from_slice(&dst_ip);
+        let csum = inet_checksum(&pkt[..IPV4_HEADER_LEN]);
+        put_be_u16(&mut pkt, 10, csum);
+        pkt[IPV4_HEADER_LEN..].copy_from_slice(payload);
+        let mut q = LOOPBACK_QUEUE.lock_irqsave();
+        if q.len() >= MAX_LOOPBACK_PACKETS {
+            return Err(KernelError::Busy);
+        }
+        q.push_back(pkt);
+        return Ok(());
+    }
+
+    let local_mac = virtio_net::mac_address().ok_or(KernelError::NotFound)?;
 
     let mut frame = [0u8; MAX_ETH_FRAME];
     frame[0..6].copy_from_slice(&dst_mac);
@@ -526,7 +672,7 @@ fn send_ipv4(
     put_be_u16(ip, 6, 0x4000);
     ip[8] = 64;
     ip[9] = proto;
-    ip[12..16].copy_from_slice(&LOCAL_IP);
+    ip[12..16].copy_from_slice(&src_ip);
     ip[16..20].copy_from_slice(&dst_ip);
     let csum = inet_checksum(ip);
     put_be_u16(ip, 10, csum);
@@ -584,7 +730,7 @@ pub fn socket_bind(id: u32, port: u16) -> Result<(), KernelError> {
     };
     if socks
         .iter()
-        .any(|s| s.id != id && s.kind == kind && s.port == port)
+        .any(|s| s.id != id && s.kind == kind && s.port == port && !s.tcp.is_child)
     {
         return Err(KernelError::Busy);
     }
@@ -594,26 +740,160 @@ pub fn socket_bind(id: u32, port: u16) -> Result<(), KernelError> {
     Ok(())
 }
 
-pub fn socket_connect(id: u32, dst_ip: [u8; 4], dst_port: u16) -> Result<(), KernelError> {
-    if dst_port == 0 {
-        return Err(KernelError::InvalidArgument);
+fn alloc_ephemeral_tcp_port(socks: &[Socket], seed_id: u32) -> u16 {
+    let base = 45_000u16;
+    for step in 0..4096u16 {
+        let candidate = base.wrapping_add(((seed_id as u16).wrapping_add(step)) & 0x0FFF);
+        if !socks
+            .iter()
+            .any(|s| s.kind == SocketKind::Tcp && s.port == candidate)
+        {
+            return candidate;
+        }
     }
-    let dst_mac = arp_resolve(next_hop_for(dst_ip))?;
+    base.wrapping_add((seed_id as u16) & 0x0FFF)
+}
 
-    let (local_port, iss) = {
-        let mut socks = SOCKETS.lock_irqsave();
+pub fn socket_listen(id: u32, backlog: usize) -> Result<(), KernelError> {
+    let mut socks = SOCKETS.lock_irqsave();
+    let cur_port = {
         let s = socks
-            .iter_mut()
+            .iter()
             .find(|s| s.id == id)
             .ok_or(KernelError::BadHandle)?;
         if s.kind != SocketKind::Tcp {
             return Err(KernelError::NotSupported);
         }
-        if s.port == 0 {
-            s.port = 45_000 + (id as u16 & 0x0FFF);
+        if !matches!(s.tcp.state, TcpState::Closed | TcpState::Listen) {
+            return Err(KernelError::InvalidArgument);
         }
+        s.port
+    };
+    let assigned_port = if cur_port == 0 {
+        alloc_ephemeral_tcp_port(&socks, id)
+    } else {
+        cur_port
+    };
+    if let Some(s) = socks.iter_mut().find(|s| s.id == id) {
+        s.port = assigned_port;
+        s.tcp.state = TcpState::Listen;
+        s.tcp.listen_backlog = backlog.clamp(1, 16);
+    }
+    Ok(())
+}
+
+pub fn socket_accept(
+    id: u32,
+    nonblock: bool,
+) -> Result<(SocketObject, [u8; 4], u16), KernelError> {
+    for iter in 0..RECV_SPIN_LIMIT {
+        poll();
+        {
+            let mut socks = SOCKETS.lock_irqsave();
+            let listener_pos = socks
+                .iter()
+                .position(|s| s.id == id)
+                .ok_or(KernelError::BadHandle)?;
+            if socks[listener_pos].kind != SocketKind::Tcp {
+                return Err(KernelError::NotSupported);
+            }
+            if socks[listener_pos].tcp.state != TcpState::Listen {
+                return Err(KernelError::InvalidArgument);
+            }
+
+            // Drop any half-open child sockets that were RST before accept.
+            let mut k = 0usize;
+            while k < socks[listener_pos].tcp.accept_queue.len() {
+                let cid = socks[listener_pos].tcp.accept_queue[k];
+                let dead = socks
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .is_none_or(|c| c.tcp.state == TcpState::Reset);
+                if dead {
+                    socks[listener_pos].tcp.accept_queue.remove(k);
+                    socks.retain(|c| c.id != cid);
+                    let Some(new_pos) = socks.iter().position(|s| s.id == id) else {
+                        return Err(KernelError::BadHandle);
+                    };
+                    if new_pos != listener_pos {
+                        break;
+                    }
+                } else {
+                    k += 1;
+                }
+            }
+
+            let Some(listener_pos) = socks.iter().position(|s| s.id == id) else {
+                return Err(KernelError::BadHandle);
+            };
+            let mut ready_q_idx = None;
+            for (qi, &cid) in socks[listener_pos].tcp.accept_queue.iter().enumerate() {
+                if socks.iter().any(|c| {
+                    c.id == cid
+                        && matches!(c.tcp.state, TcpState::Established | TcpState::PeerClosed)
+                }) {
+                    ready_q_idx = Some((qi, cid));
+                    break;
+                }
+            }
+
+            if let Some((qi, cid)) = ready_q_idx {
+                socks[listener_pos].tcp.accept_queue.remove(qi);
+                if let Some(child) = socks.iter_mut().find(|c| c.id == cid) {
+                    child.tcp.accepted = true;
+                    let rip = child.tcp.remote_ip;
+                    let rport = child.tcp.remote_port;
+                    return Ok((SocketObject { id: cid }, rip, rport));
+                }
+            }
+        }
+
+        if nonblock {
+            return Err(KernelError::WouldBlock);
+        }
+        if (iter & 0x3F) == 0x3F {
+            crate::task::yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+    Err(KernelError::WouldBlock)
+}
+
+pub fn socket_connect(id: u32, dst_ip: [u8; 4], dst_port: u16) -> Result<(), KernelError> {
+    if dst_port == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let dst_mac = resolve_dst_mac(dst_ip)?;
+
+    let (local_port, iss) = {
+        let mut socks = SOCKETS.lock_irqsave();
+        let cur_port = {
+            let s = socks
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or(KernelError::BadHandle)?;
+            if s.kind != SocketKind::Tcp {
+                return Err(KernelError::NotSupported);
+            }
+            if s.tcp.state == TcpState::Listen {
+                return Err(KernelError::InvalidArgument);
+            }
+            s.port
+        };
+        let assigned_port = if cur_port == 0 {
+            alloc_ephemeral_tcp_port(&socks, id)
+        } else {
+            cur_port
+        };
+        let s = socks
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(KernelError::BadHandle)?;
+        s.port = assigned_port;
         let iss = 0x1020_3000u32.wrapping_add(id.wrapping_mul(0x1_0000));
         s.tcp.state = TcpState::SynSent;
+        s.tcp.local_ip = local_ip_for_dst(dst_ip);
         s.tcp.remote_ip = dst_ip;
         s.tcp.remote_port = dst_port;
         s.tcp.snd_una = iss;
@@ -627,7 +907,7 @@ pub fn socket_connect(id: u32, dst_ip: [u8; 4], dst_port: u16) -> Result<(), Ker
 
     for _attempt in 0..3 {
         send_tcp_segment(dst_mac, dst_ip, local_port, dst_port, iss, 0, TCP_SYN, &[])?;
-        for _ in 0..1_000_000u32 {
+        for iter in 0..1_000_000u32 {
             poll();
             let st = SOCKETS
                 .lock_irqsave()
@@ -637,7 +917,13 @@ pub fn socket_connect(id: u32, dst_ip: [u8; 4], dst_port: u16) -> Result<(), Ker
             match st {
                 Some(TcpState::Established) | Some(TcpState::PeerClosed) => return Ok(()),
                 Some(TcpState::Reset) | None => return Err(KernelError::IoError),
-                _ => core::hint::spin_loop(),
+                _ => {
+                    if (iter & 0xFF) == 0xFF {
+                        crate::task::yield_now();
+                    } else {
+                        core::hint::spin_loop();
+                    }
+                }
             }
         }
     }
@@ -666,7 +952,7 @@ pub fn socket_stream_write(id: u32, data: &[u8]) -> Result<usize, KernelError> {
         }
         (s.tcp.remote_ip, s.tcp.remote_port, s.port)
     };
-    let dst_mac = arp_resolve(next_hop_for(dst_ip))?;
+    let dst_mac = resolve_dst_mac(dst_ip)?;
 
     let mut sent = 0usize;
     while sent < data.len() {
@@ -699,7 +985,7 @@ pub fn socket_stream_write(id: u32, data: &[u8]) -> Result<usize, KernelError> {
                 TCP_PSH | TCP_ACK,
                 chunk,
             )?;
-            for _ in 0..800_000u32 {
+            for iter in 0..800_000u32 {
                 poll();
                 let done = SOCKETS
                     .lock_irqsave()
@@ -710,7 +996,11 @@ pub fn socket_stream_write(id: u32, data: &[u8]) -> Result<usize, KernelError> {
                     acked = true;
                     break;
                 }
-                core::hint::spin_loop();
+                if (iter & 0xFF) == 0xFF {
+                    crate::task::yield_now();
+                } else {
+                    core::hint::spin_loop();
+                }
             }
             if acked {
                 break;
@@ -732,7 +1022,7 @@ pub fn socket_stream_read(id: u32, out: &mut [u8]) -> Result<usize, KernelError>
     if out.is_empty() {
         return Ok(0);
     }
-    for _ in 0..RECV_SPIN_LIMIT {
+    for iter in 0..RECV_SPIN_LIMIT {
         poll();
         {
             let mut socks = SOCKETS.lock_irqsave();
@@ -756,18 +1046,28 @@ pub fn socket_stream_read(id: u32, out: &mut [u8]) -> Result<usize, KernelError>
             if s.tcp.state == TcpState::PeerClosed {
                 return Ok(0);
             }
-            if s.tcp.state == TcpState::Reset || s.tcp.state == TcpState::Closed {
+            if matches!(s.tcp.state, TcpState::Reset | TcpState::Closed | TcpState::Listen) {
                 return Err(KernelError::IoError);
             }
         }
-        core::hint::spin_loop();
+        if (iter & 0x3F) == 0x3F {
+            crate::task::yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
     }
     Err(KernelError::WouldBlock)
 }
 
 pub fn socket_close(id: u32) {
+    let mut unaccepted: Vec<u32> = Vec::new();
     let fin_info = {
         let mut socks = SOCKETS.lock_irqsave();
+        if let Some(s) = socks.iter().find(|s| s.id == id)
+            && s.tcp.state == TcpState::Listen
+        {
+            unaccepted.extend(s.tcp.accept_queue.iter().copied());
+        }
         let info = socks.iter().find(|s| s.id == id).and_then(|s| {
             if s.kind == SocketKind::Tcp
                 && !s.tcp.write_closed
@@ -788,8 +1088,12 @@ pub fn socket_close(id: u32) {
         info
     };
 
+    for cid in unaccepted {
+        socket_close(cid);
+    }
+
     if let Some((rip, rport, lport, seq, ack)) = fin_info {
-        if let Ok(mac) = arp_resolve(next_hop_for(rip)) {
+        if let Ok(mac) = resolve_dst_mac(rip) {
             let _ = send_tcp_segment(mac, rip, lport, rport, seq, ack, TCP_FIN | TCP_ACK, &[]);
         }
     }
@@ -804,6 +1108,16 @@ pub fn socket_local_addr(id: u32) -> Result<([u8; 4], u16), KernelError> {
         .map(|s| {
             if s.port == 0 {
                 ([0; 4], 0)
+            } else if s.kind == SocketKind::Tcp
+                && matches!(
+                    s.tcp.state,
+                    TcpState::SynSent
+                        | TcpState::SynReceived
+                        | TcpState::Established
+                        | TcpState::PeerClosed
+                )
+            {
+                (s.tcp.local_ip, s.port)
             } else {
                 (LOCAL_IP, s.port)
             }
@@ -875,7 +1189,7 @@ pub fn socket_shutdown(id: u32, how: u8) -> Result<(), KernelError> {
     };
 
     if let Some((rip, rport, lport, seq, ack)) = fin_info {
-        if let Ok(mac) = arp_resolve(next_hop_for(rip)) {
+        if let Ok(mac) = resolve_dst_mac(rip) {
             let _ = send_tcp_segment(mac, rip, lport, rport, seq, ack, TCP_FIN | TCP_ACK, &[]);
         }
     }
@@ -884,14 +1198,25 @@ pub fn socket_shutdown(id: u32, how: u8) -> Result<(), KernelError> {
 
 pub fn socket_has_data(id: u32) -> bool {
     poll();
-    SOCKETS
-        .lock_irqsave()
-        .iter()
-        .find(|s| s.id == id)
-        .is_some_and(|s| match s.kind {
-            SocketKind::Tcp => !s.tcp.rx_stream.is_empty() || s.tcp.state == TcpState::PeerClosed,
-            SocketKind::Udp | SocketKind::Icmp => !s.queue.is_empty(),
-        })
+    let socks = SOCKETS.lock_irqsave();
+    let Some(s) = socks.iter().find(|s| s.id == id) else {
+        return false;
+    };
+    match s.kind {
+        SocketKind::Tcp => {
+            if s.tcp.state == TcpState::Listen {
+                s.tcp.accept_queue.iter().any(|&cid| {
+                    socks.iter().any(|c| {
+                        c.id == cid
+                            && matches!(c.tcp.state, TcpState::Established | TcpState::PeerClosed)
+                    })
+                })
+            } else {
+                !s.tcp.rx_stream.is_empty() || s.tcp.state == TcpState::PeerClosed
+            }
+        }
+        SocketKind::Udp | SocketKind::Icmp => !s.queue.is_empty(),
+    }
 }
 
 pub fn socket_send_to(
@@ -916,7 +1241,7 @@ pub fn socket_send_to(
         (s.kind, s.port)
     };
 
-    let dst_mac = arp_resolve(next_hop_for(dst_ip))?;
+    let dst_mac = resolve_dst_mac(dst_ip)?;
     match kind {
         SocketKind::Udp => {
             if data.len() > MAX_UDP_PAYLOAD {
@@ -1024,6 +1349,18 @@ impl KernelObject for SocketObject {
 
     fn connect_remote(&self, ip: [u8; 4], port: u16) -> Result<(), KernelError> {
         socket_connect(self.id, ip, port)
+    }
+
+    fn listen_stream(&self, backlog: usize) -> Result<(), KernelError> {
+        socket_listen(self.id, backlog)
+    }
+
+    fn accept_stream(
+        &self,
+        nonblock: bool,
+    ) -> Result<(Arc<dyn KernelObject>, [u8; 4], u16), KernelError> {
+        let (child_obj, rip, rport) = socket_accept(self.id, nonblock)?;
+        Ok((Arc::new(child_obj), rip, rport))
     }
 
     fn send_to(&self, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, KernelError> {

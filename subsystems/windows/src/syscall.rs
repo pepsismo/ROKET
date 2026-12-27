@@ -28,6 +28,8 @@ const SSN_WS_CLOSESOCKET: u64 = 0x1014;
 const SSN_WS_CONNECT: u64 = 0x1015;
 const SSN_WS_SEND: u64 = 0x1016;
 const SSN_WS_RECV: u64 = 0x1017;
+const SSN_WS_LISTEN: u64 = 0x1018;
+const SSN_WS_ACCEPT: u64 = 0x1019;
 const SSN_WS_STARTUP: u64 = 0x1020;
 const SSN_WS_CLEANUP: u64 = 0x1021;
 
@@ -790,6 +792,59 @@ fn ws_bind(ops: &dyn SyscallHost, s: u64, name: u64, namelen: u64) -> u64 {
         Ok(()) => 0,
         Err(_) => SOCKET_ERROR,
     }
+}
+
+fn ws_listen(ops: &dyn SyscallHost, s: u64, backlog_raw: u64) -> u64 {
+    let Some(h) = ws_handle(s) else {
+        return SOCKET_ERROR;
+    };
+    let backlog = (backlog_raw as i32).max(1) as usize;
+    match ops.socket_listen(h, backlog) {
+        Ok(()) => 0,
+        Err(_) => SOCKET_ERROR,
+    }
+}
+
+fn ws_accept(ops: &dyn SyscallHost, s: u64, addr_ptr: u64, addrlen_ptr: u64) -> u64 {
+    let Some(h) = ws_handle(s) else {
+        return INVALID_SOCKET;
+    };
+    if addr_ptr != 0 && addrlen_ptr == 0 {
+        return INVALID_SOCKET;
+    }
+    let mut caller_len = 0usize;
+    if addr_ptr != 0 {
+        let mut raw_len = [0u8; 4];
+        if ops.copy_from_user(&mut raw_len, addrlen_ptr).is_err() {
+            return INVALID_SOCKET;
+        }
+        let len_i32 = i32::from_le_bytes(raw_len);
+        if len_i32 < 0 {
+            return INVALID_SOCKET;
+        }
+        caller_len = len_i32 as usize;
+    }
+
+    let Ok((new_kh, rip, rport)) = ops.socket_accept(h) else {
+        return INVALID_SOCKET;
+    };
+
+    if addr_ptr != 0 {
+        let mut sa = [0u8; SOCKADDR_IN_LEN];
+        sa[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        sa[2..4].copy_from_slice(&rport.to_be_bytes());
+        sa[4..8].copy_from_slice(&rip);
+        let copy_len = caller_len.min(SOCKADDR_IN_LEN);
+        if (copy_len > 0 && ops.copy_to_user(addr_ptr, &sa[..copy_len]).is_err())
+            || ops
+                .copy_to_user(addrlen_ptr, &(SOCKADDR_IN_LEN as u32).to_le_bytes())
+                .is_err()
+        {
+            let _ = ops.close_handle(new_kh);
+            return INVALID_SOCKET;
+        }
+    }
+    u64::from(new_kh) << 2
 }
 
 fn ws_sendto(ops: &dyn SyscallHost, s: u64, buf: u64, len: u64, user_rsp: u64) -> u64 {
@@ -2523,6 +2578,8 @@ pub fn dispatch64(
         SSN_WS_CONNECT => ws_connect(ops, r10, rdx, r8),
         SSN_WS_SEND => ws_send(ops, r10, rdx, r8),
         SSN_WS_RECV => ws_recv(ops, r10, rdx, r8),
+        SSN_WS_LISTEN => ws_listen(ops, r10, rdx),
+        SSN_WS_ACCEPT => ws_accept(ops, r10, rdx, r8),
         SSN_K32_HEAP_ALLOC => k32_heap_alloc(ops, r10, rdx, r8),
         SSN_K32_HEAP_FREE => k32_heap_free(ops, r10, rdx, r8),
         SSN_K32_SLEEP => {

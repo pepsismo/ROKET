@@ -154,6 +154,17 @@ pub trait SyscallHost {
     fn socket_local_addr(&self, handle: u32) -> Result<([u8; 4], u16), HostError>;
     fn socket_peer_addr(&self, handle: u32) -> Result<([u8; 4], u16), HostError>;
     fn socket_shutdown(&self, handle: u32, how: u8) -> Result<(), HostError>;
+    fn socket_listen(&self, _handle: u32, _backlog: usize) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn socket_accept(
+        &self,
+        _handle: u32,
+        _cloexec: bool,
+        _nonblock: bool,
+    ) -> Result<(u32, [u8; 4], u16), HostError> {
+        Err(HostError::NotSupported)
+    }
     fn copy_from_user(&self, dst: &mut [u8], user_src: u64) -> Result<(), HostError>;
     fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), HostError>;
     fn open_file(&self, path: &str, flags: OpenFlags) -> Result<u32, HostError>;

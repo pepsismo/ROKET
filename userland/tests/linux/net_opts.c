@@ -20,6 +20,18 @@ static inline long syscall3(long nr, long a0, long a1, long a2) {
     return ret;
 }
 
+static inline long syscall4(long nr, long a0, long a1, long a2, long a3) {
+    long ret;
+    register long r10 __asm__("r10") = a3;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
 static inline long syscall6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     long ret;
     register long r10 __asm__("r10") = a3;
@@ -138,9 +150,75 @@ __attribute__((used)) static int run_net_opts_tests(void) {
     }
     if (!contains(rx, got, "HTTP/1.0 200 OK") || !contains(rx, got, "roket-tcp-http-ok")) return 26;
     if (syscall2(3, t, 0) != 0) return 27;
-
     if (syscall2(3, u, 0) != 0) return 28;
-    puts_raw("[TEST:linux-net-opts] PASS (getsockname+getpeername+shutdown+ENOTCONN+EINVAL)\n");
+
+    /* 3. Passive TCP Server: listen(50) + accept4(288) serving BOTH a Linux client AND a Windows PE32+ Winsock2 client over 127.0.0.1:9090! */
+    long srv = syscall3(41, 2, 1, 6);
+    if (srv < 3) return 29;
+    len = sizeof(sa);
+    if (syscall3(43, srv, (long)(uintptr_t)&sa, (long)(uintptr_t)&len) != -22) return 30; /* EINVAL before listen */
+
+    struct sockaddr_in laddr = { 2, (uint16_t)__builtin_bswap16(9090), {127, 0, 0, 1}, {0} };
+    if (syscall3(49, srv, (long)(uintptr_t)&laddr, 16) != 0) return 31;
+    if (syscall2(50, srv, 4) != 0) return 32; /* listen(srv, 4) */
+
+    /* Non-blocking accept4 on empty queue -> -EAGAIN (-11) */
+    if (syscall3(72, srv, 4 /* F_SETFL */, 0x800 /* O_NONBLOCK */) != 0) return 33;
+    len = sizeof(sa);
+    if (syscall4(288, srv, (long)(uintptr_t)&sa, (long)(uintptr_t)&len, 0x80800 /* SOCK_CLOEXEC|SOCK_NONBLOCK */) != -11) return 34;
+    if (syscall3(72, srv, 4 /* F_SETFL */, 0) != 0) return 35;
+
+    /* Client 1: forked Linux TCP client connecting to 127.0.0.1:9090 */
+    long cpid1 = syscall2(57, 0, 0);
+    if (cpid1 < 0) return 36;
+    if (cpid1 == 0) {
+        syscall2(3, srv, 0);
+        long cli = syscall3(41, 2, 1, 6);
+        if (cli < 0) sys_exit(1);
+        if (syscall3(42, cli, (long)(uintptr_t)&laddr, 16) != 0) sys_exit(2);
+        if (syscall3(1, cli, (long)(uintptr_t)"linux-syn", 9) != 9) sys_exit(3);
+        char crx[32] = {0};
+        if (syscall3(0, cli, (long)(uintptr_t)crx, sizeof(crx)) != 10) sys_exit(4);
+        if (!contains(crx, 10, "linux-pong")) sys_exit(5);
+        syscall2(3, cli, 0);
+        sys_exit(0);
+    }
+
+    len = sizeof(sa);
+    long cfd1 = syscall4(288, srv, (long)(uintptr_t)&sa, (long)(uintptr_t)&len, 0x80000 /* SOCK_CLOEXEC */);
+    if (cfd1 < 0 || !ip_eq(sa.sin_addr, 127, 0, 0, 1) || len != 16) return 37;
+    if (syscall3(72, cfd1, 1 /* F_GETFD */, 0) != 1 /* FD_CLOEXEC */) return 38;
+    char sbuf1[32] = {0};
+    if (syscall3(0, cfd1, (long)(uintptr_t)sbuf1, sizeof(sbuf1)) != 9 || !contains(sbuf1, 9, "linux-syn")) return 39;
+    if (syscall3(1, cfd1, (long)(uintptr_t)"linux-pong", 10) != 10) return 40;
+    syscall2(3, cfd1, 0);
+    int wst1 = -1;
+    if (syscall3(61, cpid1, (long)(uintptr_t)&wst1, 0) != cpid1 || ((wst1 >> 8) & 0xFF) != 0) return 41;
+
+    /* Client 2: cross-ABI Windows PE32+ Winsock2 client (`/c/Windows/System32/win_net.exe --client-9090`)! */
+    long cpid2 = syscall2(57, 0, 0);
+    if (cpid2 < 0) return 42;
+    if (cpid2 == 0) {
+        syscall2(3, srv, 0);
+        const char *wargv[3] = { "/c/Windows/System32/win_net.exe", "--client-9090", NULL };
+        syscall3(59, (long)(uintptr_t)wargv[0], (long)(uintptr_t)wargv, 0);
+        sys_exit(99);
+    }
+
+    len = sizeof(sa);
+    long cfd2 = syscall3(43, srv, (long)(uintptr_t)&sa, (long)(uintptr_t)&len);
+    if (cfd2 < 0 || !ip_eq(sa.sin_addr, 127, 0, 0, 1)) return 43;
+    char sbuf2[32] = {0};
+    long rn2 = syscall3(0, cfd2, (long)(uintptr_t)sbuf2, sizeof(sbuf2));
+    if (rn2 != 18 || !contains(sbuf2, 18, "win32-to-linux-tcp")) return 44;
+    const char srep2[] = "roket-cross-abi-tcp-ok";
+    if (syscall3(1, cfd2, (long)(uintptr_t)srep2, sizeof(srep2) - 1) != (long)(sizeof(srep2) - 1)) return 45;
+    syscall2(3, cfd2, 0);
+    int wst2 = -1;
+    if (syscall3(61, cpid2, (long)(uintptr_t)&wst2, 0) != cpid2 || ((wst2 >> 8) & 0xFF) != 0) return 46;
+
+    syscall2(3, srv, 0);
+    puts_raw("[TEST:linux-net-opts] PASS (listen+accept4+loopback+cross-abi-win32-tcp+getsockname+shutdown)\n");
     return 0;
 }
 

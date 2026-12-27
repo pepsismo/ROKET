@@ -682,11 +682,31 @@ impl Fat32Volume {
                 write_le_u16(&mut table, off + 20, ((new_first >> 16) & 0xFFFF) as u16);
                 write_le_u16(&mut table, off + 26, (new_first & 0xFFFF) as u16);
                 write_le_u32(&mut table, off + 28, size_u32);
-                self.flush_dir_slots(&clusters, &table, existing.short_slot, existing.short_slot)
+                if let Err(e) =
+                    self.flush_dir_slots(&clusters, &table, existing.short_slot, existing.short_slot)
+                {
+                    if new_first >= 2 {
+                        let _ = self.free_chain(new_first);
+                    }
+                    return Err(e);
+                }
+                Ok(())
             }
             Err(KernelError::NotFound) => {
                 let first_cluster = self.write_data_chain(data)?;
-                self.insert_named_entry(dir_cluster, leaf, ATTR_ARCHIVE, first_cluster, size_u32)
+                if let Err(e) = self.insert_named_entry(
+                    dir_cluster,
+                    leaf,
+                    ATTR_ARCHIVE,
+                    first_cluster,
+                    size_u32,
+                ) {
+                    if first_cluster >= 2 {
+                        let _ = self.free_chain(first_cluster);
+                    }
+                    return Err(e);
+                }
+                Ok(())
             }
             Err(e) => Err(e),
         }

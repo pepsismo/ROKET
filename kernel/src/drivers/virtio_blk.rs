@@ -442,7 +442,7 @@ pub fn read_sectors(start_sector: u64, buf: &mut [u8]) -> Result<(), KernelError
 
             // Poll Used ring until device completes the request.
             let mut completed = false;
-            for _ in 0..10_000_000u32 {
+            for _ in 0..200_000_000u32 {
                 let used_idx = ptr::read_volatile(ptr::addr_of!((*dev.used_virt).idx));
                 if used_idx != dev.last_used_idx {
                     dev.last_used_idx = used_idx;
@@ -558,7 +558,7 @@ pub fn write_sectors(start_sector: u64, buf: &[u8]) -> Result<(), KernelError> {
 
             // Poll Used ring until device completes the write.
             let mut completed = false;
-            for _ in 0..10_000_000u32 {
+            for _ in 0..200_000_000u32 {
                 let used_idx = ptr::read_volatile(ptr::addr_of!((*dev.used_virt).idx));
                 if used_idx != dev.last_used_idx {
                     dev.last_used_idx = used_idx;

@@ -1376,6 +1376,45 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         obj.shutdown(how).map_err(map_kernel_err)
     }
 
+    fn socket_listen(&self, handle: u32, backlog: usize) -> Result<(), roket_linux::HostError> {
+        let obj = socket_object(handle)?;
+        obj.listen_stream(backlog).map_err(map_kernel_err)
+    }
+
+    fn socket_accept(
+        &self,
+        handle: u32,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(u32, [u8; 4], u16), roket_linux::HostError> {
+        let listener_nonblock = self.get_handle_flags(handle)?.nonblock;
+        let obj = socket_object(handle)?;
+        let (child_obj, rip, rport) = obj
+            .accept_stream(listener_nonblock)
+            .map_err(map_kernel_err)?;
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let status_bits = if nonblock {
+            object::HandleStatus::NONBLOCK
+        } else {
+            0
+        };
+        let new_fd = proc
+            .objects
+            .lock_irqsave()
+            .insert_from_with_flags(
+                3,
+                child_obj,
+                object::Rights::READ
+                    | object::Rights::WRITE
+                    | object::Rights::DUP
+                    | object::Rights::CLOSE,
+                cloexec,
+                status_bits,
+            )
+            .map_err(map_kernel_err)?;
+        Ok((new_fd.0, rip, rport))
+    }
+
     fn remove_path(&self, path: &str) -> Result<(), roket_linux::HostError> {
         let resolved = resolve_for_current(path);
         fs::remove(&resolved).map_err(map_kernel_err)
@@ -3103,6 +3142,16 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
             .map_err(map_linux_err_to_win)
     }
 
+    fn socket_listen(&self, handle: u32, backlog: usize) -> Result<(), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_listen(self, handle, backlog)
+            .map_err(map_linux_err_to_win)
+    }
+
+    fn socket_accept(&self, handle: u32) -> Result<(u32, [u8; 4], u16), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_accept(self, handle, false, false)
+            .map_err(map_linux_err_to_win)
+    }
+
     fn current_teb_base(&self) -> u64 {
         let gs = task::current_gs_base();
         if gs != 0 { gs } else { 0x0000_7FFF_E000_1000 }
@@ -3346,6 +3395,16 @@ impl roket_macos::SyscallHost for NeutralSyscallHost {
         buf: &mut [u8],
     ) -> Result<(usize, [u8; 4], u16), roket_macos::HostError> {
         <Self as roket_linux::SyscallHost>::socket_recv_from(self, handle, buf)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn socket_listen(&self, handle: u32, backlog: usize) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_listen(self, handle, backlog)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn socket_accept(&self, handle: u32) -> Result<(u32, [u8; 4], u16), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::socket_accept(self, handle, false, false)
             .map_err(map_linux_err_to_mac)
     }
 

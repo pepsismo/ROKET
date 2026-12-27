@@ -37,10 +37,12 @@ const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
 const SYS_SOCKET: u64 = 41;
 const SYS_CONNECT: u64 = 42;
+const SYS_ACCEPT: u64 = 43;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
 const SYS_SHUTDOWN: u64 = 48;
 const SYS_BIND: u64 = 49;
+const SYS_LISTEN: u64 = 50;
 const SYS_GETSOCKNAME: u64 = 51;
 const SYS_GETPEERNAME: u64 = 52;
 const SYS_CLONE: u64 = 56;
@@ -92,6 +94,7 @@ const SYS_READLINKAT: u64 = 267;
 const SYS_FACCESSAT: u64 = 269;
 const SYS_PPOLL: u64 = 271;
 const SYS_SET_ROBUST_LIST: u64 = 273;
+const SYS_ACCEPT4: u64 = 288;
 const SYS_DUP3: u64 = 292;
 const SYS_PIPE2: u64 = 293;
 const SYS_PRLIMIT64: u64 = 302;
@@ -1557,6 +1560,8 @@ const AF_INET: u64 = 2;
 const SOCK_TYPE_MASK: u64 = 0xF;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
+const SOCK_NONBLOCK: u64 = 0x800;
+const SOCK_CLOEXEC: u64 = 0x80000;
 const IPPROTO_ICMP: u64 = 1;
 const IPPROTO_TCP: u64 = 6;
 const IPPROTO_UDP: u64 = 17;
@@ -1621,6 +1626,75 @@ fn sys_bind(ops: &dyn SyscallHost, fd_raw: u64, addr_ptr: u64, addr_len: u64) ->
         Ok(()) => 0,
         Err(err) => to_neg_errno(err),
     }
+}
+
+fn sys_listen(ops: &dyn SyscallHost, fd_raw: u64, backlog_raw: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let backlog = (backlog_raw as i32).max(1) as usize;
+    match ops.socket_listen(fd, backlog) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_accept4(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+    flags: u64,
+) -> i64 {
+    if (flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK)) != 0 {
+        return -EINVAL;
+    }
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    if addr_ptr != 0 && addrlen_ptr == 0 {
+        return -EFAULT;
+    }
+    let mut caller_len = 0usize;
+    if addr_ptr != 0 {
+        let mut raw_len = [0u8; 4];
+        if let Err(err) = ops.copy_from_user(&mut raw_len, addrlen_ptr) {
+            return to_neg_errno(err);
+        }
+        let len_i32 = i32::from_le_bytes(raw_len);
+        if len_i32 < 0 {
+            return -EINVAL;
+        }
+        caller_len = len_i32 as usize;
+    }
+
+    let cloexec = (flags & SOCK_CLOEXEC) != 0;
+    let nonblock = (flags & SOCK_NONBLOCK) != 0;
+    let (new_fd, rip, rport) = match ops.socket_accept(fd, cloexec, nonblock) {
+        Ok(v) => v,
+        Err(err) => return to_neg_errno(err),
+    };
+
+    if addr_ptr != 0 {
+        let mut sa = [0u8; SOCKADDR_IN_LEN];
+        sa[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        sa[2..4].copy_from_slice(&rport.to_be_bytes());
+        sa[4..8].copy_from_slice(&rip);
+        let copy_len = caller_len.min(SOCKADDR_IN_LEN);
+        if copy_len > 0
+            && let Err(err) = ops.copy_to_user(addr_ptr, &sa[..copy_len])
+        {
+            let _ = ops.close_handle(new_fd);
+            return to_neg_errno(err);
+        }
+        if let Err(err) =
+            ops.copy_to_user(addrlen_ptr, &(SOCKADDR_IN_LEN as u32).to_le_bytes())
+        {
+            let _ = ops.close_handle(new_fd);
+            return to_neg_errno(err);
+        }
+    }
+    i64::from(new_fd)
 }
 
 fn sys_sendto(
@@ -2687,7 +2761,9 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_GETPID => ops.current_pid() as i64,
         SYS_SOCKET => sys_socket(ops, args[0], args[1], args[2]),
         SYS_CONNECT => sys_connect(ops, args[0], args[1], args[2]),
+        SYS_ACCEPT => sys_accept4(ops, args[0], args[1], args[2], 0),
         SYS_BIND => sys_bind(ops, args[0], args[1], args[2]),
+        SYS_LISTEN => sys_listen(ops, args[0], args[1]),
         SYS_SENDTO => sys_sendto(ops, args[0], args[1], args[2], args[4], args[5]),
         SYS_RECVFROM => sys_recvfrom(ops, args[0], args[1], args[2], args[4], args[5]),
         SYS_GETSOCKNAME => sys_getsockname(ops, args[0], args[1], args[2]),
@@ -2747,6 +2823,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_FACCESSAT => sys_faccessat(ops, args[0], args[1], args[2]),
         SYS_PPOLL => sys_ppoll(ops, args[0], args[1], args[2]),
         SYS_SET_ROBUST_LIST => sys_set_robust_list(args[1]),
+        SYS_ACCEPT4 => sys_accept4(ops, args[0], args[1], args[2], args[3]),
         SYS_DUP3 => sys_dup3(ops, args[0], args[1], args[2]),
         SYS_PIPE2 => sys_pipe2(ops, args[0], args[1]),
         SYS_PRLIMIT64 => sys_prlimit64(ops, args[1], args[3]),

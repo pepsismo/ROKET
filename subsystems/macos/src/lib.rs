@@ -197,6 +197,12 @@ pub trait SyscallHost {
         handle: u32,
         buf: &mut [u8],
     ) -> Result<(usize, [u8; 4], u16), HostError>;
+    fn socket_listen(&self, _handle: u32, _backlog: usize) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn socket_accept(&self, _handle: u32) -> Result<(u32, [u8; 4], u16), HostError> {
+        Err(HostError::NotSupported)
+    }
     fn copy_from_user(&self, dst: &mut [u8], user_src: u64) -> Result<(), HostError>;
     fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), HostError>;
     fn open_file(&self, path: &str, flags: OpenFlags) -> Result<u32, HostError>;

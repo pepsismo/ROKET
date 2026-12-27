@@ -18,6 +18,7 @@ const BSD_UNLINK: u64 = 10;
 const BSD_CHDIR: u64 = 12;
 const BSD_GETPID: u64 = 20;
 const BSD_RECVFROM: u64 = 29;
+const BSD_ACCEPT: u64 = 30;
 const BSD_ACCESS: u64 = 33;
 const BSD_DUP: u64 = 41;
 const BSD_PIPE: u64 = 42;
@@ -30,6 +31,7 @@ const BSD_FCNTL: u64 = 92;
 const BSD_SOCKET: u64 = 97;
 const BSD_CONNECT: u64 = 98;
 const BSD_BIND: u64 = 104;
+const BSD_LISTEN: u64 = 106;
 const BSD_RENAME: u64 = 128;
 const BSD_SENDTO: u64 = 133;
 const BSD_MKDIR: u64 = 136;
@@ -590,6 +592,68 @@ fn sys_bind(ops: &dyn SyscallHost, fd_raw: u64, addr_ptr: u64, addr_len: u64) ->
         Ok(()) => SyscallOutcome::ok(0),
         Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
     }
+}
+
+fn sys_listen(ops: &dyn SyscallHost, fd_raw: u64, backlog_raw: u64) -> SyscallOutcome {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return SyscallOutcome::err(EBADF);
+    };
+    let backlog = (backlog_raw as i32).max(1) as usize;
+    match ops.socket_listen(fd, backlog) {
+        Ok(()) => SyscallOutcome::ok(0),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_accept(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+) -> SyscallOutcome {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return SyscallOutcome::err(EBADF);
+    };
+    if addr_ptr != 0 && addrlen_ptr == 0 {
+        return SyscallOutcome::err(EFAULT);
+    }
+    let mut caller_len = 0usize;
+    if addr_ptr != 0 {
+        let mut raw_len = [0u8; 4];
+        if let Err(e) = ops.copy_from_user(&mut raw_len, addrlen_ptr) {
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+        let len_i32 = i32::from_le_bytes(raw_len);
+        if len_i32 < 0 {
+            return SyscallOutcome::err(EINVAL);
+        }
+        caller_len = len_i32 as usize;
+    }
+
+    let (new_fd, rip, rport) = match ops.socket_accept(fd) {
+        Ok(v) => v,
+        Err(e) => return SyscallOutcome::err(to_darwin_errno(e)),
+    };
+
+    if addr_ptr != 0 {
+        let mut sa = [0u8; SOCKADDR_IN_LEN];
+        sa[0] = SOCKADDR_IN_LEN as u8;
+        sa[1] = AF_INET as u8;
+        sa[2..4].copy_from_slice(&rport.to_be_bytes());
+        sa[4..8].copy_from_slice(&rip);
+        let copy_len = caller_len.min(SOCKADDR_IN_LEN);
+        if copy_len > 0
+            && let Err(e) = ops.copy_to_user(addr_ptr, &sa[..copy_len])
+        {
+            let _ = ops.close_handle(new_fd);
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+        if let Err(e) = ops.copy_to_user(addrlen_ptr, &(SOCKADDR_IN_LEN as u32).to_le_bytes()) {
+            let _ = ops.close_handle(new_fd);
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+    }
+    SyscallOutcome::ok(u64::from(new_fd))
 }
 
 fn sys_sendto(
@@ -1244,7 +1308,9 @@ pub fn dispatch(ops: &dyn SyscallHost, raw_nr: u64, args: [u64; 6]) -> SyscallOu
         BSD_ULOCK_WAKE => sys_ulock_wake(ops, args[0], args[1]),
         BSD_SOCKET => sys_socket(ops, args[0], args[1], args[2]),
         BSD_CONNECT => sys_connect(ops, args[0], args[1], args[2]),
+        BSD_ACCEPT => sys_accept(ops, args[0], args[1], args[2]),
         BSD_BIND => sys_bind(ops, args[0], args[1], args[2]),
+        BSD_LISTEN => sys_listen(ops, args[0], args[1]),
         BSD_RENAME => sys_rename(ops, args[0], args[1]),
         BSD_SENDTO => sys_sendto(ops, args[0], args[1], args[2], args[4], args[5]),
         BSD_MKDIR => sys_mkdir(ops, args[0]),

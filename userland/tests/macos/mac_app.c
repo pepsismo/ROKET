@@ -316,7 +316,47 @@ __attribute__((used)) static void mac_c_main(uint64_t *initial_sp) {
     bsd_call4(6, vfd.rax, 0, 0, 0);
     if (r.err || r.rax != 4 || check4[0] != 'X' || check4[1] != 'N' || check4[2] != 'U') bsd_exit(61);
 
-    const char msg[] = "[TEST:macos-c] PASS (c-macho64+dylib+file-mmap+pread+pipe-eof+fcntl+ulock+tcp-http+fork-exec-linux)\n";
+    /* Etapa 5: Darwin BSD passive TCP server: socket(97) + bind(104) + listen(106) + fork(2) + accept(30) on 127.0.0.1:9292! */
+    darwin_ret_t lsrv = bsd_call4(97, 2 /* AF_INET */, 1 /* SOCK_STREAM */, 6 /* IPPROTO_TCP */, 0);
+    if (lsrv.err) bsd_exit(62);
+    uint8_t d_srv_sa[16] = { 16, 2, (uint8_t)(9292 >> 8), (uint8_t)(9292 & 0xFF), 127, 0, 0, 1, 0,0,0,0,0,0,0,0 };
+    r = bsd_call4(104, lsrv.rax, (uint64_t)(uintptr_t)d_srv_sa, 16, 0);
+    if (r.err) bsd_exit(63);
+    r = bsd_call4(106, lsrv.rax, 4, 0, 0); /* listen(106) */
+    if (r.err) bsd_exit(64);
+
+    darwin_ret_t tfk = bsd_call4(2, 0, 0, 0, 0);
+    if (tfk.err) bsd_exit(65);
+    if (tfk.rdx == 1) {
+        bsd_call4(6, lsrv.rax, 0, 0, 0);
+        darwin_ret_t tcli = bsd_call4(97, 2, 1, 6, 0);
+        if (tcli.err) bsd_exit(1);
+        if (bsd_call4(98, tcli.rax, (uint64_t)(uintptr_t)d_srv_sa, 16, 0).err) bsd_exit(2);
+        const char cm[] = "xnu-client-syn";
+        if (bsd_call4(4, tcli.rax, (uint64_t)(uintptr_t)cm, 14, 0).rax != 14) bsd_exit(3);
+        char cr[32] = {0};
+        darwin_ret_t cn = bsd_call4(3, tcli.rax, (uint64_t)(uintptr_t)cr, sizeof(cr), 0);
+        if (cn.err || cn.rax != 13 || cr[0] != 'x' || cr[12] != 'k') bsd_exit(4);
+        bsd_call4(6, tcli.rax, 0, 0, 0);
+        bsd_exit(0);
+    }
+
+    uint8_t d_peer_sa[16] = {0};
+    uint32_t d_peer_len = 16;
+    darwin_ret_t afd = bsd_call4(30, lsrv.rax, (uint64_t)(uintptr_t)d_peer_sa, (uint64_t)(uintptr_t)&d_peer_len, 0);
+    if (afd.err || d_peer_len != 16 || d_peer_sa[0] != 16 || d_peer_sa[1] != 2 || d_peer_sa[4] != 127) bsd_exit(66);
+    char srx[32] = {0};
+    r = bsd_call4(3, afd.rax, (uint64_t)(uintptr_t)srx, sizeof(srx), 0);
+    if (r.err || r.rax != 14 || srx[0] != 'x' || srx[11] != 's') bsd_exit(67);
+    r = bsd_call4(4, afd.rax, (uint64_t)(uintptr_t)"xnu-accept-ok", 13, 0);
+    if (r.err || r.rax != 13) bsd_exit(68);
+    bsd_call4(6, afd.rax, 0, 0, 0);
+    bsd_call4(6, lsrv.rax, 0, 0, 0);
+    int32_t tw_st = -1;
+    r = bsd_call4(7, tfk.rax, (uint64_t)(uintptr_t)&tw_st, 0, 0);
+    if (r.err || ((tw_st >> 8) & 0xFF) != 0) bsd_exit(69);
+
+    const char msg[] = "[TEST:macos-c] PASS (c-macho64+dylib+file-mmap+pread+pipe-eof+fcntl+ulock+tcp-listen-accept+fork-exec-linux)\n";
     bsd_call4(4, 1, (uint64_t)(uintptr_t)msg, sizeof(msg) - 1, 0);
     bsd_exit(0);
 }
