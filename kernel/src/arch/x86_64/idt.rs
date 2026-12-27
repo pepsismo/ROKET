@@ -194,12 +194,24 @@ isr_common_stub:
     push r14
     push r15
 
+    // If the exception originated in Ring 3 (CS & 3 != 0), swap GS_BASE to
+    // kernel PerCpu before running Rust CPL0 code, and restore user GS_BASE
+    // (e.g. Windows TEB) before returning via iretq.
+    // Stack: 15 GPRs (120 B) + vec (8 B) + err (8 B) + rip (8 B) => CS at [rsp + 144].
+    test qword ptr [rsp + 144], 3
+    jz 1f
+    swapgs
+1:
     mov rdi, [rsp + 120]   // vector
     mov rsi, [rsp + 128]   // error_code
     lea rdx, [rsp + 136]   // &InterruptFrame
     mov rcx, rsp           // &SavedRegisters
     call exception_dispatch
 
+    test qword ptr [rsp + 144], 3
+    jz 2f
+    swapgs
+2:
     pop r15
     pop r14
     pop r13
@@ -384,6 +396,18 @@ extern "C" fn exception_dispatch(
     if vector == 3 {
         BREAKPOINT_COUNT.fetch_add(1, Ordering::Relaxed);
         return;
+    }
+
+    // Recoverable Ring 3 demand-zero `#PF` (vector 14):
+    // Require CPL3 (`CS & 3 == 3`) and error_code bits:
+    //   P=0 (bit 0: non-present), U=1 (bit 2: user access),
+    //   R=0 (bit 3: no reserved bit), I=0 (bit 4: data access, not insn fetch).
+    if vector == 14 && (frame.cs & 3) == 3 && (error_code & 0b11101) == 0b00100 {
+        let cr2 = read_cr2();
+        let is_write = (error_code & (1 << 1)) != 0;
+        if crate::mm::try_fault_in_user_page(crate::mm::VirtAddr(cr2), is_write).is_ok() {
+            return;
+        }
     }
 
     let name = exception_name(vector);

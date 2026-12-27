@@ -365,8 +365,12 @@ const WS2_EXPORTS: [(&str, u32, u64); 10] = [
     ("recv", 0x1017, 0x490),
 ];
 
+/// Offset inside the 4 KiB `ntdll.dll` Ring 3 stub page where `RtlUserThreadStart`
+/// launches newly created Win64 threads (`R12 = lpStartAddress, R13 = lpParameter`).
+pub const NTDLL_THREAD_START_OFFSET: u64 = 0x720;
+
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 25] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 27] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
@@ -392,9 +396,11 @@ const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 25] = [
     ("CreateEventA", 0x1046, 0x6B0),
     ("SetEvent", 0x1047, 0x6C0),
     ("ResetEvent", 0x1048, 0x6D0),
+    ("CreateThread", 0x1049, 0x6E0),
+    ("ExitThread", 0x104A, 0x6F0),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 34] = [
+const KERNEL32_EXPORTS: [(&str, u64); 37] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -404,6 +410,7 @@ const KERNEL32_EXPORTS: [(&str, u64); 34] = [
     ("SetLastError", 0x510),
     ("GetProcessHeap", 0x520),
     ("GetCurrentProcessId", 0x538),
+    ("GetCurrentThreadId", 0x544),
     ("HeapAlloc", 0x550),
     ("HeapFree", 0x560),
     ("Sleep", 0x570),
@@ -429,6 +436,8 @@ const KERNEL32_EXPORTS: [(&str, u64); 34] = [
     ("CreateEventA", 0x6B0),
     ("SetEvent", 0x6C0),
     ("ResetEvent", 0x6D0),
+    ("CreateThread", 0x6E0),
+    ("ExitThread", 0x6F0),
 ];
 
 const USER32_EXPORTS: [(&str, u64); 3] = [
@@ -637,6 +646,32 @@ pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
         0xC3,
     ];
     page[0x538..0x538 + k32_get_pid.len()].copy_from_slice(&k32_get_pid);
+
+    // kernel32!GetCurrentThreadId @ 0x544 -> mov eax, gs:[0x48]; ret
+    #[rustfmt::skip]
+    let k32_get_tid: [u8; 9] = [
+        0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00,
+        0xC3,
+    ];
+    page[0x544..0x544 + k32_get_tid.len()].copy_from_slice(&k32_get_tid);
+
+    // ntdll!RtlUserThreadStart @ 0x720:
+    //   Entered with 16-byte-aligned RSP, R12 = lpStartAddress, R13 = lpParameter.
+    //   Reserves 32-byte Win64 shadow space (`sub rsp, 0x20`), invokes `r12(r13)`,
+    //   and passes the DWORD return code to `ExitThread` (`SSN = 0x104A`).
+    #[rustfmt::skip]
+    let rtl_user_thread_start: [u8; 24] = [
+        0x48, 0x83, 0xEC, 0x20,       // sub rsp, 0x20 (32-byte Win64 shadow space)
+        0x4C, 0x89, 0xE9,             // mov rcx, r13  (lpParameter)
+        0x41, 0xFF, 0xD4,             // call r12      (lpStartAddress)
+        0x89, 0xC1,                   // mov ecx, eax  (dwExitCode)
+        0x49, 0x89, 0xCA,             // mov r10, rcx
+        0xB8, 0x4A, 0x10, 0x00, 0x00, // mov eax, 0x104A (SSN_K32_EXIT_THREAD)
+        0x0F, 0x05,                   // syscall
+        0x0F, 0x0B,                   // ud2
+    ];
+    let tstart = NTDLL_THREAD_START_OFFSET as usize;
+    page[tstart..tstart + rtl_user_thread_start.len()].copy_from_slice(&rtl_user_thread_start);
 
     Ok(())
 }

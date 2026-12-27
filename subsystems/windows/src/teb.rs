@@ -261,3 +261,45 @@ pub fn init_teb_peb(
 
     Ok(())
 }
+
+/// Initializes a dedicated 4 KiB `TEB64` page for a newly created worker thread
+/// pointing to the process's shared `peb_vaddr`.
+pub fn init_thread_teb(
+    teb_page: &mut [u8],
+    peb_vaddr: u64,
+    teb_vaddr: u64,
+    stack_base: u64,
+    stack_limit: u64,
+    pid: u64,
+    tid: u64,
+) -> Result<(), HostError> {
+    if teb_page.len() < size_of::<Teb64>() {
+        return Err(HostError::InvalidArgument);
+    }
+    let teb = Teb64 {
+        tib: NtTib64 {
+            exception_list: u64::MAX,
+            stack_base,
+            stack_limit,
+            sub_system_tib: 0,
+            fiber_data: 0,
+            arbitrary_user: 0,
+            self_ptr: teb_vaddr,
+        },
+        environment_pointer: 0,
+        client_id: ClientId64 {
+            unique_process: pid,
+            unique_thread: tid,
+        },
+        active_rpc_handle: 0,
+        thread_local_storage_ptr: 0,
+        peb: peb_vaddr,
+        last_error_value: 0,
+        count_of_owned_crit_sections: 0,
+    };
+    // SAFETY: `Teb64` is `#[repr(C)]` plain data and `teb_page` was bounds-checked above.
+    unsafe {
+        core::ptr::write_unaligned(teb_page.as_mut_ptr() as *mut Teb64, teb);
+    }
+    Ok(())
+}

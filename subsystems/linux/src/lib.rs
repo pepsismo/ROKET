@@ -201,6 +201,24 @@ pub trait SyscallHost {
     fn unmap_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
     fn brk(&self, new_brk: u64) -> u64;
     fn fork_process(&self) -> Result<u64, HostError>;
+    fn fork_process_ex(
+        &self,
+        newsp: Option<u64>,
+        tls: Option<u64>,
+        clear_child_tid: u64,
+        parent_set_tid: Option<u64>,
+        child_set_tid: Option<u64>,
+    ) -> Result<u64, HostError>;
+    fn spawn_thread(
+        &self,
+        newsp: u64,
+        tls: Option<u64>,
+        clear_child_tid: u64,
+        parent_set_tid: Option<u64>,
+        child_set_tid: Option<u64>,
+    ) -> Result<u64, HostError>;
+    fn set_clear_child_tid(&self, uaddr: u64);
+    fn has_thread_in_process(&self, pid: u64, tid: u64) -> bool;
     fn exec_path(&self, path: &str, argv: &[&str], envp: &[&str]) -> Result<(), HostError>;
     fn wait_process(&self, pid: u64) -> Result<(u64, i32), HostError>;
     fn set_tls_base(&self, addr: u64) -> Result<(), HostError>;
@@ -220,6 +238,7 @@ pub trait SyscallHost {
     fn console_get_mode(&self, handle: u32) -> Result<(bool, bool), HostError>;
     fn console_set_mode(&self, handle: u32, raw: bool, echo: bool) -> Result<(), HostError>;
     fn console_size(&self, handle: u32) -> Result<(u16, u16), HostError>;
+    fn exit_thread(&self, status: i32) -> !;
     fn exit_process(&self, status: i32) -> !;
 }
 

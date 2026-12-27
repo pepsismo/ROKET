@@ -15,6 +15,7 @@ pub const PAGE_MASK: u64 = (PAGE_SIZE as u64) - 1;
 pub const USER_MAX_ADDR: u64 = 0x0000_7FFF_FFFF_FFFF;
 
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
+static DEMAND_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmError {
@@ -139,4 +140,27 @@ pub fn phys_to_virt(phys: PhysAddr) -> Result<VirtAddr, MmError> {
         .checked_add(phys.as_u64())
         .ok_or(MmError::InvalidAddress)?;
     Ok(VirtAddr(virt))
+}
+
+/// Attempts to resolve a non-present user-space page fault inside a
+/// `VmaState::DemandPaged` VMA belonging to the currently executing process.
+/// Safe to invoke from the Ring 3 `#PF` exception path (zero heap allocation,
+/// IRQ-safe spinlocks only) as well as `uaccess::validate_user_range`.
+pub fn try_fault_in_user_page(
+    fault_addr: VirtAddr,
+    require_writable: bool,
+) -> Result<(), crate::error::KernelError> {
+    let page_addr = VirtAddr(fault_addr.as_u64() & !PAGE_MASK);
+    let proc = crate::task::current_process().ok_or(crate::error::KernelError::BadAddress)?;
+    proc.address_space
+        .lock_irqsave()
+        .fault_in_page(page_addr, require_writable)?;
+    DEMAND_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Total number of Ring 3 / `uaccess` demand-paged faults resolved since boot.
+#[allow(dead_code)]
+pub fn demand_fault_count() -> u64 {
+    DEMAND_FAULT_COUNT.load(Ordering::Relaxed)
 }

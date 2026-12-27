@@ -10,6 +10,7 @@ EXPORTS
     SetLastError
     GetProcessHeap
     GetCurrentProcessId
+    GetCurrentThreadId
     HeapAlloc
     HeapFree
     Sleep
@@ -28,6 +29,8 @@ EXPORTS
     FindNextFileA
     FindClose
     CreateProcessA
+    CreateThread
+    ExitThread
     WaitForSingleObject
     CreatePipe
     CreateEventA

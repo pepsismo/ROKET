@@ -53,6 +53,8 @@ const SSN_K32_CREATE_PIPE: u64 = 0x1045;
 const SSN_K32_CREATE_EVENT_A: u64 = 0x1046;
 const SSN_K32_SET_EVENT: u64 = 0x1047;
 const SSN_K32_RESET_EVENT: u64 = 0x1048;
+const SSN_K32_CREATE_THREAD: u64 = 0x1049;
+const SSN_K32_EXIT_THREAD: u64 = 0x104A;
 
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
@@ -61,8 +63,11 @@ const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
 const PEB_USER_VADDR: u64 = 0x0000_7FFF_E000_0000;
 const TEB_USER_VADDR: u64 = 0x0000_7FFF_E000_1000;
 const WIN_STD_INPUT_HANDLE: u64 = 0x0001_0000;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
 const WAIT_OBJECT_0: u64 = 0;
 const WAIT_TIMEOUT: u64 = 258;
 const WAIT_FAILED: u64 = 0xFFFF_FFFF;
@@ -164,7 +169,9 @@ fn write_user_u64(ops: &dyn SyscallHost, addr: u64, val: u64) -> Result<(), u32>
 }
 
 fn set_teb_last_error(ops: &dyn SyscallHost, code: u32) {
-    let _ = ops.copy_to_user(TEB_USER_VADDR + 0x68, &code.to_le_bytes());
+    let teb_base = ops.current_teb_base();
+    let target = if teb_base != 0 { teb_base } else { TEB_USER_VADDR };
+    let _ = ops.copy_to_user(target + 0x68, &code.to_le_bytes());
 }
 
 /// Translates a Windows `HANDLE` (multiples of 4: `0x4` -> `HandleId(1)`, plus
@@ -1420,6 +1427,75 @@ fn k32_set_or_reset_event(ops: &dyn SyscallHost, handle: u64, signaled: bool) ->
     }
 }
 
+fn k32_create_thread(
+    ops: &dyn SyscallHost,
+    stack_size_raw: u64,
+    start_addr: u64,
+    param: u64,
+    user_rsp: u64,
+) -> u64 {
+    const USER_MAX: u64 = 0x0000_7FFF_FFFF_FFFF;
+    const DEFAULT_THREAD_STACK: usize = 64 * 1024;
+    const MIN_THREAD_STACK: usize = 16 * 1024;
+    const MAX_THREAD_STACK: usize = 1024 * 1024;
+
+    if start_addr == 0 || start_addr > USER_MAX {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Ok(flags_u64) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(tid_out_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x30)) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+
+    let flags = flags_u64 as u32;
+    if (flags & !STACK_SIZE_PARAM_IS_A_RESERVATION) != 0 {
+        set_teb_last_error(ops, ERROR_NOT_SUPPORTED);
+        return 0;
+    }
+
+    if tid_out_ptr != 0 {
+        let mut probe = [0u8; 4];
+        if ops.copy_from_user(&mut probe, tid_out_ptr).is_err() {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+
+    let requested = if stack_size_raw == 0 {
+        DEFAULT_THREAD_STACK
+    } else {
+        usize::try_from(stack_size_raw)
+            .unwrap_or(MAX_THREAD_STACK)
+            .clamp(MIN_THREAD_STACK, MAX_THREAD_STACK)
+    };
+    let aligned_stack = (requested + 0xFFF) & !0xFFF;
+
+    let (new_tid, kh) = match ops.spawn_thread(aligned_stack, start_addr, param) {
+        Ok(pair) => pair,
+        Err(_) => {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    };
+
+    if tid_out_ptr != 0
+        && ops
+            .copy_to_user(tid_out_ptr, &(new_tid as u32).to_le_bytes())
+            .is_err()
+    {
+        let _ = ops.close_handle(kh);
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    u64::from(kh) << 2
+}
+
 fn k32_create_process_a(
     ops: &dyn SyscallHost,
     app_ptr: u64,
@@ -1726,6 +1802,8 @@ pub fn dispatch64(
         SSN_K32_CREATE_EVENT_A => k32_create_event_a(ops, rdx, r8, r9),
         SSN_K32_SET_EVENT => k32_set_or_reset_event(ops, r10, true),
         SSN_K32_RESET_EVENT => k32_set_or_reset_event(ops, r10, false),
+        SSN_K32_CREATE_THREAD => k32_create_thread(ops, rdx, r8, r9, user_rsp),
+        SSN_K32_EXIT_THREAD => ops.exit_thread(r10 as u32 as i32),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }

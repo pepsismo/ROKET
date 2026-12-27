@@ -214,7 +214,7 @@ pub unsafe fn switch_address_space(pml4_phys: PhysAddr) {
 /// (`256..512`) from the active PML4 while leaving lower-half (`0..256`) empty.
 pub fn create_user_pml4() -> Result<PhysAddr, MmError> {
     let new_pml4_phys = frame::alloc_zeroed_frame()?;
-    let _guard = PAGING_LOCK.lock();
+    let _guard = PAGING_LOCK.lock_irqsave();
     let cur_pml4_phys = active_pml4();
 
     // SAFETY: `PAGING_LOCK` is held; both `cur_pml4_phys` and `new_pml4_phys`
@@ -253,7 +253,7 @@ pub fn map_page_in(
         flags = flags.without(PageFlags::NO_EXECUTE);
     }
 
-    let _guard = PAGING_LOCK.lock();
+    let _guard = PAGING_LOCK.lock_irqsave();
     let user = flags.contains(PageFlags::USER);
 
     // SAFETY: `PAGING_LOCK` is held and `pml4_phys` is a valid PML4 table.
@@ -290,7 +290,7 @@ pub fn is_user_accessible(virt: VirtAddr, require_writable: bool) -> bool {
         return false;
     }
 
-    let _guard = PAGING_LOCK.lock();
+    let _guard = PAGING_LOCK.lock_irqsave();
     let l4_phys = active_pml4();
 
     // SAFETY: `PAGING_LOCK` is held and `l4_phys` is the active PML4.
@@ -357,7 +357,7 @@ pub fn protect_page(virt: VirtAddr, mut flags: PageFlags) -> Result<(), MmError>
         flags = flags.without(PageFlags::NO_EXECUTE);
     }
 
-    let _guard = PAGING_LOCK.lock();
+    let _guard = PAGING_LOCK.lock_irqsave();
     let l4_phys = active_pml4();
 
     // SAFETY: `PAGING_LOCK` is held and `l4_phys` is the active PML4.
@@ -406,7 +406,7 @@ pub fn clone_user_pml4(src_pml4: PhysAddr) -> Result<PhysAddr, MmError> {
     // Walk `src_pml4` lower-half entries (0..256) and copy each 4 KiB user leaf page.
     for i4 in 0..256usize {
         let e4 = {
-            let _guard = PAGING_LOCK.lock();
+            let _guard = PAGING_LOCK.lock_irqsave();
             // SAFETY: `PAGING_LOCK` is held and `src_pml4` is a valid PML4.
             unsafe { table_ref(src_pml4)?.entries[i4] }
         };
@@ -417,7 +417,7 @@ pub fn clone_user_pml4(src_pml4: PhysAddr) -> Result<PhysAddr, MmError> {
 
         for i3 in 0..512usize {
             let e3 = {
-                let _guard = PAGING_LOCK.lock();
+                let _guard = PAGING_LOCK.lock_irqsave();
                 // SAFETY: `l3_phys` is a valid PDPT.
                 unsafe { table_ref(l3_phys)?.entries[i3] }
             };
@@ -428,7 +428,7 @@ pub fn clone_user_pml4(src_pml4: PhysAddr) -> Result<PhysAddr, MmError> {
 
             for i2 in 0..512usize {
                 let e2 = {
-                    let _guard = PAGING_LOCK.lock();
+                    let _guard = PAGING_LOCK.lock_irqsave();
                     // SAFETY: `l2_phys` is a valid PD.
                     unsafe { table_ref(l2_phys)?.entries[i2] }
                 };
@@ -439,7 +439,7 @@ pub fn clone_user_pml4(src_pml4: PhysAddr) -> Result<PhysAddr, MmError> {
 
                 for i1 in 0..512usize {
                     let e1 = {
-                        let _guard = PAGING_LOCK.lock();
+                        let _guard = PAGING_LOCK.lock_irqsave();
                         // SAFETY: `l1_phys` is a valid PT.
                         unsafe { table_ref(l1_phys)?.entries[i1] }
                     };
@@ -490,7 +490,7 @@ pub fn destroy_user_pml4(pml4_phys: PhysAddr) -> Result<usize, MmError> {
 
     for i4 in 0..256usize {
         let e4 = {
-            let _guard = PAGING_LOCK.lock();
+            let _guard = PAGING_LOCK.lock_irqsave();
             // SAFETY: `PAGING_LOCK` is held and `pml4_phys` is a valid inactive PML4.
             unsafe { table_ref(pml4_phys)?.entries[i4] }
         };
@@ -501,7 +501,7 @@ pub fn destroy_user_pml4(pml4_phys: PhysAddr) -> Result<usize, MmError> {
 
         for i3 in 0..512usize {
             let e3 = {
-                let _guard = PAGING_LOCK.lock();
+                let _guard = PAGING_LOCK.lock_irqsave();
                 // SAFETY: `l3_phys` is a valid PDPT owned by this user PML4.
                 unsafe { table_ref(l3_phys)?.entries[i3] }
             };
@@ -512,7 +512,7 @@ pub fn destroy_user_pml4(pml4_phys: PhysAddr) -> Result<usize, MmError> {
 
             for i2 in 0..512usize {
                 let e2 = {
-                    let _guard = PAGING_LOCK.lock();
+                    let _guard = PAGING_LOCK.lock_irqsave();
                     // SAFETY: `l2_phys` is a valid PD owned by this user PML4.
                     unsafe { table_ref(l2_phys)?.entries[i2] }
                 };
@@ -523,7 +523,7 @@ pub fn destroy_user_pml4(pml4_phys: PhysAddr) -> Result<usize, MmError> {
 
                 for i1 in 0..512usize {
                     let e1 = {
-                        let _guard = PAGING_LOCK.lock();
+                        let _guard = PAGING_LOCK.lock_irqsave();
                         // SAFETY: `l1_phys` is a valid PT owned by this user PML4.
                         unsafe { table_ref(l1_phys)?.entries[i1] }
                     };
@@ -565,7 +565,7 @@ pub fn unmap_page(virt: VirtAddr) -> Result<PhysAddr, MmError> {
         return Err(MmError::UnalignedAddress);
     }
 
-    let _guard = PAGING_LOCK.lock();
+    let _guard = PAGING_LOCK.lock_irqsave();
     let l4_phys = active_pml4();
 
     // SAFETY: `PAGING_LOCK` is held and `l4_phys` is the active PML4.
@@ -614,7 +614,7 @@ pub fn translate_in(l4_phys: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {
         return None;
     }
 
-    let _guard = PAGING_LOCK.lock();
+    let _guard = PAGING_LOCK.lock_irqsave();
 
     // SAFETY: `PAGING_LOCK` is held and `l4_phys` is a valid PML4.
     let l4 = unsafe { table_ref(l4_phys).ok()? };

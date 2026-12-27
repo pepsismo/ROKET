@@ -47,6 +47,7 @@ typedef struct {
 __declspec(dllimport) HANDLE GetStdHandle(DWORD nStdHandle);
 __declspec(dllimport) LPCWSTR GetCommandLineW(void);
 __declspec(dllimport) DWORD GetCurrentProcessId(void);
+__declspec(dllimport) DWORD GetCurrentThreadId(void);
 __declspec(dllimport) DWORD GetLastError(void);
 __declspec(dllimport) void SetLastError(DWORD dwErrCode);
 __declspec(dllimport) HANDLE GetProcessHeap(void);
@@ -104,6 +105,15 @@ __declspec(dllimport) BOOL CreateProcessA(
     PROCESS_INFORMATION *lpProcessInformation
 );
 __declspec(dllimport) DWORD WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds);
+__declspec(dllimport) HANDLE CreateThread(
+    void *lpThreadAttributes,
+    size_t dwStackSize,
+    DWORD (*lpStartAddress)(LPVOID),
+    LPVOID lpParameter,
+    DWORD dwCreationFlags,
+    DWORD *lpThreadId
+);
+__declspec(dllimport) __attribute__((noreturn)) void ExitThread(DWORD dwExitCode);
 __declspec(dllimport) BOOL CreatePipe(HANDLE *hReadPipe, HANDLE *hWritePipe, void *lpPipeAttributes, DWORD nSize);
 __declspec(dllimport) HANDLE CreateEventA(void *lpEventAttributes, BOOL bManualReset, BOOL bInitialState, LPCSTR lpName);
 __declspec(dllimport) BOOL SetEvent(HANDLE hEvent);
@@ -115,6 +125,51 @@ static DWORD c_strlen(const char *s) {
     DWORD n = 0;
     while (s[n] != '\0') n++;
     return n;
+}
+
+/* Demand-paged ~70 KiB Win64 stack probe across 20 call frames (each <4 KiB so
+ * `-nostdlib` MinGW doesn't require `___chkstk_ms`), verifying `GS_BASE` (`TEB`)
+ * survives `swapgs` across 16+ Ring 3 `#PF` stack growth faults! */
+static __attribute__((noinline)) DWORD win32_probe_demand_stack(DWORD depth, DWORD expected_pid) {
+    volatile uint8_t frame_buf[3584];
+    frame_buf[0] = (uint8_t)(depth ^ 0x3CU);
+    frame_buf[3583] = (uint8_t)(depth ^ 0xC3U);
+    if (GetCurrentProcessId() != expected_pid) {
+        return 0xBAD00001U;
+    }
+    DWORD child_acc = 0;
+    if (depth > 1) {
+        child_acc = win32_probe_demand_stack(depth - 1, expected_pid);
+        if (child_acc >= 0xBAD00000U) return child_acc;
+    }
+    if (frame_buf[0] != (uint8_t)(depth ^ 0x3CU) || frame_buf[3583] != (uint8_t)(depth ^ 0xC3U)) {
+        return 0xBAD00002U;
+    }
+    return child_acc + frame_buf[0] + frame_buf[3583];
+}
+
+typedef struct {
+    DWORD expected_pid;
+    DWORD main_tid;
+    volatile DWORD worker_tid;
+    volatile DWORD worker_last_err;
+    volatile DWORD magic_sum;
+} WinThreadTestCtx;
+
+static DWORD win32_worker_entry(LPVOID param) {
+    WinThreadTestCtx *ctx = (WinThreadTestCtx *)param;
+    DWORD my_pid = GetCurrentProcessId();
+    DWORD my_tid = GetCurrentThreadId();
+    if (my_pid != ctx->expected_pid || my_tid == 0 || my_tid == ctx->main_tid) {
+        return 1;
+    }
+    /* Mutate worker's own TEB.LastErrorValue (`gs:[0x68]`) — must NOT clobber main thread's TEB! */
+    SetLastError(0xCAFE1234U);
+    Sleep(10);
+    ctx->worker_tid = my_tid;
+    ctx->worker_last_err = GetLastError();
+    __atomic_store_n(&ctx->magic_sum, 0x57494E54U, __ATOMIC_RELEASE);
+    return 0;
 }
 
 static int cmdline_has_pipe_tag(LPCWSTR w) {
@@ -343,7 +398,31 @@ __attribute__((used)) static void win32_main(void) {
     CloseHandle(hMan1);
     CloseHandle(hMan2);
 
-    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll Pipe+Event+Env+FindFirstFile+CreateProcess-ELF)\n";
+    /* 7. Etapa 1: ~70 KiB demand-paged stack (#PF preserving TEB GS_BASE) & CreateThread + WaitForSingleObject! */
+    DWORD main_pid = GetCurrentProcessId();
+    DWORD main_tid = GetCurrentThreadId();
+    if (main_tid == 0) ExitProcess(64);
+    DWORD stack_sum = win32_probe_demand_stack(20, main_pid);
+    if (stack_sum >= 0xBAD00000U || stack_sum == 0) ExitProcess(65);
+
+    SetLastError(0x11112222U);
+    WinThreadTestCtx wctx = { main_pid, main_tid, 0, 0, 0 };
+    DWORD spawned_tid = 0;
+    HANDLE hThread = CreateThread(NULL, 65536, win32_worker_entry, &wctx, 0, &spawned_tid);
+    if (hThread == NULL || spawned_tid == 0 || spawned_tid == main_tid) ExitProcess(66);
+    if (WaitForSingleObject(hThread, 0xFFFFFFFFU) != WAIT_OBJECT_0) ExitProcess(67);
+    /* Waiting a second time on an exited Win32 thread handle must remain signaled (level-triggered)! */
+    if (WaitForSingleObject(hThread, 0) != WAIT_OBJECT_0) ExitProcess(68);
+    if (wctx.worker_tid != spawned_tid || wctx.worker_last_err != 0xCAFE1234U
+        || __atomic_load_n(&wctx.magic_sum, __ATOMIC_ACQUIRE) != 0x57494E54U) {
+        ExitProcess(69);
+    }
+    /* Main thread's TEB.LastErrorValue must remain untouched by worker thread! */
+    if (GetLastError() != 0x11112222U) ExitProcess(73);
+    SetLastError(0);
+    if (!CloseHandle(hThread)) ExitProcess(74);
+
+    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll PF-Stack+CreateThread+Pipe+Event+Env+CreateProcess-ELF)\n";
     DWORD len = c_strlen(msg);
     DWORD written = 0;
     if (!WriteFile(hOut, msg, len, &written, NULL) || written != len) {

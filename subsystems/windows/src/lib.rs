@@ -133,6 +133,12 @@ pub trait SyscallHost {
         argv: &[&str],
         cwd: Option<&str>,
     ) -> Result<(u64, u32), HostError>;
+    fn spawn_thread(
+        &self,
+        stack_size: usize,
+        start_addr: u64,
+        param: u64,
+    ) -> Result<(u64, u32), HostError>;
     fn wait_handle(&self, handle: u32, timeout_ns: Option<u64>) -> Result<(), HostError>;
     fn reserve_memory(&self, hint: Option<u64>, len: usize, perms: MapPerms) -> Result<u64, HostError>;
     fn commit_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
@@ -140,6 +146,10 @@ pub trait SyscallHost {
     fn sleep_ns(&self, ns: u64);
     fn monotonic_ms(&self) -> u64;
     fn draw_rect(&self, x: u32, y: u32, w: u32, h: u32, rgb: u32) -> Result<(), HostError>;
+    fn current_teb_base(&self) -> u64 {
+        0x0000_7FFF_E000_1000
+    }
+    fn exit_thread(&self, status: i32) -> !;
     fn exit_process(&self, status: i32) -> !;
 }
 
@@ -239,6 +249,9 @@ pub fn init_runtime_blocks(
         extra_env,
     )
 }
+
+pub use pe32plus::NTDLL_THREAD_START_OFFSET;
+pub use teb::init_thread_teb;
 
 /// Dispatches an NT x64 syscall (`RAX` = SSN, `R10, RDX, R8, R9` + `user_rsp + 0x28..`).
 pub fn dispatch_syscall(

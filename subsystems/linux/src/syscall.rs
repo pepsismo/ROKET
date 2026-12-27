@@ -38,6 +38,7 @@ const SYS_SHUTDOWN: u64 = 48;
 const SYS_BIND: u64 = 49;
 const SYS_GETSOCKNAME: u64 = 51;
 const SYS_GETPEERNAME: u64 = 52;
+const SYS_CLONE: u64 = 56;
 const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
 const SYS_EXIT: u64 = 60;
@@ -85,6 +86,36 @@ const SYS_GETRANDOM: u64 = 318;
 const SYS_RSEQ: u64 = 334;
 
 const RENAME_NOREPLACE: u64 = 1;
+
+// Linux `clone(2)` flags (`include/uapi/linux/sched.h`).
+const CSIGNAL: u64 = 0x0000_00FF;
+const CLONE_VM: u64 = 0x0000_0100;
+const CLONE_FS: u64 = 0x0000_0200;
+const CLONE_FILES: u64 = 0x0000_0400;
+const CLONE_SIGHAND: u64 = 0x0000_0800;
+const CLONE_VFORK: u64 = 0x0000_4000;
+const CLONE_PARENT: u64 = 0x0000_8000;
+const CLONE_THREAD: u64 = 0x0001_0000;
+const CLONE_SYSVSEM: u64 = 0x0004_0000;
+const CLONE_SETTLS: u64 = 0x0008_0000;
+const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+const CLONE_DETACHED: u64 = 0x0040_0000;
+const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+const CLONE_SUPPORTED_MASK: u64 = CSIGNAL
+    | CLONE_VM
+    | CLONE_FS
+    | CLONE_FILES
+    | CLONE_SIGHAND
+    | CLONE_VFORK
+    | CLONE_PARENT
+    | CLONE_THREAD
+    | CLONE_SYSVSEM
+    | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED
+    | CLONE_CHILD_SETTID;
 
 const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
@@ -951,6 +982,93 @@ fn sys_fork(ops: &dyn SyscallHost) -> i64 {
     }
 }
 
+/// Linux `x86_64` `sys_clone` (`RAX = 56`):
+/// `(clone_flags = RDI, newsp = RSI, parent_tidptr = RDX, child_tidptr = R10, tls = R8)`
+/// (`X86_64` does NOT select `CLONE_BACKWARDS`; verified in `linux/kernel/fork.c:2961`).
+fn sys_clone(
+    ops: &dyn SyscallHost,
+    flags: u64,
+    newsp: u64,
+    parent_tidptr: u64,
+    child_tidptr: u64,
+    tls: u64,
+) -> i64 {
+    const USER_MAX: u64 = 0x0000_7FFF_FFFF_FFFF;
+
+    if (flags & !CLONE_SUPPORTED_MASK) != 0 {
+        return -EINVAL;
+    }
+    if (flags & CLONE_THREAD) != 0 && (flags & CLONE_SIGHAND) == 0 {
+        return -EINVAL;
+    }
+    if (flags & CLONE_SIGHAND) != 0 && (flags & CLONE_VM) == 0 {
+        return -EINVAL;
+    }
+
+    let tls_opt = if (flags & CLONE_SETTLS) != 0 {
+        if tls > USER_MAX {
+            return -EFAULT;
+        }
+        Some(tls)
+    } else {
+        None
+    };
+
+    let parent_set_tid = if (flags & CLONE_PARENT_SETTID) != 0 {
+        let mut probe = [0u8; 4];
+        if parent_tidptr == 0 || ops.copy_from_user(&mut probe, parent_tidptr).is_err() {
+            return -EFAULT;
+        }
+        Some(parent_tidptr)
+    } else {
+        None
+    };
+
+    let child_set_tid = if (flags & CLONE_CHILD_SETTID) != 0 {
+        let mut probe = [0u8; 4];
+        if child_tidptr == 0 || ops.copy_from_user(&mut probe, child_tidptr).is_err() {
+            return -EFAULT;
+        }
+        Some(child_tidptr)
+    } else {
+        None
+    };
+
+    let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
+        child_tidptr
+    } else {
+        0
+    };
+
+    if (flags & CLONE_THREAD) != 0 {
+        if newsp == 0 {
+            return -EINVAL;
+        }
+        if newsp > USER_MAX {
+            return -EFAULT;
+        }
+        match ops.spawn_thread(newsp, tls_opt, clear_tid, parent_set_tid, child_set_tid) {
+            Ok(tid) => tid as i64,
+            Err(err) => to_neg_errno(err),
+        }
+    } else {
+        if newsp > USER_MAX {
+            return -EFAULT;
+        }
+        let newsp_opt = if newsp != 0 { Some(newsp) } else { None };
+        match ops.fork_process_ex(
+            newsp_opt,
+            tls_opt,
+            clear_tid,
+            parent_set_tid,
+            child_set_tid,
+        ) {
+            Ok(pid) => pid as i64,
+            Err(err) => to_neg_errno(err),
+        }
+    }
+}
+
 fn copy_user_cstr(ops: &dyn SyscallHost, ptr: u64, out: &mut [u8]) -> Result<usize, i64> {
     if ptr == 0 {
         return Err(-EFAULT);
@@ -1648,14 +1766,33 @@ fn sys_sigaltstack(ops: &dyn SyscallHost, ss_ptr: u64, oss_ptr: u64) -> i64 {
 }
 
 fn sys_tkill(ops: &dyn SyscallHost, tid_raw: u64, sig_raw: u64) -> i64 {
-    let tid = tid_raw as i32;
-    if tid <= 0 {
+    let tid = tid_raw as i64;
+    if tid <= 0 || sig_raw > 64 {
         return -EINVAL;
     }
-    if (tid as u64) == ops.current_tid() {
-        return sys_kill(ops, ops.current_pid(), sig_raw);
+    let cur_pid = ops.current_pid();
+    if ops.has_thread_in_process(cur_pid, tid as u64) {
+        if sig_raw == 0 {
+            return 0;
+        }
+        return sys_kill(ops, cur_pid, sig_raw);
     }
     sys_kill(ops, tid as u64, sig_raw)
+}
+
+fn sys_tgkill(ops: &dyn SyscallHost, tgid_raw: u64, tid_raw: u64, sig_raw: u64) -> i64 {
+    let tgid = tgid_raw as i64;
+    let tid = tid_raw as i64;
+    if tgid <= 0 || tid <= 0 || sig_raw > 64 {
+        return -EINVAL;
+    }
+    if !ops.has_thread_in_process(tgid as u64, tid as u64) {
+        return -ESRCH;
+    }
+    if sig_raw == 0 {
+        return 0;
+    }
+    sys_kill(ops, tgid as u64, sig_raw)
 }
 
 fn sys_readlink(ops: &dyn SyscallHost, path_ptr: u64, buf_ptr: u64, bufsize_raw: u64) -> i64 {
@@ -2155,12 +2292,13 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_GETSOCKNAME => sys_getsockname(ops, args[0], args[1], args[2]),
         SYS_GETPEERNAME => sys_getpeername(ops, args[0], args[1], args[2]),
         SYS_SHUTDOWN => sys_shutdown(ops, args[0], args[1]),
+        SYS_CLONE => sys_clone(ops, args[0], args[1], args[2], args[3], args[4]),
         SYS_FORK => sys_fork(ops),
         SYS_EXECVE => sys_execve(ops, args[0], args[1], args[2]),
         SYS_WAIT4 => sys_wait4(ops, args[0], args[1]),
         SYS_KILL => sys_kill(ops, args[0], args[1]),
         SYS_TKILL => sys_tkill(ops, args[0], args[1]),
-        SYS_TGKILL => sys_kill(ops, args[0], args[2]),
+        SYS_TGKILL => sys_tgkill(ops, args[0], args[1], args[2]),
         SYS_UNAME => sys_uname(ops, args[0]),
         SYS_FCNTL => sys_fcntl(ops, args[0], args[1], args[2]),
         SYS_FSYNC => sys_fsync(ops, args[0]),
@@ -2185,7 +2323,11 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_SYSINFO => sys_sysinfo(ops, args[0]),
         SYS_SIGALTSTACK => sys_sigaltstack(ops, args[0], args[1]),
         SYS_ARCH_PRCTL => sys_arch_prctl(ops, args[0], args[1]),
-        SYS_GETTID | SYS_SET_TID_ADDRESS => ops.current_tid() as i64,
+        SYS_GETTID => ops.current_tid() as i64,
+        SYS_SET_TID_ADDRESS => {
+            ops.set_clear_child_tid(args[0]);
+            ops.current_tid() as i64
+        }
         SYS_FUTEX => sys_futex(ops, args[0], args[1], args[2], args[3]),
         SYS_GETDENTS64 => sys_getdents64(ops, args[0], args[1], args[2]),
         SYS_CLOCK_GETTIME => sys_clock_gettime(ops, args[0], args[1]),
@@ -2204,7 +2346,11 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_RENAMEAT2 => sys_renameat2(ops, args[0], args[1], args[2], args[3], args[4]),
         SYS_GETRANDOM => sys_getrandom(ops, args[0], args[1]),
         SYS_RSEQ => -ENOSYS,
-        SYS_EXIT | SYS_EXIT_GROUP => {
+        SYS_EXIT => {
+            let status = (args[0] as i32) & 0xFF;
+            ops.exit_thread(status);
+        }
+        SYS_EXIT_GROUP => {
             let status = (args[0] as i32) & 0xFF;
             ops.exit_process(status);
         }

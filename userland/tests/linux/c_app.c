@@ -44,6 +44,118 @@ static size_t c_strlen(const char *s) {
     return n;
 }
 
+/* Demand-paged 96 KiB stack test:
+ * Touches 24 x 4 KiB pages on the Ring 3 stack (faulting ~20+ pages via #PF)
+ * and reads directly from VFS into an untouched deep stack page (uaccess fault-in). */
+static __attribute__((noinline)) int test_demand_stack_96k(void) {
+    uint8_t deep_probe[16];
+    volatile uint8_t big_stack[96 * 1024];
+
+    /* First test kernel copy_to_user (`read`) directly into an untouched page ~56 KiB down the stack! */
+    long fd = syscall6(257, -100, (long)(uintptr_t)"/etc/os-release", 0, 0, 0, 0);
+    if (fd < 3) return 101;
+    long n = syscall3(0, fd, (long)(uintptr_t)&big_stack[4096 * 10], 16);
+    syscall3(3, fd, 0, 0);
+    for (int i = 0; i < 16; i++) deep_probe[i] = big_stack[4096 * 10 + i];
+    if (n < 5 || deep_probe[0] != 'N') return 102;
+
+    /* Stride across all 24 pages of the 96 KiB stack buffer downward and upward */
+    for (size_t off = 0; off < sizeof(big_stack); off += 4096) {
+        big_stack[off] = (uint8_t)((off >> 12) ^ 0xA5U);
+        big_stack[off + 4095] = (uint8_t)((off >> 12) ^ 0x5AU);
+    }
+    uint32_t acc = 0;
+    for (size_t off = 0; off < sizeof(big_stack); off += 4096) {
+        uint8_t e0 = (uint8_t)((off >> 12) ^ 0xA5U);
+        uint8_t e1 = (uint8_t)((off >> 12) ^ 0x5AU);
+        if (big_stack[off] != e0 || big_stack[off + 4095] != e1) {
+            return 103;
+        }
+        acc += big_stack[off];
+    }
+    return (acc != 0) ? 0 : 104;
+}
+
+/* Raw Linux x86_64 `clone(56)` thread launcher:
+ * Places `(fn, arg)` at the top of `child_stack_top` (16-byte aligned), invokes
+ * `SYS_clone (56)` with `(RDI=flags, RSI=newsp, RDX=ptid, R10=ctid, R8=tls)`,
+ * runs `fn(arg)` in the child, and terminates ONLY the child thread via `SYS_exit (60)`. */
+static long roket_clone_thread(
+    int (*fn)(void *),
+    void *arg,
+    void *child_stack_top,
+    uint64_t flags,
+    int32_t *parent_tid,
+    int32_t *child_tid,
+    uint64_t tls
+) {
+    uint64_t *sp = (uint64_t *)((uintptr_t)child_stack_top & ~15ULL);
+    *(--sp) = (uint64_t)(uintptr_t)arg;
+    *(--sp) = (uint64_t)(uintptr_t)fn;
+
+    long ret;
+    register int32_t *r10_ctid __asm__("r10") = child_tid;
+    register uint64_t r8_tls   __asm__("r8")  = tls;
+    __asm__ volatile (
+        "movl $56, %%eax\n\t"
+        "syscall\n\t"
+        "testq %%rax, %%rax\n\t"
+        "jnz 1f\n\t"
+        "xorl %%ebp, %%ebp\n\t"
+        "popq %%rax\n\t"
+        "popq %%rdi\n\t"
+        "call *%%rax\n\t"
+        "movl %%eax, %%edi\n\t"
+        "movl $60, %%eax\n\t"
+        "syscall\n\t"
+        "ud2\n\t"
+        "1:\n\t"
+        : "=a"(ret)
+        : "D"(flags), "S"(sp), "d"(parent_tid), "r"(r10_ctid), "r"(r8_tls)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+struct linux_thread_arg {
+    uint64_t self_tls_ptr;
+    uint64_t expected_tls_magic;
+    long main_pid;
+    volatile uint32_t *shared_counter;
+    volatile int32_t *own_ctid;
+    volatile int32_t error_code;
+};
+
+static int linux_worker_fn(void *raw) {
+    struct linux_thread_arg *ctx = (struct linux_thread_arg *)raw;
+    /* Verify per-thread FS_BASE (`%fs:0`) matches `self_tls_ptr` configured by CLONE_SETTLS! */
+    uint64_t fs0 = 0;
+    uint64_t fs8 = 0;
+    __asm__ volatile (
+        "movq %%fs:0, %0\n\t"
+        "movq %%fs:8, %1\n\t"
+        : "=r"(fs0), "=r"(fs8)
+    );
+    if (fs0 != ctx->self_tls_ptr || fs8 != ctx->expected_tls_magic) {
+        ctx->error_code = 1;
+        return 1;
+    }
+    long pid = syscall3(39, 0, 0, 0);  /* SYS_getpid */
+    long tid = syscall3(186, 0, 0, 0); /* SYS_gettid */
+    if (pid != ctx->main_pid || tid == ctx->main_pid || tid != (long)(*ctx->own_ctid)) {
+        ctx->error_code = 2;
+        return 2;
+    }
+    for (int i = 0; i < 1000; i++) {
+        __atomic_fetch_add(ctx->shared_counter, 1U, __ATOMIC_SEQ_CST);
+        if (i == 500) {
+            int64_t brief[2] = { 0, 5000000 }; /* 5 ms sleep to interleave both threads */
+            syscall3(35, (long)(uintptr_t)brief, 0, 0);
+        }
+    }
+    return 0;
+}
+
 static int run_c_tests(void) {
     /* 1. Verify SSE2 floating-point arithmetic + XMM7 preservation across Ring 3 timer preemption */
     volatile double a = 1.5;
@@ -421,10 +533,72 @@ static int run_c_tests(void) {
     if (syscall6(202, (long)(uintptr_t)&fword, 128, 77, (long)(uintptr_t)ftimeout, 0, 0) != -110) return 97;
     if (syscall6(202, (long)(uintptr_t)&fword, 129, 1, 0, 0, 0) != 0) return 98;
 
+    /* 3g. Etapa 1: 96 KiB demand-paged stack (#PF + uaccess) & real multi-threading via clone(56)! */
+    int stack_rc = test_demand_stack_96k();
+    if (stack_rc != 0) return stack_rc;
+
+    void *tstack_mem = (void *)(uintptr_t)syscall6(9, 0, 2 * 32768, 3 /* PROT_READ|PROT_WRITE */, 0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if ((intptr_t)tstack_mem <= 0) return 105;
+
+    uint64_t tls_block0[2] = { 0, 0x1111222233334444ULL };
+    uint64_t tls_block1[2] = { 0, 0x5555666677778888ULL };
+    tls_block0[0] = (uint64_t)(uintptr_t)&tls_block0[0];
+    tls_block1[0] = (uint64_t)(uintptr_t)&tls_block1[0];
+
+    volatile uint32_t shared_counter = 0;
+    int32_t ptids[2] = { 0, 0 };
+    int32_t ctids[2] = { -1, -1 };
+    struct linux_thread_arg targs[2] = {
+        { tls_block0[0], tls_block0[1], my_pid, &shared_counter, &ctids[0], 0 },
+        { tls_block1[0], tls_block1[1], my_pid, &shared_counter, &ctids[1], 0 },
+    };
+
+    /* CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|
+     * CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID */
+    const uint64_t clone_thread_flags =
+        0x00000100ULL | 0x00000200ULL | 0x00000400ULL | 0x00000800ULL |
+        0x00010000ULL | 0x00040000ULL | 0x00080000ULL | 0x00100000ULL |
+        0x00200000ULL | 0x01000000ULL;
+
+    long tid0 = roket_clone_thread(
+        linux_worker_fn,
+        &targs[0],
+        (uint8_t *)tstack_mem + 32768,
+        clone_thread_flags,
+        &ptids[0],
+        &ctids[0],
+        tls_block0[0]
+    );
+    long tid1 = roket_clone_thread(
+        linux_worker_fn,
+        &targs[1],
+        (uint8_t *)tstack_mem + 65536,
+        clone_thread_flags,
+        &ptids[1],
+        &ctids[1],
+        tls_block1[0]
+    );
+    if (tid0 <= 0 || tid1 <= 0 || tid0 == tid1 || ptids[0] != tid0 || ptids[1] != tid1) {
+        return 106;
+    }
+
+    /* Join both threads via futex(FUTEX_WAIT=0) on `ctids[i]`, woken by kernel `CLONE_CHILD_CLEARTID` on SYS_exit(60)! */
+    for (int i = 0; i < 2; i++) {
+        int32_t cur;
+        while ((cur = __atomic_load_n(&ctids[i], __ATOMIC_ACQUIRE)) != 0) {
+            syscall6(202, (long)(uintptr_t)&ctids[i], 0 /* FUTEX_WAIT */, (uint32_t)cur, 0, 0, 0);
+        }
+    }
+    if (targs[0].error_code != 0 || targs[1].error_code != 0) return 107;
+    if (__atomic_load_n(&shared_counter, __ATOMIC_SEQ_CST) != 2000U) return 108;
+    /* Exited worker TID must now report -ESRCH (-3) on tgkill(234, pid, tid, 0) */
+    if (syscall3(234, my_pid, tid0, 0) != -3) return 109;
+    if (syscall3(11, (long)(uintptr_t)tstack_mem, 2 * 32768, 0) != 0) return 110;
+
     /* 4. Emit PASS marker using sys_writev (syscall 20) */
     const char *p0 = "[TEST:linux-c] ";
     const char *p1 = "PASS";
-    const char *p2 = " (gcc+sse2+fxsave+vfs+fcntl+pipe-eof+futex+poll+signals+fork-exec-win)\n";
+    const char *p2 = " (gcc+sse2+pf-stack96k+clone-threads+tls+futex-join+vfs+pipe-eof+fork-exec-win)\n";
     struct iovec iov[3] = {
         { p0, c_strlen(p0) },
         { p1, c_strlen(p1) },

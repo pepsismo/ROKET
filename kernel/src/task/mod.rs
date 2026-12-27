@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::x86_64::context::{self, CpuContext, FxSaveArea, ThreadArchState, TrapFrame};
 use crate::arch::x86_64::{gdt, halt_loop, syscall};
@@ -57,6 +57,7 @@ pub struct Process {
     pub sig_mask: AtomicU64,
     pub brk_start: AtomicU64,
     pub brk_current: AtomicU64,
+    pub live_threads: AtomicUsize,
     pub exit_code: AtomicI64,
     pub exited: AtomicBool,
     pub reaped: AtomicBool,
@@ -96,6 +97,7 @@ impl Process {
             sig_mask: AtomicU64::new(0),
             brk_start: AtomicU64::new(0),
             brk_current: AtomicU64::new(0),
+            live_threads: AtomicUsize::new(1),
             exit_code: AtomicI64::new(0),
             exited: AtomicBool::new(false),
             reaped: AtomicBool::new(false),
@@ -119,6 +121,7 @@ impl Process {
             sig_mask: AtomicU64::new(0),
             brk_start: AtomicU64::new(brk_start),
             brk_current: AtomicU64::new(brk_start),
+            live_threads: AtomicUsize::new(1),
             exit_code: AtomicI64::new(0),
             exited: AtomicBool::new(false),
             reaped: AtomicBool::new(false),
@@ -134,6 +137,8 @@ pub struct Thread {
     pub process: Arc<Process>,
     pub state: ThreadState,
     pub arch: ThreadArchState,
+    pub clear_child_tid: u64,
+    pub exit_code: i32,
     user_entry_ip: u64,
     user_initial_rsp: u64,
     fork_frame: Option<TrapFrame>,
@@ -293,6 +298,8 @@ pub fn init() -> Result<(ProcessId, ThreadId), KernelError> {
         process: Arc::clone(&kernel_proc),
         state: ThreadState::Running,
         arch: ThreadArchState::default(),
+        clear_child_tid: 0,
+        exit_code: 0,
         user_entry_ip: 0,
         user_initial_rsp: 0,
         fork_frame: None,
@@ -342,6 +349,8 @@ pub fn spawn_kernel_thread(entry: fn()) -> Result<ThreadId, KernelError> {
         process: kernel_proc,
         state: ThreadState::Ready,
         arch,
+        clear_child_tid: 0,
+        exit_code: 0,
         user_entry_ip: 0,
         user_initial_rsp: 0,
         fork_frame: None,
@@ -352,7 +361,17 @@ pub fn spawn_kernel_thread(entry: fn()) -> Result<ThreadId, KernelError> {
     Ok(tid)
 }
 
+/// Pre-allocates a unique `(ProcessId, ThreadId)` pair before constructing
+/// personality runtime structures (e.g. initial thread IDs) so they are
+/// populated in memory before the thread enters `ready_queue`.
+pub fn alloc_pid_tid() -> (ProcessId, ThreadId) {
+    let pid = ProcessId(NEXT_PID.fetch_add(1, Ordering::Relaxed));
+    let tid = ThreadId(NEXT_TID.fetch_add(1, Ordering::Relaxed));
+    (pid, tid)
+}
+
 /// Spawns a new isolated Ring 3 user process and enqueues its main thread as `Ready`.
+#[allow(dead_code)]
 pub fn spawn_user_process(
     personality: PersonalityId,
     pml4_phys: PhysAddr,
@@ -362,27 +381,61 @@ pub fn spawn_user_process(
     brk_start: u64,
     objects: ObjectTable,
 ) -> Result<ProcessId, KernelError> {
+    let (pid, tid) = alloc_pid_tid();
+    spawn_user_process_with_ids(
+        pid,
+        tid,
+        personality,
+        pml4_phys,
+        entry_ip,
+        user_rsp,
+        user_gs_base,
+        brk_start,
+        None,
+        objects,
+    )
+}
+
+/// Spawns a new isolated Ring 3 user process with pre-allocated `(pid, tid)` and
+/// optional `(demand_stack_base, demand_stack_len)` growth VMA registered prior to scheduling.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_user_process_with_ids(
+    pid: ProcessId,
+    tid: ThreadId,
+    personality: PersonalityId,
+    pml4_phys: PhysAddr,
+    entry_ip: u64,
+    user_rsp: u64,
+    user_gs_base: u64,
+    brk_start: u64,
+    demand_stack: Option<(u64, usize)>,
+    objects: ObjectTable,
+) -> Result<ProcessId, KernelError> {
+    use crate::mm::VirtAddr;
+    use crate::mm::vma::{VmaBacking, VmaPerms};
+
+    let proc_obj = Process::new_user_process(pid, personality, pml4_phys, brk_start, objects);
+    if let Some((sbase, slen)) = demand_stack {
+        let _ = proc_obj.address_space.lock_irqsave().reserve_demand_paged(
+            Some(VirtAddr(sbase)),
+            slen,
+            VmaPerms::READ | VmaPerms::WRITE | VmaPerms::USER,
+            VmaBacking::Anonymous,
+        );
+    }
+    let proc_arc = Arc::new(proc_obj);
+
     let mut sched = SCHEDULER.lock_irqsave();
     if !sched.initialized {
         return Err(KernelError::InvalidArgument);
     }
-
-    let pid = ProcessId(NEXT_PID.fetch_add(1, Ordering::Relaxed));
-    let tid = ThreadId(NEXT_TID.fetch_add(1, Ordering::Relaxed));
-    let proc_arc = Arc::new(Process::new_user_process(
-        pid,
-        personality,
-        pml4_phys,
-        brk_start,
-        objects,
-    ));
 
     let mut stack = vec![0u8; KERNEL_STACK_SIZE];
     let stack_end = (stack.as_mut_ptr() as usize) + stack.len();
     let stack_top = (stack_end & !0xF) as u64;
     let initial_rsp = stack_top - 8;
 
-    // SAFETY: `initial_rsp` lies within the freshly allocated 16 KiB `stack`.
+    // SAFETY: `initial_rsp` lies within the freshly allocated 64 KiB `stack`.
     unsafe {
         core::ptr::write(
             initial_rsp as *mut u64,
@@ -403,6 +456,8 @@ pub fn spawn_user_process(
         process: proc_arc,
         state: ThreadState::Ready,
         arch,
+        clear_child_tid: 0,
+        exit_code: 0,
         user_entry_ip: entry_ip,
         user_initial_rsp: user_rsp,
         fork_frame: None,
@@ -413,12 +468,115 @@ pub fn spawn_user_process(
     Ok(pid)
 }
 
+/// Spawns a new Ring 3 user thread inside the calling thread's `Arc<Process>`,
+/// sharing its `pml4`, `AddressSpace`, `ObjectTable`, and working directory,
+/// while maintaining independent `TrapFrame`, kernel stack, FPU/SSE state,
+/// `user_fs_base`, `user_gs_base`, and `clear_child_tid`.
+#[allow(dead_code)]
+pub fn spawn_user_thread_with_frame(
+    child_frame: TrapFrame,
+    user_fs_base: u64,
+    user_gs_base: u64,
+    clear_child_tid: u64,
+) -> Result<ThreadId, KernelError> {
+    let tid = ThreadId(NEXT_TID.fetch_add(1, Ordering::Relaxed));
+    spawn_user_thread_with_tid_and_frame(
+        tid,
+        child_frame,
+        user_fs_base,
+        user_gs_base,
+        clear_child_tid,
+    )?;
+    Ok(tid)
+}
+
+/// Allocates a fresh `ThreadId` before constructing per-thread user-space control
+/// blocks (such as a thread's `TEB` on Windows).
+pub fn alloc_tid() -> ThreadId {
+    ThreadId(NEXT_TID.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Spawns a new Ring 3 user thread inside the calling thread's `Arc<Process>`
+/// using a pre-allocated `tid`.
+pub fn spawn_user_thread_with_tid_and_frame(
+    tid: ThreadId,
+    child_frame: TrapFrame,
+    user_fs_base: u64,
+    user_gs_base: u64,
+    clear_child_tid: u64,
+) -> Result<(), KernelError> {
+    let mut child_fpu = FxSaveArea::new_clean();
+    // SAFETY: `child_fpu` is 16-byte aligned and SSE/FXSR is enabled.
+    unsafe {
+        context::fxsave(&mut child_fpu);
+    }
+
+    let mut stack = vec![0u8; KERNEL_STACK_SIZE];
+    let stack_end = (stack.as_mut_ptr() as usize) + stack.len();
+    let stack_top = (stack_end & !0xF) as u64;
+    let initial_rsp = stack_top - 8;
+
+    // SAFETY: `initial_rsp` lies within the freshly allocated 64 KiB `stack`.
+    unsafe {
+        core::ptr::write(
+            initial_rsp as *mut u64,
+            fork_child_trampoline as *const () as u64,
+        );
+    }
+
+    let mut arch = ThreadArchState::default();
+    arch.kernel_stack_top = stack_top;
+    arch.kernel_ctx.rsp = initial_rsp;
+    arch.user_fs_base = user_fs_base;
+    arch.user_gs_base = user_gs_base;
+    arch.fpu = child_fpu;
+
+    let mut sched = SCHEDULER.lock_irqsave();
+    if !sched.initialized {
+        return Err(KernelError::InvalidArgument);
+    }
+    let proc_arc = Arc::clone(&sched.threads[sched.current_idx].process);
+    if proc_arc.exited.load(Ordering::Acquire) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let pid = proc_arc.pid;
+    proc_arc.live_threads.fetch_add(1, Ordering::AcqRel);
+
+    let idx = sched.threads.len();
+    sched.threads.push(Box::new(Thread {
+        tid,
+        pid,
+        process: proc_arc,
+        state: ThreadState::Ready,
+        arch,
+        clear_child_tid,
+        exit_code: 0,
+        user_entry_ip: 0,
+        user_initial_rsp: 0,
+        fork_frame: Some(child_frame),
+        _kernel_stack: stack,
+    }));
+    sched.ready_queue.push_back(idx);
+
+    Ok(())
+}
+
 /// Sets the working directory of `pid` prior to or during execution.
 pub fn set_process_cwd(pid: ProcessId, cwd: String) {
     let sched = SCHEDULER.lock_irqsave();
     if let Some(proc) = sched.processes.iter().find(|p| p.pid == pid) {
         *proc.cwd.lock_irqsave() = cwd;
     }
+}
+
+/// Extended fork parameters supporting custom child stack, TLS base, and
+/// `clear_child_tid` (`clone(2)` without `CLONE_THREAD`).
+pub struct ForkOptions {
+    pub child_rdx: Option<u64>,
+    pub clear_carry: bool,
+    pub child_rsp: Option<u64>,
+    pub child_fs_base: Option<u64>,
+    pub clear_child_tid: u64,
 }
 
 /// Forks the currently running user process, deep-cloning its user address space,
@@ -434,6 +592,29 @@ pub fn fork_current_process_with_ret2(
     child_rdx: Option<u64>,
     clear_carry: bool,
 ) -> Result<ProcessId, KernelError> {
+    fork_current_process_ex(
+        parent_frame,
+        ForkOptions {
+            child_rdx,
+            clear_carry,
+            child_rsp: None,
+            child_fs_base: None,
+            clear_child_tid: 0,
+        },
+        |_, _, _| Ok(()),
+    )
+}
+
+/// Forks the currently running user process with `ForkOptions` and executes
+/// `pre_enqueue(child_pid, child_tid, child_pml4)` before making the child runnable.
+pub fn fork_current_process_ex<F>(
+    parent_frame: &TrapFrame,
+    opts: ForkOptions,
+    pre_enqueue: F,
+) -> Result<ProcessId, KernelError>
+where
+    F: FnOnce(ProcessId, ThreadId, PhysAddr) -> Result<(), KernelError>,
+{
     let (parent_proc, parent_fs, parent_gs) = {
         let sched = SCHEDULER.lock_irqsave();
         if !sched.initialized {
@@ -466,17 +647,25 @@ pub fn fork_current_process_with_ret2(
 
     let mut child_frame = *parent_frame;
     child_frame.rax = 0;
-    if let Some(rdx) = child_rdx {
+    if let Some(rdx) = opts.child_rdx {
         child_frame.rdx = rdx;
     }
-    if clear_carry {
+    if let Some(rsp) = opts.child_rsp {
+        child_frame.rsp = rsp;
+    }
+    if opts.clear_carry {
         child_frame.rflags &= !1;
     }
 
-    let mut sched = SCHEDULER.lock_irqsave();
     let pid = ProcessId(NEXT_PID.fetch_add(1, Ordering::Relaxed));
     let tid = ThreadId(NEXT_TID.fetch_add(1, Ordering::Relaxed));
 
+    if let Err(err) = pre_enqueue(pid, tid, child_pml4) {
+        let _ = paging::destroy_user_pml4(child_pml4);
+        return Err(err);
+    }
+
+    let mut sched = SCHEDULER.lock_irqsave();
     let child_cwd = parent_proc.cwd.lock_irqsave().clone();
     let child_sig_mask = parent_proc.sig_mask.load(Ordering::Acquire);
     let child_proc = Arc::new(Process {
@@ -489,6 +678,7 @@ pub fn fork_current_process_with_ret2(
         sig_mask: AtomicU64::new(child_sig_mask),
         brk_start: AtomicU64::new(brk_start),
         brk_current: AtomicU64::new(brk_current),
+        live_threads: AtomicUsize::new(1),
         exit_code: AtomicI64::new(0),
         exited: AtomicBool::new(false),
         reaped: AtomicBool::new(false),
@@ -499,7 +689,7 @@ pub fn fork_current_process_with_ret2(
     let stack_top = (stack_end & !0xF) as u64;
     let initial_rsp = stack_top - 8;
 
-    // SAFETY: `initial_rsp` lies within the freshly allocated 16 KiB `stack`.
+    // SAFETY: `initial_rsp` lies within the freshly allocated 64 KiB `stack`.
     unsafe {
         core::ptr::write(
             initial_rsp as *mut u64,
@@ -510,7 +700,7 @@ pub fn fork_current_process_with_ret2(
     let mut arch = ThreadArchState::default();
     arch.kernel_stack_top = stack_top;
     arch.kernel_ctx.rsp = initial_rsp;
-    arch.user_fs_base = parent_fs;
+    arch.user_fs_base = opts.child_fs_base.unwrap_or(parent_fs);
     arch.user_gs_base = parent_gs;
     arch.fpu = child_fpu;
 
@@ -522,6 +712,8 @@ pub fn fork_current_process_with_ret2(
         process: child_proc,
         state: ThreadState::Ready,
         arch,
+        clear_child_tid: opts.clear_child_tid,
+        exit_code: 0,
         user_entry_ip: 0,
         user_initial_rsp: 0,
         fork_frame: Some(child_frame),
@@ -542,22 +734,51 @@ pub fn exec_replace_current(
     user_rsp: u64,
     user_gs_base: u64,
     brk_start: u64,
+    demand_stack: Option<(u64, usize)>,
 ) -> ! {
+    use crate::mm::VirtAddr;
+    use crate::mm::vma::{VmaBacking, VmaPerms};
+
+    let mut new_space = AddressSpace::from_pml4(new_pml4);
+    if let Some((sbase, slen)) = demand_stack {
+        let _ = new_space.reserve_demand_paged(
+            Some(VirtAddr(sbase)),
+            slen,
+            VmaPerms::READ | VmaPerms::WRITE | VmaPerms::USER,
+            VmaBacking::Anonymous,
+        );
+    }
+
     let (proc_arc, old_pml4, kstack_top) = {
         let mut sched = SCHEDULER.lock_irqsave();
         let idx = sched.current_idx;
-        let t = &mut sched.threads[idx];
+        let cur_pid = sched.threads[idx].pid;
+        // Terminate any sibling threads belonging to the process calling `execve`.
+        for (tidx, peer) in sched.threads.iter_mut().enumerate() {
+            if tidx != idx && peer.pid == cur_pid {
+                peer.state = ThreadState::Exited;
+            }
+        }
+        let sched_ref = &mut *sched;
+        let threads_ref = &sched_ref.threads;
+        sched_ref
+            .ready_queue
+            .retain(|&qidx| qidx == idx || threads_ref[qidx].pid != cur_pid);
+
+        let t = &mut sched_ref.threads[idx];
         let old = t.process.pml4();
         let proc_arc = Arc::clone(&t.process);
+        t.process.live_threads.store(1, Ordering::Release);
         t.process
             .personality
             .store(personality.0, Ordering::Release);
         t.process
             .pml4_phys
             .store(new_pml4.as_u64(), Ordering::Release);
-        *t.process.address_space.lock_irqsave() = AddressSpace::from_pml4(new_pml4);
+        *t.process.address_space.lock_irqsave() = new_space;
         t.process.brk_start.store(brk_start, Ordering::Release);
         t.process.brk_current.store(brk_start, Ordering::Release);
+        t.clear_child_tid = 0;
         t.arch.user_fs_base = 0;
         t.arch.user_gs_base = user_gs_base;
         t.arch.fpu = FxSaveArea::new_clean();
@@ -633,6 +854,34 @@ pub fn current_fs_base() -> u64 {
     sched.threads[sched.current_idx].arch.user_fs_base
 }
 
+/// Returns the current thread's saved `user_gs_base`.
+pub fn current_gs_base() -> u64 {
+    let sched = SCHEDULER.lock_irqsave();
+    if !sched.initialized {
+        return 0;
+    }
+    sched.threads[sched.current_idx].arch.user_gs_base
+}
+
+/// Updates the current thread's `clear_child_tid` user-space address (cleared
+/// to `0u32` and woken via `sync::wait::wake_user_addr` when this thread exits).
+pub fn set_current_clear_child_tid(uaddr: u64) {
+    let mut sched = SCHEDULER.lock_irqsave();
+    if sched.initialized {
+        let idx = sched.current_idx;
+        sched.threads[idx].clear_child_tid = uaddr;
+    }
+}
+
+/// Returns `true` if a live thread `tid` belongs to `pid`.
+pub fn thread_exists_in_process(pid: ProcessId, tid: ThreadId) -> bool {
+    let sched = SCHEDULER.lock_irqsave();
+    sched
+        .threads
+        .iter()
+        .any(|t| t.pid == pid && t.tid == tid && t.state != ThreadState::Exited)
+}
+
 /// Reaps an exited process, reclaiming its user PML4, leaf frames, handle table,
 /// and thread kernel stacks. Returns `Some((exit_code, freed_frames))` once.
 pub fn reap_process(pid: ProcessId) -> Option<(i64, usize)> {
@@ -640,6 +889,14 @@ pub fn reap_process(pid: ProcessId) -> Option<(i64, usize)> {
         let mut sched = SCHEDULER.lock_irqsave();
         let proc_arc = Arc::clone(sched.processes.iter().find(|p| p.pid == pid)?);
         if !proc_arc.exited.load(Ordering::Acquire) {
+            return None;
+        }
+        // Ensure no thread of `pid` is still executing on CPU before destroying its PML4.
+        if sched
+            .threads
+            .iter()
+            .any(|t| t.pid == pid && t.state == ThreadState::Running)
+        {
             return None;
         }
         if proc_arc.reaped.swap(true, Ordering::AcqRel) {
@@ -822,12 +1079,85 @@ pub fn park_or_yield_step(spins: &mut u32) {
     }
 }
 
-/// Marks the current process as exited with `status`, drops its open handles
-/// immediately (delivering pipe EOF / `BrokenPipe` to peers), and terminates its thread.
+/// Marks the current process and all of its sibling threads as exited with `status`,
+/// drops its open handles immediately (delivering pipe EOF / `BrokenPipe` to peers),
+/// and terminates the calling thread.
 pub fn exit_current_process(status: i32) -> ! {
-    if let Some(proc) = current_process() {
-        proc.exit_code.store(i64::from(status), Ordering::Release);
-        proc.exited.store(true, Ordering::Release);
+    let proc_opt = {
+        let mut sched = SCHEDULER.lock_irqsave();
+        if sched.initialized {
+            let cur_idx = sched.current_idx;
+            let pid = sched.threads[cur_idx].pid;
+            let proc_arc = Arc::clone(&sched.threads[cur_idx].process);
+            proc_arc
+                .exit_code
+                .store(i64::from(status), Ordering::Release);
+            proc_arc.live_threads.store(0, Ordering::Release);
+            proc_arc.exited.store(true, Ordering::Release);
+            sched.threads[cur_idx].exit_code = status;
+            for (idx, t) in sched.threads.iter_mut().enumerate() {
+                if idx != cur_idx && t.pid == pid {
+                    t.state = ThreadState::Exited;
+                }
+            }
+            let sched_ref = &mut *sched;
+            let threads_ref = &sched_ref.threads;
+            sched_ref
+                .ready_queue
+                .retain(|&qidx| threads_ref[qidx].pid != pid);
+            Some(proc_arc)
+        } else {
+            None
+        }
+    };
+    if let Some(proc) = proc_opt {
+        *proc.objects.lock_irqsave() = ObjectTable::new(0);
+    }
+    exit_current_thread();
+}
+
+/// Terminates only the calling user thread (`SYS_EXIT` / `ExitThread`), performing
+/// `clear_child_tid` zeroing + address-wait wakeup when configured, and terminating
+/// the owning `Process` only if this was its last live thread.
+pub fn exit_current_user_thread(status: i32) -> ! {
+    let clear_tid = {
+        let mut sched = SCHEDULER.lock_irqsave();
+        if sched.initialized {
+            let idx = sched.current_idx;
+            sched.threads[idx].exit_code = status;
+            let ptr = sched.threads[idx].clear_child_tid;
+            sched.threads[idx].clear_child_tid = 0;
+            ptr
+        } else {
+            0
+        }
+    };
+
+    if clear_tid != 0 {
+        let _ = crate::mm::uaccess::copy_to_user(clear_tid, &0u32.to_le_bytes());
+        let _ = crate::sync::wait::wake_user_addr(clear_tid, 4, 1);
+    }
+
+    let last_proc = {
+        let sched = SCHEDULER.lock_irqsave();
+        if sched.initialized {
+            let proc_arc = Arc::clone(&sched.threads[sched.current_idx].process);
+            let prev = proc_arc.live_threads.fetch_sub(1, Ordering::AcqRel);
+            if prev <= 1 && !proc_arc.exited.load(Ordering::Acquire) {
+                proc_arc
+                    .exit_code
+                    .store(i64::from(status), Ordering::Release);
+                proc_arc.exited.store(true, Ordering::Release);
+                Some(proc_arc)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(proc) = last_proc {
         *proc.objects.lock_irqsave() = ObjectTable::new(0);
     }
     exit_current_thread();
@@ -952,6 +1282,51 @@ pub fn wait_for_process_exit(
             && crate::arch::x86_64::idt::timer_ticks() >= dl
         {
             if let Some((code, _)) = reap_process(pid) {
+                return Ok(code);
+            }
+            return Err(KernelError::TimedOut);
+        }
+        park_or_yield_step(&mut spins);
+    }
+}
+
+fn poll_thread_state(tid: ThreadId) -> Option<Option<i32>> {
+    let sched = SCHEDULER.lock_irqsave();
+    let t = sched.threads.iter().find(|t| t.tid == tid)?;
+    if t.state == ThreadState::Exited || t.process.exited.load(Ordering::Acquire) {
+        Some(Some(t.exit_code))
+    } else {
+        Some(None)
+    }
+}
+
+/// Waits for `tid` to reach `ThreadState::Exited`, optionally bounded by `timeout_ns`.
+/// Level-triggered: waiting on an already-exited `tid` succeeds immediately.
+pub fn wait_for_thread_exit(
+    tid: ThreadId,
+    timeout_ns: Option<u64>,
+) -> Result<i32, KernelError> {
+    match poll_thread_state(tid) {
+        Some(Some(code)) => return Ok(code),
+        None => return Err(KernelError::NotFound),
+        Some(None) => {}
+    }
+    if timeout_ns == Some(0) {
+        return Err(KernelError::TimedOut);
+    }
+    let start = crate::arch::x86_64::idt::timer_ticks();
+    let deadline = timeout_ns.map(|ns| start.saturating_add(ns.div_ceil(10_000_000).max(1)));
+    let mut spins = 0u32;
+    loop {
+        match poll_thread_state(tid) {
+            Some(Some(code)) => return Ok(code),
+            None => return Err(KernelError::NotFound),
+            Some(None) => {}
+        }
+        if let Some(dl) = deadline
+            && crate::arch::x86_64::idt::timer_ticks() >= dl
+        {
+            if let Some(Some(code)) = poll_thread_state(tid) {
                 return Ok(code);
             }
             return Err(KernelError::TimedOut);

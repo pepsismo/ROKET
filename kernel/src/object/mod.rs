@@ -666,6 +666,24 @@ impl KernelObject for ProcessObject {
     }
 }
 
+/// Neutral thread handle object referencing a `ThreadId` (waitable until exited).
+pub struct ThreadObject {
+    pub tid: u64,
+}
+
+impl KernelObject for ThreadObject {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::Thread
+    }
+
+    fn meta(&self) -> ObjectMeta {
+        ObjectMeta {
+            kind: ObjectKind::Thread,
+            size: self.tid,
+        }
+    }
+}
+
 /// Per-process unified handle / file-descriptor table.
 #[derive(Clone)]
 pub struct ObjectTable {

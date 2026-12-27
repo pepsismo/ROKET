@@ -68,11 +68,13 @@ pub enum VmaBacking {
     FileBacked { object_id: u64, offset: u64 },
 }
 
-/// Distinguishes reserved address ranges from physically backed (committed) ones.
-/// Supports both direct commit (Linux/macOS) and two-phase Reserve+Commit (Windows).
+/// Distinguishes reserved address ranges from demand-paged and physically backed ones.
+/// Supports lazy demand-zero paging (`DemandPaged`), two-phase Reserve+Commit (`Reserved`),
+/// and eager mappings (`Committed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmaState {
     Reserved,
+    DemandPaged,
     Committed,
 }
 
@@ -172,6 +174,29 @@ impl AddressSpace {
         perms: VmaPerms,
         backing: VmaBacking,
     ) -> Result<VirtAddr, KernelError> {
+        self.reserve_with_state(hint, len, perms, backing, VmaState::Reserved)
+    }
+
+    /// Reserves a non-overlapping virtual memory area in `DemandPaged` state
+    /// so Ring 3 `#PF` (and `uaccess`) lazily allocate zeroed 4 KiB frames on first touch.
+    pub fn reserve_demand_paged(
+        &mut self,
+        hint: Option<VirtAddr>,
+        len: usize,
+        perms: VmaPerms,
+        backing: VmaBacking,
+    ) -> Result<VirtAddr, KernelError> {
+        self.reserve_with_state(hint, len, perms, backing, VmaState::DemandPaged)
+    }
+
+    fn reserve_with_state(
+        &mut self,
+        hint: Option<VirtAddr>,
+        len: usize,
+        perms: VmaPerms,
+        backing: VmaBacking,
+        state: VmaState,
+    ) -> Result<VirtAddr, KernelError> {
         if len == 0 || (len % PAGE_SIZE) != 0 {
             return Err(KernelError::InvalidArgument);
         }
@@ -218,10 +243,55 @@ impl AddressSpace {
                 end,
                 perms,
                 backing,
-                state: VmaState::Reserved,
+                state,
             },
         );
         Ok(start)
+    }
+
+    /// Resolves a demand-zero page fault for a single 4 KiB page inside a
+    /// `VmaState::DemandPaged` anonymous user VMA without heap allocation.
+    pub fn fault_in_page(
+        &self,
+        page_addr: VirtAddr,
+        require_writable: bool,
+    ) -> Result<(), KernelError> {
+        if !page_addr.is_page_aligned()
+            || !page_addr.is_canonical()
+            || page_addr.as_u64() > USER_MAX_ADDR
+        {
+            return Err(KernelError::BadAddress);
+        }
+        let vma = self.find_vma(page_addr).ok_or(KernelError::BadAddress)?;
+        if vma.state != VmaState::DemandPaged
+            || vma.backing != VmaBacking::Anonymous
+            || !vma.perms.contains(VmaPerms::USER)
+        {
+            return Err(KernelError::PermissionDenied);
+        }
+        if require_writable {
+            if !vma.perms.contains(VmaPerms::WRITE) {
+                return Err(KernelError::PermissionDenied);
+            }
+        } else if !vma.perms.contains(VmaPerms::READ) && !vma.perms.contains(VmaPerms::WRITE) {
+            return Err(KernelError::PermissionDenied);
+        }
+
+        // Another sibling thread sharing this `AddressSpace` may have mapped it concurrently.
+        if paging::is_user_accessible(page_addr, require_writable) {
+            return Ok(());
+        }
+
+        let flags = vma.perms.to_page_flags()?;
+        let phys = frame::alloc_zeroed_frame()?;
+        if paging::map_page(page_addr, phys, flags).is_err() {
+            let _ = frame::dealloc_frame(phys);
+            if paging::is_user_accessible(page_addr, require_writable) {
+                return Ok(());
+            }
+            return Err(KernelError::OutOfMemory);
+        }
+        Ok(())
     }
 
     /// Splits any VMA containing `addr` strictly in its interior `(v.start, v.end)`
@@ -373,7 +443,7 @@ impl AddressSpace {
             let seg_start = self.vmas[idx].start.as_u64();
             let seg_pages = self.vmas[idx].len() / PAGE_SIZE;
 
-            if self.vmas[idx].state == VmaState::Reserved {
+            if self.vmas[idx].state != VmaState::Committed {
                 if !accessible {
                     continue;
                 }
@@ -430,7 +500,7 @@ impl AddressSpace {
         let (first, last) = self.isolate_subrange(start, VirtAddr(end_u64))?;
 
         for vma in self.vmas.drain(first..last) {
-            if vma.state == VmaState::Committed {
+            if vma.state == VmaState::Committed || vma.state == VmaState::DemandPaged {
                 let seg_start = vma.start.as_u64();
                 let seg_pages = vma.len() / PAGE_SIZE;
                 for i in 0..seg_pages {

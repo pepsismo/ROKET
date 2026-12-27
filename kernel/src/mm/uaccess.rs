@@ -26,7 +26,9 @@ pub fn validate_user_range(
 
     let mut page = user_addr & !PAGE_MASK;
     while page < end {
-        if !paging::is_user_accessible(VirtAddr(page), require_writable) {
+        if !paging::is_user_accessible(VirtAddr(page), require_writable)
+            && crate::mm::try_fault_in_user_page(VirtAddr(page), require_writable).is_err()
+        {
             return Err(KernelError::BadAddress);
         }
         page = match page.checked_add(PAGE_SIZE as u64) {

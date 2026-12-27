@@ -265,12 +265,12 @@ static FRAME_ALLOCATOR: SpinLock<BitmapFrameAllocator> =
 
 /// Initializes the global physical frame allocator from Limine's memory map.
 pub fn init(entries: &[&memmap::Entry]) -> Result<FrameStats, MmError> {
-    FRAME_ALLOCATOR.lock().init(entries)
+    FRAME_ALLOCATOR.lock_irqsave().init(entries)
 }
 
 /// Allocates a single 4 KiB physical frame.
 pub fn alloc_frame() -> Result<PhysAddr, MmError> {
-    FRAME_ALLOCATOR.lock().alloc_frame()
+    FRAME_ALLOCATOR.lock_irqsave().alloc_frame()
 }
 
 /// Allocates a single 4 KiB physical frame and zeroes its contents via HHDM.
@@ -287,10 +287,10 @@ pub fn alloc_zeroed_frame() -> Result<PhysAddr, MmError> {
 
 /// Releases a previously allocated 4 KiB physical frame.
 pub fn dealloc_frame(frame: PhysAddr) -> Result<(), MmError> {
-    FRAME_ALLOCATOR.lock().dealloc_frame(frame)
+    FRAME_ALLOCATOR.lock_irqsave().dealloc_frame(frame)
 }
 
 /// Returns current physical frame allocator statistics.
 pub fn stats() -> FrameStats {
-    FRAME_ALLOCATOR.lock().stats()
+    FRAME_ALLOCATOR.lock_irqsave().stats()
 }

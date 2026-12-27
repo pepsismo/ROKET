@@ -1828,6 +1828,110 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         Ok(child_pid.0)
     }
 
+    fn fork_process_ex(
+        &self,
+        newsp: Option<u64>,
+        tls: Option<u64>,
+        clear_child_tid: u64,
+        parent_set_tid: Option<u64>,
+        child_set_tid: Option<u64>,
+    ) -> Result<u64, roket_linux::HostError> {
+        let frame_ptr = self.trap_frame.ok_or(roket_linux::HostError::InvalidArgument)?;
+        // SAFETY: `frame_ptr` points to the active syscall `TrapFrame` on this thread's stack.
+        let frame = unsafe { &*frame_ptr };
+        if let Some(ctid_ptr) = child_set_tid {
+            mm::uaccess::validate_user_range(ctid_ptr, 4, true).map_err(map_kernel_err)?;
+        }
+        if let Some(ptid_ptr) = parent_set_tid {
+            mm::uaccess::validate_user_range(ptid_ptr, 4, true).map_err(map_kernel_err)?;
+        }
+        let child_pid = task::fork_current_process_ex(
+            frame,
+            task::ForkOptions {
+                child_rdx: None,
+                clear_carry: false,
+                child_rsp: newsp,
+                child_fs_base: tls,
+                clear_child_tid,
+            },
+            |pid, _tid, child_pml4| {
+                let tid_bytes = (pid.0 as u32).to_le_bytes();
+                if let Some(ptid_ptr) = parent_set_tid {
+                    mm::uaccess::copy_to_user(ptid_ptr, &tid_bytes)?;
+                }
+                if let Some(ctid_ptr) = child_set_tid {
+                    for (i, &b) in tid_bytes.iter().enumerate() {
+                        let va = ctid_ptr
+                            .checked_add(i as u64)
+                            .ok_or(error::KernelError::BadAddress)?;
+                        let pa = mm::paging::translate_in(child_pml4, mm::VirtAddr(va))
+                            .ok_or(error::KernelError::BadAddress)?;
+                        let hhdm = mm::phys_to_virt(pa)
+                            .map_err(|_| error::KernelError::BadAddress)?;
+                        // SAFETY: `pa` is an exclusively owned cloned user frame in `child_pml4`.
+                        unsafe {
+                            core::ptr::write_volatile(hhdm.as_mut_ptr::<u8>(), b);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(map_kernel_err)?;
+        Ok(child_pid.0)
+    }
+
+    fn spawn_thread(
+        &self,
+        newsp: u64,
+        tls: Option<u64>,
+        clear_child_tid: u64,
+        parent_set_tid: Option<u64>,
+        child_set_tid: Option<u64>,
+    ) -> Result<u64, roket_linux::HostError> {
+        let frame_ptr = self.trap_frame.ok_or(roket_linux::HostError::InvalidArgument)?;
+        // SAFETY: `frame_ptr` points to the active syscall `TrapFrame` on this thread's stack.
+        let parent_frame = unsafe { &*frame_ptr };
+        if let Some(ptid_ptr) = parent_set_tid {
+            mm::uaccess::validate_user_range(ptid_ptr, 4, true).map_err(map_kernel_err)?;
+        }
+        if let Some(ctid_ptr) = child_set_tid {
+            mm::uaccess::validate_user_range(ctid_ptr, 4, true).map_err(map_kernel_err)?;
+        }
+
+        let new_tid = task::alloc_tid();
+        let tid_bytes = (new_tid.0 as u32).to_le_bytes();
+        if let Some(ptid_ptr) = parent_set_tid {
+            mm::uaccess::copy_to_user(ptid_ptr, &tid_bytes).map_err(map_kernel_err)?;
+        }
+        if let Some(ctid_ptr) = child_set_tid {
+            mm::uaccess::copy_to_user(ctid_ptr, &tid_bytes).map_err(map_kernel_err)?;
+        }
+
+        let mut child_frame = *parent_frame;
+        child_frame.rax = 0;
+        child_frame.rsp = newsp;
+        let child_fs = tls.unwrap_or_else(task::current_fs_base);
+
+        task::spawn_user_thread_with_tid_and_frame(
+            new_tid,
+            child_frame,
+            child_fs,
+            0,
+            clear_child_tid,
+        )
+        .map_err(map_kernel_err)?;
+        Ok(new_tid.0)
+    }
+
+    fn set_clear_child_tid(&self, uaddr: u64) {
+        task::set_current_clear_child_tid(uaddr);
+    }
+
+    fn has_thread_in_process(&self, pid: u64, tid: u64) -> bool {
+        task::thread_exists_in_process(task::ProcessId(pid), task::ThreadId(tid))
+    }
+
     fn exec_path(
         &self,
         path: &str,
@@ -1836,7 +1940,9 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
     ) -> Result<(), roket_linux::HostError> {
         let resolved = resolve_for_current(path);
         let image_bytes = fs::read_all(&resolved).map_err(map_kernel_err)?;
-        let loaded = load_binary_image(&image_bytes, argv, envp)
+        let cur_pid = <Self as roket_linux::SyscallHost>::current_pid(self);
+        let cur_tid = <Self as roket_linux::SyscallHost>::current_tid(self);
+        let loaded = load_binary_image(&image_bytes, argv, envp, cur_pid, cur_tid)
             .map_err(|_| roket_linux::HostError::InvalidArgument)?;
         task::exec_replace_current(
             task::PersonalityId(loaded.personality_id),
@@ -1845,6 +1951,7 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
             loaded.initial_rsp,
             loaded.user_gs_base,
             loaded.brk_start,
+            Some((USER_STACK_DEMAND_BASE, USER_STACK_DEMAND_LEN)),
         );
     }
 
@@ -1987,6 +2094,10 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
                 .map_err(map_kernel_err)?
         };
         obj.console_size().map_err(map_kernel_err)
+    }
+
+    fn exit_thread(&self, status: i32) -> ! {
+        task::exit_current_user_thread(status)
     }
 
     fn exit_process(&self, status: i32) -> ! {
@@ -2270,6 +2381,110 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
         Ok((child_pid.0, kh.0))
     }
 
+    fn spawn_thread(
+        &self,
+        stack_size: usize,
+        start_addr: u64,
+        param: u64,
+    ) -> Result<(u64, u32), roket_windows::HostError> {
+        use mm::vma::{VmaBacking, VmaPerms};
+
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let rw_user = VmaPerms::READ | VmaPerms::WRITE | VmaPerms::USER;
+
+        let (stack_base, teb_vaddr) = {
+            let mut space = proc.address_space.lock_irqsave();
+            let sbase = space
+                .reserve_demand_paged(None, stack_size, rw_user, VmaBacking::Anonymous)
+                .map_err(map_kernel_err_win)?;
+            let teb_va = match space.reserve(None, mm::PAGE_SIZE, rw_user, VmaBacking::Anonymous) {
+                Ok(va) => va,
+                Err(e) => {
+                    let _ = space.unmap(sbase, stack_size);
+                    return Err(map_kernel_err_win(e));
+                }
+            };
+            if let Err(e) = space.commit(teb_va, mm::PAGE_SIZE) {
+                let _ = space.unmap(teb_va, mm::PAGE_SIZE);
+                let _ = space.unmap(sbase, stack_size);
+                return Err(map_kernel_err_win(e));
+            }
+            (sbase, teb_va)
+        };
+
+        let stack_top = stack_base.as_u64() + stack_size as u64;
+        if let Err(e) =
+            mm::try_fault_in_user_page(mm::VirtAddr(stack_top - mm::PAGE_SIZE as u64), true)
+        {
+            let mut space = proc.address_space.lock_irqsave();
+            let _ = space.unmap(teb_vaddr, mm::PAGE_SIZE);
+            let _ = space.unmap(stack_base, stack_size);
+            return Err(map_kernel_err_win(e));
+        }
+
+        let new_tid = task::alloc_tid();
+        let mut teb_buf = [0u8; 256];
+        roket_windows::init_thread_teb(
+            &mut teb_buf,
+            0x0000_7FFF_E000_0000,
+            teb_vaddr.as_u64(),
+            stack_top,
+            stack_base.as_u64(),
+            proc.pid.0,
+            new_tid.0,
+        )?;
+        if let Err(e) = mm::uaccess::copy_to_user(teb_vaddr.as_u64(), &teb_buf) {
+            let mut space = proc.address_space.lock_irqsave();
+            let _ = space.unmap(teb_vaddr, mm::PAGE_SIZE);
+            let _ = space.unmap(stack_base, stack_size);
+            return Err(map_kernel_err_win(e));
+        }
+
+        let tobj: Arc<dyn object::KernelObject> =
+            Arc::new(object::ThreadObject { tid: new_tid.0 });
+        let kh = match proc.objects.lock_irqsave().insert_from(
+            3,
+            tobj,
+            object::Rights::READ
+                | object::Rights::WAIT
+                | object::Rights::DUP
+                | object::Rights::CLOSE,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                let mut space = proc.address_space.lock_irqsave();
+                let _ = space.unmap(teb_vaddr, mm::PAGE_SIZE);
+                let _ = space.unmap(stack_base, stack_size);
+                return Err(map_kernel_err_win(e));
+            }
+        };
+
+        let mut child_frame = arch::x86_64::context::TrapFrame::default();
+        child_frame.rip = 0x0000_7FFF_D000_0000 + roket_windows::NTDLL_THREAD_START_OFFSET;
+        child_frame.cs = arch::x86_64::gdt::USER_CODE_SELECTOR as u64;
+        child_frame.rflags = 0x202;
+        child_frame.rsp = stack_top;
+        child_frame.ss = arch::x86_64::gdt::USER_DATA_SELECTOR as u64;
+        child_frame.r12 = start_addr;
+        child_frame.r13 = param;
+
+        if let Err(e) = task::spawn_user_thread_with_tid_and_frame(
+            new_tid,
+            child_frame,
+            0,
+            teb_vaddr.as_u64(),
+            0,
+        ) {
+            let _ = proc.objects.lock_irqsave().close(kh);
+            let mut space = proc.address_space.lock_irqsave();
+            let _ = space.unmap(teb_vaddr, mm::PAGE_SIZE);
+            let _ = space.unmap(stack_base, stack_size);
+            return Err(map_kernel_err_win(e));
+        }
+
+        Ok((new_tid.0, kh.0))
+    }
+
     fn wait_handle(
         &self,
         handle: u32,
@@ -2285,6 +2500,12 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
             object::ObjectKind::Process => {
                 let target_pid = task::ProcessId(obj.meta().size);
                 task::wait_for_process_exit(target_pid, timeout_ns)
+                    .map(|_| ())
+                    .map_err(map_kernel_err_win)
+            }
+            object::ObjectKind::Thread => {
+                let target_tid = task::ThreadId(obj.meta().size);
+                task::wait_for_thread_exit(target_tid, timeout_ns)
                     .map(|_| ())
                     .map_err(map_kernel_err_win)
             }
@@ -2415,6 +2636,15 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
     ) -> Result<(usize, [u8; 4], u16), roket_windows::HostError> {
         <Self as roket_linux::SyscallHost>::socket_recv_from(self, handle, buf)
             .map_err(map_linux_err_to_win)
+    }
+
+    fn current_teb_base(&self) -> u64 {
+        let gs = task::current_gs_base();
+        if gs != 0 { gs } else { 0x0000_7FFF_E000_1000 }
+    }
+
+    fn exit_thread(&self, status: i32) -> ! {
+        task::exit_current_user_thread(status)
     }
 
     fn exit_process(&self, status: i32) -> ! {
@@ -2979,10 +3209,15 @@ struct LoadedBinary {
     brk_start: u64,
 }
 
+const USER_STACK_DEMAND_BASE: u64 = 0x0000_7FFF_EFF8_0000;
+const USER_STACK_DEMAND_LEN: usize = 512 * 1024;
+
 fn load_binary_image(
     image: &[u8],
     argv: &[&str],
     envp: &[&str],
+    target_pid: u64,
+    target_tid: u64,
 ) -> Result<LoadedBinary, &'static str> {
     use mm::paging::PageFlags;
 
@@ -3294,9 +3529,9 @@ fn load_binary_image(
                 teb_vaddr,
                 parsed.image_base,
                 stack_top_vaddr,
-                stack_base,
-                1,
-                1,
+                USER_STACK_DEMAND_BASE,
+                target_pid,
+                target_tid,
                 &cmdline,
                 envp,
             )
@@ -3478,7 +3713,8 @@ fn spawn_user_binary_module(
     image: &[u8],
     argv: &[&str],
 ) -> Result<task::ProcessId, &'static str> {
-    let loaded = load_binary_image(image, argv, &[])?;
+    let (pre_pid, pre_tid) = task::alloc_pid_tid();
+    let loaded = load_binary_image(image, argv, &[], pre_pid.0, pre_tid.0)?;
 
     // Prepare neutral object table with handles 0 (stdin), 1 (stdout), 2 (stderr) bound to ConsoleObject.
     let mut table = object::ObjectTable::new(64);
@@ -3505,13 +3741,16 @@ fn spawn_user_binary_module(
         )
         .map_err(|_| "bind stderr failed")?;
 
-    let pid = task::spawn_user_process(
+    let pid = task::spawn_user_process_with_ids(
+        pre_pid,
+        pre_tid,
         task::PersonalityId(loaded.personality_id),
         loaded.user_pml4,
         loaded.entry_ip,
         loaded.initial_rsp,
         loaded.user_gs_base,
         loaded.brk_start,
+        Some((USER_STACK_DEMAND_BASE, USER_STACK_DEMAND_LEN)),
         table,
     )
     .map_err(|_| "spawn_user_process failed")?;
