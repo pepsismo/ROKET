@@ -66,7 +66,7 @@ impl core::ops::BitOr for VmaPerms {
 #[allow(dead_code)]
 pub enum VmaBacking {
     Anonymous,
-    DeviceMmio,
+    DeviceMmio(Option<Arc<dyn KernelObject>>),
     FileShared {
         object: Arc<dyn KernelObject>,
         offset: u64,
@@ -313,7 +313,10 @@ impl AddressSpace {
             let head_bytes = (a - orig.start.as_u64()) as usize;
             let (head_backing, tail_backing) = match &orig.backing {
                 VmaBacking::Anonymous => (VmaBacking::Anonymous, VmaBacking::Anonymous),
-                VmaBacking::DeviceMmio => (VmaBacking::DeviceMmio, VmaBacking::DeviceMmio),
+                VmaBacking::DeviceMmio(obj) => (
+                    VmaBacking::DeviceMmio(obj.clone()),
+                    VmaBacking::DeviceMmio(obj.clone()),
+                ),
                 VmaBacking::FileShared {
                     object,
                     offset,
@@ -529,12 +532,15 @@ impl AddressSpace {
 
         for vma in self.vmas.drain(first..last) {
             Self::flush_vma_whole(&vma);
+            let is_borrowed = matches!(vma.backing, VmaBacking::DeviceMmio(_));
             if vma.state == VmaState::Committed || vma.state == VmaState::DemandPaged {
                 let seg_start = vma.start.as_u64();
                 let seg_pages = vma.len() / PAGE_SIZE;
                 for i in 0..seg_pages {
                     let vaddr = VirtAddr(seg_start + (i * PAGE_SIZE) as u64);
-                    if let Ok(phys) = paging::unmap_page(vaddr) {
+                    if let Ok(phys) = paging::unmap_page(vaddr)
+                        && !is_borrowed
+                    {
                         let _ = frame::dealloc_frame(phys);
                     }
                 }
@@ -559,12 +565,15 @@ impl AddressSpace {
             if self.vmas[i].start.as_u64() >= s && self.vmas[i].end.as_u64() <= e {
                 let vma = self.vmas.remove(i);
                 Self::flush_vma_whole(&vma);
+                let is_borrowed = matches!(vma.backing, VmaBacking::DeviceMmio(_));
                 if vma.state == VmaState::Committed || vma.state == VmaState::DemandPaged {
                     let seg_start = vma.start.as_u64();
                     let seg_pages = vma.len() / PAGE_SIZE;
                     for p in 0..seg_pages {
                         let vaddr = VirtAddr(seg_start + (p * PAGE_SIZE) as u64);
-                        if let Ok(phys) = paging::unmap_page(vaddr) {
+                        if let Ok(phys) = paging::unmap_page(vaddr)
+                            && !is_borrowed
+                        {
                             let _ = frame::dealloc_frame(phys);
                         }
                     }
@@ -582,6 +591,9 @@ impl AddressSpace {
     }
 
     fn flush_vma_range(vma: &Vma, range_start: u64, range_end: u64) -> Result<(), KernelError> {
+        if let VmaBacking::DeviceMmio(Some(ref object)) = vma.backing {
+            return object.sync_device();
+        }
         let VmaBacking::FileShared {
             ref object,
             offset,
@@ -679,11 +691,61 @@ impl AddressSpace {
         self.unmap(base, len)
     }
 
-    /// Flushes all writable `FileShared` VMAs in the active address space on process exit.
+    /// Flushes all writable `FileShared` / `DeviceMmio` VMAs in the active address space on process exit.
     pub fn flush_all_shared(&self) {
         for v in &self.vmas {
             Self::flush_vma_whole(v);
         }
+    }
+
+    /// Maps borrowed device/framebuffer physical frames directly into user space with
+    /// `PageFlags::BORROWED_FRAME` (`MAP_SHARED` zero-copy `/dev/fb0`), retaining `object`
+    /// so `msync`, `munmap`, and process exit synchronize the device automatically.
+    pub fn map_device_frames(
+        &mut self,
+        hint: Option<VirtAddr>,
+        perms: VmaPerms,
+        fixed: bool,
+        object: Arc<dyn KernelObject>,
+        frames: &[PhysAddr],
+    ) -> Result<VirtAddr, KernelError> {
+        if frames.is_empty() {
+            return Err(KernelError::InvalidArgument);
+        }
+        let mapping_len = frames
+            .len()
+            .checked_mul(PAGE_SIZE)
+            .ok_or(KernelError::InvalidArgument)?;
+        if fixed {
+            let target = hint.ok_or(KernelError::InvalidArgument)?;
+            if !target.is_page_aligned() {
+                return Err(KernelError::InvalidArgument);
+            }
+            self.unmap_overlapping(target, mapping_len)?;
+        }
+        let page_flags = perms.to_page_flags()? | PageFlags::BORROWED_FRAME;
+        let backing = VmaBacking::DeviceMmio(Some(object));
+        let base = match self.reserve(hint, mapping_len, perms, backing.clone()) {
+            Ok(va) => va,
+            Err(_) if !fixed => self.reserve(None, mapping_len, perms, backing)?,
+            Err(e) => return Err(e),
+        };
+
+        for (i, &phys) in frames.iter().enumerate() {
+            let va = VirtAddr(base.as_u64() + (i * PAGE_SIZE) as u64);
+            if paging::map_page(va, phys, page_flags).is_err() {
+                for j in 0..i {
+                    let prev_va = VirtAddr(base.as_u64() + (j * PAGE_SIZE) as u64);
+                    let _ = paging::unmap_page(prev_va);
+                }
+                let _ = self.unmap(base, mapping_len);
+                return Err(KernelError::OutOfMemory);
+            }
+        }
+        if let Some(vma) = self.vmas.iter_mut().find(|v| v.start == base) {
+            vma.state = VmaState::Committed;
+        }
+        Ok(base)
     }
 
     /// Maps `[0..mapping_len)` backed by `object` starting at `offset` in either
@@ -858,7 +920,7 @@ impl AddressSpace {
         .backing
         {
             VmaBacking::Anonymous => VmaBacking::Anonymous,
-            VmaBacking::DeviceMmio => return Err(KernelError::InvalidArgument),
+            VmaBacking::DeviceMmio(_) => return Err(KernelError::InvalidArgument),
             VmaBacking::FileShared {
                 object,
                 offset,

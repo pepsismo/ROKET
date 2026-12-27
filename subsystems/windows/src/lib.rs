@@ -194,6 +194,16 @@ pub trait SyscallHost {
     fn sleep_ns(&self, ns: u64);
     fn monotonic_ms(&self) -> u64;
     fn draw_rect(&self, x: u32, y: u32, w: u32, h: u32, rgb: u32) -> Result<(), HostError>;
+    fn draw_text(
+        &self,
+        _x: u32,
+        _y: u32,
+        _text: &[u8],
+        _fg_rgb: u32,
+        _bg_rgb: Option<u32>,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
     fn current_teb_base(&self) -> u64 {
         0x0000_7FFF_E000_1000
     }

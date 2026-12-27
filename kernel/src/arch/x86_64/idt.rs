@@ -77,10 +77,14 @@ static IDT: SyncCell<IdtTable> = SyncCell(UnsafeCell::new(IdtTable {
     entries: [IdtEntry::missing(); IDT_ENTRIES],
 }));
 
+pub const KEYBOARD_VECTOR: u8 = 33;
+
 /// Count of `#BP` (vector 3) exceptions handled since boot.
 static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Count of LAPIC periodic timer ticks (`TIMER_VECTOR` = 32) since boot.
 static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+/// Count of IOAPIC PS/2 keyboard interrupts (`KEYBOARD_VECTOR` = 33) since boot.
+static KEYBOARD_IRQS: AtomicU64 = AtomicU64::new(0);
 /// Count of APIC spurious interrupts (`SPURIOUS_VECTOR` = 255) since boot.
 static SPURIOUS_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -123,6 +127,7 @@ const _: () = assert!(size_of::<SavedRegisters>() == 120);
 unsafe extern "C" {
     static isr_stub_table: [u64; EXCEPTION_COUNT];
     fn irq_stub_timer();
+    fn irq_stub_keyboard();
     fn irq_stub_spurious();
 }
 
@@ -234,6 +239,12 @@ isr_common_stub:
 irq_stub_timer:
     push 0
     push 32
+    jmp irq_common_stub
+
+.global irq_stub_keyboard
+irq_stub_keyboard:
+    push 0
+    push 33
     jmp irq_common_stub
 
 .global irq_stub_spurious
@@ -464,6 +475,13 @@ extern "C" fn irq_dispatch(vector: u64, cpl: u64) {
         return;
     }
 
+    if vector == u64::from(KEYBOARD_VECTOR) {
+        KEYBOARD_IRQS.fetch_add(1, Ordering::Relaxed);
+        crate::drivers::keyboard::on_irq();
+        apic::eoi();
+        return;
+    }
+
     if vector == u64::from(SPURIOUS_VECTOR) {
         // Intel SDM: do NOT send EOI for APIC spurious interrupts.
         SPURIOUS_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -493,6 +511,11 @@ pub fn init() {
 
         idt.entries[usize::from(TIMER_VECTOR)] =
             IdtEntry::interrupt_gate(irq_stub_timer as *const () as u64, KERNEL_CODE_SELECTOR, 0);
+        idt.entries[usize::from(KEYBOARD_VECTOR)] = IdtEntry::interrupt_gate(
+            irq_stub_keyboard as *const () as u64,
+            KERNEL_CODE_SELECTOR,
+            0,
+        );
         idt.entries[usize::from(SPURIOUS_VECTOR)] = IdtEntry::interrupt_gate(
             irq_stub_spurious as *const () as u64,
             KERNEL_CODE_SELECTOR,
@@ -533,4 +556,10 @@ pub fn timer_ticks() -> u64 {
 /// Returns the number of APIC spurious interrupts received so far.
 pub fn spurious_count() -> u64 {
     SPURIOUS_COUNT.load(Ordering::Relaxed)
+}
+
+/// Returns the number of IOAPIC PS/2 keyboard IRQs received so far.
+#[allow(dead_code)]
+pub fn keyboard_irqs() -> u64 {
+    KEYBOARD_IRQS.load(Ordering::Relaxed)
 }

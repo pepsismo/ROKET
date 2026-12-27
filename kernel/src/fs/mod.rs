@@ -956,6 +956,18 @@ impl KernelObject for FramebufferObject {
         ObjectKind::File
     }
 
+    fn read(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
+        let mut pos = self.cursor.lock_irqsave();
+        let n = crate::drivers::virtio_gpu::read_pixels_at(*pos, buf)?;
+        *pos = pos.saturating_add(n);
+        Ok(n)
+    }
+
+    fn pread(&self, offset: u64, buf: &mut [u8]) -> Result<usize, KernelError> {
+        let off = usize::try_from(offset).map_err(|_| KernelError::InvalidArgument)?;
+        crate::drivers::virtio_gpu::read_pixels_at(off, buf)
+    }
+
     fn write(&self, buf: &[u8]) -> Result<usize, KernelError> {
         let mut pos = self.cursor.lock_irqsave();
         let n = crate::drivers::virtio_gpu::write_pixels_at(*pos, buf)?;
@@ -966,6 +978,22 @@ impl KernelObject for FramebufferObject {
     fn pwrite(&self, offset: u64, buf: &[u8]) -> Result<usize, KernelError> {
         let off = usize::try_from(offset).map_err(|_| KernelError::InvalidArgument)?;
         crate::drivers::virtio_gpu::write_pixels_at(off, buf)
+    }
+
+    fn is_writable_file(&self) -> bool {
+        true
+    }
+
+    fn device_frames(
+        &self,
+        page_offset: usize,
+        page_count: usize,
+    ) -> Option<alloc::vec::Vec<crate::mm::PhysAddr>> {
+        crate::drivers::virtio_gpu::fb_frames_slice(page_offset, page_count)
+    }
+
+    fn sync_device(&self) -> Result<(), KernelError> {
+        crate::drivers::virtio_gpu::flush_all()
     }
 
     fn seek(&self, pos: SeekFrom) -> Result<u64, KernelError> {

@@ -189,7 +189,7 @@ pub extern "C" fn _start() -> ! {
     }
     serial_println!("[TEST:mm-heap] PASS");
 
-    match arch::x86_64::apic::init() {
+    let lapic_id = match arch::x86_64::apic::init() {
         Ok(info) => {
             serial_println!(
                 "[BOOT] LAPIC initialized: id={} phys={:#010x} timer_10ms={}",
@@ -197,9 +197,30 @@ pub extern "C" fn _start() -> ! {
                 info.phys_base.as_u64(),
                 info.ticks_per_10ms
             );
+            info.lapic_id
         }
         Err(err) => {
             serial_println!("[BOOT] FAIL: LAPIC init failed: {:?}", err);
+            qemu::exit(qemu::QemuExitCode::Failure);
+            arch::halt_loop();
+        }
+    };
+
+    drivers::keyboard::enable_ps2_irq();
+    match arch::x86_64::ioapic::init(lapic_id) {
+        Ok(ioinfo) => {
+            serial_println!(
+                "[BOOT] IOAPIC initialized: id={} phys={:#010x} ver={:#x} max_redir={} kbd_gsi={}->vec={}",
+                ioinfo.ioapic_id,
+                ioinfo.phys_base.as_u64(),
+                ioinfo.version,
+                ioinfo.max_redir_entry,
+                ioinfo.keyboard_gsi,
+                ioinfo.keyboard_vector
+            );
+        }
+        Err(err) => {
+            serial_println!("[BOOT] FAIL: IOAPIC init failed: {:?}", err);
             qemu::exit(qemu::QemuExitCode::Failure);
             arch::halt_loop();
         }
@@ -1833,6 +1854,20 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
             vma_perms = vma_perms | VmaPerms::EXEC;
         }
 
+        // Zero-copy `MAP_SHARED` device framebuffer mapping (e.g. `/dev/fb0`).
+        if shared && (offset % (mm::PAGE_SIZE as u64)) == 0 {
+            let page_off = (offset / (mm::PAGE_SIZE as u64)) as usize;
+            let page_cnt = len / mm::PAGE_SIZE;
+            if let Some(frames) = obj.device_frames(page_off, page_cnt) {
+                let va = proc
+                    .address_space
+                    .lock_irqsave()
+                    .map_device_frames(hint.map(mm::VirtAddr), vma_perms, fixed, obj, &frames)
+                    .map_err(map_kernel_err)?;
+                return Ok(va.as_u64());
+            }
+        }
+
         let file_size = obj.meta().size;
         let writeback_len = usize::try_from(file_size.saturating_sub(offset))
             .unwrap_or(len)
@@ -2199,6 +2234,10 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
 
     fn display_info(&self) -> Option<(u32, u32)> {
         drivers::virtio_gpu::dimensions()
+    }
+
+    fn flush_display(&self) -> Result<(), roket_linux::HostError> {
+        drivers::virtio_gpu::flush_all().map_err(map_kernel_err)
     }
 
     fn console_get_mode(&self, handle: u32) -> Result<(bool, bool), roket_linux::HostError> {
@@ -3003,6 +3042,18 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
         rgb: u32,
     ) -> Result<(), roket_windows::HostError> {
         drivers::virtio_gpu::draw_rect_and_flush(x, y, w, h, rgb).map_err(map_kernel_err_win)
+    }
+
+    fn draw_text(
+        &self,
+        x: u32,
+        y: u32,
+        text: &[u8],
+        fg_rgb: u32,
+        bg_rgb: Option<u32>,
+    ) -> Result<(), roket_windows::HostError> {
+        drivers::virtio_gpu::draw_text_and_flush(x, y, text, fg_rgb, bg_rgb)
+            .map_err(map_kernel_err_win)
     }
 
     fn socket_create(

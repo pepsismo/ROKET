@@ -14,6 +14,10 @@ const SSN_NT_TERMINATE_PROCESS: u64 = 0x002C;
 const SSN_NT_OPEN_FILE: u64 = 0x0033;
 const SSN_NT_CREATE_FILE: u64 = 0x0055;
 const SSN_WIN32K_FILL_RECT: u64 = 0x1001;
+const SSN_WIN32K_SET_TEXT_COLOR: u64 = 0x1002;
+const SSN_WIN32K_SET_BK_COLOR: u64 = 0x1003;
+const SSN_WIN32K_SET_BK_MODE: u64 = 0x1004;
+const SSN_WIN32K_TEXT_OUT_A: u64 = 0x1005;
 
 // Winsock (`ws2_32.dll`) internal syscalls (see docs/specs/macos-windows-sockets.md).
 const SSN_WS_SOCKET: u64 = 0x1010;
@@ -546,6 +550,128 @@ fn nt_open_or_create_file(
     }
 
     STATUS_SUCCESS
+}
+
+const SCREEN_HDC: u64 = 0x0001_0001;
+const CLR_INVALID: u32 = 0xFFFF_FFFF;
+const GDI_TRANSPARENT: u32 = 1;
+const GDI_OPAQUE: u32 = 2;
+const PEB_GDI_TEXT_COLOR_OFF: u64 = 0x1D0;
+const PEB_GDI_BK_COLOR_OFF: u64 = 0x1D4;
+const PEB_GDI_BK_MODE_OFF: u64 = 0x1D8;
+
+#[inline]
+fn colorref_to_rgb(c: u32) -> u32 {
+    let r = c & 0xFF;
+    let g = (c >> 8) & 0xFF;
+    let b = (c >> 16) & 0xFF;
+    (r << 16) | (g << 8) | b
+}
+
+fn current_peb_vaddr(ops: &dyn SyscallHost) -> Option<u64> {
+    let teb = ops.current_teb_base();
+    read_user_u64(ops, teb.wrapping_add(0x60)).ok().filter(|&p| p != 0)
+}
+
+fn read_peb_u32(ops: &dyn SyscallHost, peb: u64, off: u64) -> Option<u32> {
+    let mut raw = [0u8; 4];
+    ops.copy_from_user(&mut raw, peb.wrapping_add(off)).ok()?;
+    Some(u32::from_le_bytes(raw))
+}
+
+fn write_peb_u32(ops: &dyn SyscallHost, peb: u64, off: u64, val: u32) -> bool {
+    ops.copy_to_user(peb.wrapping_add(off), &val.to_le_bytes()).is_ok()
+}
+
+fn win32k_set_dc_color(ops: &dyn SyscallHost, hdc: u64, color_raw: u64, peb_off: u64) -> u32 {
+    if (hdc & 0xFFFF_FFFF) != SCREEN_HDC {
+        return CLR_INVALID;
+    }
+    let Some(peb) = current_peb_vaddr(ops) else {
+        return CLR_INVALID;
+    };
+    let Some(prev) = read_peb_u32(ops, peb, peb_off) else {
+        return CLR_INVALID;
+    };
+    let next = (color_raw as u32) & 0x00FF_FFFF;
+    if !write_peb_u32(ops, peb, peb_off, next) {
+        return CLR_INVALID;
+    }
+    prev
+}
+
+fn win32k_set_bk_mode(ops: &dyn SyscallHost, hdc: u64, mode_raw: u64) -> u32 {
+    let mode = mode_raw as u32;
+    if mode != GDI_TRANSPARENT && mode != GDI_OPAQUE {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (hdc & 0xFFFF_FFFF) != SCREEN_HDC {
+        return 0;
+    }
+    let Some(peb) = current_peb_vaddr(ops) else {
+        return 0;
+    };
+    let Some(prev) = read_peb_u32(ops, peb, PEB_GDI_BK_MODE_OFF) else {
+        return 0;
+    };
+    if !write_peb_u32(ops, peb, PEB_GDI_BK_MODE_OFF, mode) {
+        return 0;
+    }
+    prev
+}
+
+fn win32k_text_out_a(
+    ops: &dyn SyscallHost,
+    hdc: u64,
+    x_raw: u64,
+    y_raw: u64,
+    str_ptr: u64,
+    user_rsp: u64,
+) -> u32 {
+    if (hdc & 0xFFFF_FFFF) != SCREEN_HDC {
+        return 0;
+    }
+    let Ok(count_u64) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        return 0;
+    };
+    let count_i32 = count_u64 as i32;
+    if count_i32 < 0 {
+        return 0;
+    }
+    if count_i32 == 0 {
+        return 1;
+    }
+    if str_ptr == 0 {
+        return 0;
+    }
+    let x = x_raw as i32;
+    let y = y_raw as i32;
+    if x < 0 || y < 0 {
+        return 0;
+    }
+    let Some(peb) = current_peb_vaddr(ops) else {
+        return 0;
+    };
+    let text_color = read_peb_u32(ops, peb, PEB_GDI_TEXT_COLOR_OFF).unwrap_or(0);
+    let bk_color = read_peb_u32(ops, peb, PEB_GDI_BK_COLOR_OFF).unwrap_or(0x00FF_FFFF);
+    let bk_mode = read_peb_u32(ops, peb, PEB_GDI_BK_MODE_OFF).unwrap_or(GDI_OPAQUE);
+
+    let len = (count_i32 as usize).min(256);
+    let mut buf = [0u8; 256];
+    if ops.copy_from_user(&mut buf[..len], str_ptr).is_err() {
+        return 0;
+    }
+    let fg_rgb = colorref_to_rgb(text_color);
+    let bg_rgb = if bk_mode == GDI_TRANSPARENT {
+        None
+    } else {
+        Some(colorref_to_rgb(bk_color))
+    };
+    match ops.draw_text(x as u32, y as u32, &buf[..len], fg_rgb, bg_rgb) {
+        Ok(()) => 1,
+        Err(_) => 0,
+    }
 }
 
 fn win32k_fill_rect(ops: &dyn SyscallHost, rect_ptr: u64, brush: u64) -> u32 {
@@ -2462,6 +2588,10 @@ pub fn dispatch(
         SSN_NT_OPEN_FILE => nt_open_or_create_file(ops, r10, rdx, r8, r9, false),
         SSN_NT_CREATE_FILE => nt_open_or_create_file(ops, r10, rdx, r8, r9, true),
         SSN_WIN32K_FILL_RECT => win32k_fill_rect(ops, rdx, r8),
+        SSN_WIN32K_SET_TEXT_COLOR => win32k_set_dc_color(ops, r10, rdx, PEB_GDI_TEXT_COLOR_OFF),
+        SSN_WIN32K_SET_BK_COLOR => win32k_set_dc_color(ops, r10, rdx, PEB_GDI_BK_COLOR_OFF),
+        SSN_WIN32K_SET_BK_MODE => win32k_set_bk_mode(ops, r10, rdx),
+        SSN_WIN32K_TEXT_OUT_A => win32k_text_out_a(ops, r10, rdx, r8, r9, user_rsp),
         SSN_NT_TERMINATE_PROCESS => {
             if r10 != 0 && r10 != NT_CURRENT_PROCESS {
                 return STATUS_INVALID_HANDLE;

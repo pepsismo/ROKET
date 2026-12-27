@@ -255,6 +255,9 @@ pub trait SyscallHost {
     fn current_pid(&self) -> u64;
     fn current_tid(&self) -> u64;
     fn display_info(&self) -> Option<(u32, u32)>;
+    fn flush_display(&self) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Neutral console primitives: `(raw, echo)` line discipline and
     /// window size `(cols, rows)`. Real `termios`/`winsize` translation
     /// lives in `syscall.rs`; `None`/`Err` means "not a console".

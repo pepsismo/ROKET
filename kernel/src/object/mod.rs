@@ -114,6 +114,21 @@ pub trait KernelObject: Send + Sync {
         false
     }
 
+    /// Returns borrowed physical frames `[page_offset .. page_offset + page_count)` for
+    /// zero-copy `MAP_SHARED` device mappings (such as `/dev/fb0`), or `None` for regular files.
+    fn device_frames(
+        &self,
+        _page_offset: usize,
+        _page_count: usize,
+    ) -> Option<alloc::vec::Vec<crate::mm::PhysAddr>> {
+        None
+    }
+
+    /// Flushes/synchronizes a memory-mapped device after userland writes (`msync` / `munmap` / exit).
+    fn sync_device(&self) -> Result<(), KernelError> {
+        Ok(())
+    }
+
     fn truncate(&self, _new_len: u64) -> Result<(), KernelError> {
         Err(KernelError::InvalidArgument)
     }

@@ -1,4 +1,4 @@
-use crate::arch::x86_64::port::inb;
+use crate::arch::x86_64::port::{inb, outb};
 use crate::sync::spinlock::SpinLock;
 
 /// Neutral console line discipline shared by every personality (no ABI types).
@@ -89,11 +89,105 @@ impl InputQueue {
 }
 
 static INPUT_QUEUE: SpinLock<InputQueue> = SpinLock::new(InputQueue::new());
+/// Hardware IRQ1 scancode ring populated by `on_irq` (IOAPIC vector 33).
+static SCANCODE_RING: SpinLock<InputQueue> = SpinLock::new(InputQueue::new());
 
 const PS2_DATA_PORT: u16 = 0x60;
 const PS2_STATUS_PORT: u16 = 0x64;
 const STATUS_OBF: u8 = 0x01;
+const STATUS_IBF: u8 = 0x02;
 const STATUS_AUX: u8 = 0x20;
+
+#[inline]
+fn wait_ibf_clear() -> bool {
+    for _ in 0..16_384u32 {
+        // SAFETY: Port 0x64 is the standard x86 i8042 status register (CPL0).
+        if (unsafe { inb(PS2_STATUS_PORT) } & STATUS_IBF) == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+#[inline]
+fn wait_obf_set() -> bool {
+    for _ in 0..16_384u32 {
+        // SAFETY: Port 0x64 is the standard x86 i8042 status register (CPL0).
+        if (unsafe { inb(PS2_STATUS_PORT) } & STATUS_OBF) != 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Drains any stale firmware scancodes from port `0x60` and enables Port 1
+/// `IRQ1` + Scancode Set 1 translation in the i8042 Controller Configuration Byte
+/// so edge-triggered IOAPIC GSI 1 interrupts fire reliably under UEFI/OVMF.
+pub fn enable_ps2_irq() {
+    let _sc = SCANCODE_RING.lock_irqsave();
+    // Drain stale OVMF bytes so i8042 lowers IRQ1 before unmasking edges.
+    for _ in 0..32 {
+        // SAFETY: Reading i8042 status/data ports (0x64/0x60) in CPL0 is safe.
+        unsafe {
+            if (inb(PS2_STATUS_PORT) & STATUS_OBF) == 0 {
+                break;
+            }
+            let _ = inb(PS2_DATA_PORT);
+        }
+    }
+
+    if !wait_ibf_clear() {
+        return;
+    }
+    // SAFETY: Command 0x20 reads the i8042 Controller Configuration Byte.
+    unsafe {
+        outb(PS2_STATUS_PORT, 0x20);
+    }
+    if !wait_obf_set() {
+        return;
+    }
+    // SAFETY: OBF is set in response to command 0x20.
+    let mut ccb = unsafe { inb(PS2_DATA_PORT) };
+    // Bit 0: Port 1 IRQ1 enable; Bit 6: Scancode Set 1 translation; clear Bit 4 (Port 1 clock disable).
+    ccb = (ccb | 0x01 | 0x40) & !0x10;
+
+    if !wait_ibf_clear() {
+        return;
+    }
+    // SAFETY: Command 0x60 writes the updated i8042 Controller Configuration Byte.
+    unsafe {
+        outb(PS2_STATUS_PORT, 0x60);
+    }
+    if !wait_ibf_clear() {
+        return;
+    }
+    // SAFETY: IBF is clear; writing CCB payload to data port 0x60.
+    unsafe {
+        outb(PS2_DATA_PORT, ccb);
+    }
+}
+
+/// Hardware ISR callback for IOAPIC `IRQ1` (`KEYBOARD_VECTOR` = 33).
+///
+/// Must never allocate on the heap or block: drains ready keyboard scancodes
+/// from i8042 port `0x60` into `SCANCODE_RING`.
+pub fn on_irq() {
+    let mut ring = SCANCODE_RING.lock_irqsave();
+    for _ in 0..16 {
+        // SAFETY: Port 0x64 is the standard x86 i8042 status register (CPL0).
+        let status = unsafe { inb(PS2_STATUS_PORT) };
+        if (status & STATUS_OBF) == 0 {
+            break;
+        }
+        // SAFETY: OBF is set; port 0x60 returns the buffered byte (CPL0).
+        let scancode = unsafe { inb(PS2_DATA_PORT) };
+        if (status & STATUS_AUX) == 0 {
+            ring.push_back(scancode);
+        }
+    }
+}
 
 struct KeyboardState {
     left_shift: bool,
@@ -163,6 +257,7 @@ pub fn try_read_injected_byte() -> Option<u8> {
 /// Clears any synthetic/injected input bytes and pending multi-byte escape sequence.
 pub fn clear_pending_input() {
     INPUT_QUEUE.lock_irqsave().clear();
+    SCANCODE_RING.lock_irqsave().clear();
     let mut kb = KEYBOARD.lock_irqsave();
     kb.esc_len = 0;
     kb.esc_pos = 0;
@@ -172,12 +267,35 @@ pub fn has_input() -> bool {
     if !INPUT_QUEUE.lock_irqsave().is_empty() {
         return true;
     }
+    if !SCANCODE_RING.lock_irqsave().is_empty() {
+        return true;
+    }
     if KEYBOARD.lock_irqsave().has_pending_escape() {
         return true;
     }
     // SAFETY: Port 0x64 is the standard x86 i8042 keyboard status register (CPL0).
     let status = unsafe { inb(PS2_STATUS_PORT) };
     (status & STATUS_OBF) != 0 && (status & STATUS_AUX) == 0
+}
+
+#[inline]
+fn pop_next_scancode() -> Option<u8> {
+    if let Some(sc) = SCANCODE_RING.lock_irqsave().pop_front() {
+        return Some(sc);
+    }
+    for _ in 0..8 {
+        // SAFETY: Port 0x64 is the standard x86 i8042 keyboard status register (CPL0).
+        let status = unsafe { inb(PS2_STATUS_PORT) };
+        if (status & STATUS_OBF) == 0 {
+            return None;
+        }
+        // SAFETY: Output buffer is full; port 0x60 returns the next scancode byte (CPL0).
+        let scancode = unsafe { inb(PS2_DATA_PORT) };
+        if (status & STATUS_AUX) == 0 {
+            return Some(scancode);
+        }
+    }
+    None
 }
 
 /// Polls the i8042 PS/2 keyboard controller for a decoded ASCII byte (Scancode Set 1).
@@ -196,17 +314,9 @@ pub fn try_read_byte() -> Option<u8> {
     }
 
     for _ in 0..16 {
-        // SAFETY: Port 0x64 is the standard x86 i8042 keyboard status register (CPL0).
-        let status = unsafe { inb(PS2_STATUS_PORT) };
-        if (status & STATUS_OBF) == 0 {
+        let Some(scancode) = pop_next_scancode() else {
             return None;
-        }
-        // SAFETY: Output buffer is full; port 0x60 returns the next scancode byte (CPL0).
-        let scancode = unsafe { inb(PS2_DATA_PORT) };
-        if (status & STATUS_AUX) != 0 {
-            // Discard PS/2 mouse packets.
-            continue;
-        }
+        };
 
         if scancode == 0xE0 {
             state.extended = true;

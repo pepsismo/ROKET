@@ -31,6 +31,27 @@ static __attribute__((noreturn)) void sys_exit(int code) {
     __builtin_unreachable();
 }
 
+struct roket_fb_fix_screeninfo {
+    char id[16];
+    uint64_t smem_start;
+    uint32_t smem_len;
+    uint32_t type;
+    uint32_t type_aux;
+    uint32_t visual;
+    uint16_t xpanstep;
+    uint16_t ypanstep;
+    uint16_t ywrapstep;
+    uint16_t _pad0;
+    uint32_t line_length;
+    uint32_t _pad1;
+    uint64_t mmio_start;
+    uint32_t mmio_len;
+    uint32_t accel;
+    uint16_t capabilities;
+    uint16_t reserved[2];
+    uint16_t _pad2;
+};
+
 __attribute__((used)) static void fb_main(void) {
     // openat(AT_FDCWD, "/dev/fb0", O_RDWR = 2)
     long fd = syscall6(257, -100, (long)(uintptr_t)"/dev/fb0", 2, 0, 0, 0);
@@ -44,30 +65,53 @@ __attribute__((used)) static void fb_main(void) {
     uint32_t bpp  = vinfo[6];
     if (xres < 320 || yres < 200 || bpp != 32) sys_exit(3);
 
-    // Draw a 160x80 Linux gradient panel in the top-right corner via lseek + write
+    // ioctl(fd, FBIOGET_FSCREENINFO = 0x4602, &finfo)
+    struct roket_fb_fix_screeninfo finfo;
+    if (syscall3(16, fd, 0x4602, (long)(uintptr_t)&finfo) != 0) sys_exit(4);
+    if (finfo.smem_len != xres * yres * 4 || finfo.line_length != xres * 4 || finfo.visual != 2) {
+        sys_exit(5);
+    }
+
+    // Zero-copy mmap(NULL, smem_len, PROT_READ | PROT_WRITE = 3, MAP_SHARED = 1, fd, 0)
+    size_t map_len = (size_t)finfo.smem_len;
+    long raw = syscall6(9, 0, (long)map_len, 3, 1, fd, 0);
+    if (raw < 0 && raw >= -4095) sys_exit(6);
+    volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)raw;
+
+    // Render 160x80 Linux gradient panel directly into mapped physical framebuffer pages
     uint32_t x0 = xres - 180;
     uint32_t y0 = 36;
-    uint32_t row_buf[160];
     for (uint32_t dy = 0; dy < 80; dy++) {
         for (uint32_t dx = 0; dx < 160; dx++) {
+            uint32_t color;
             if (dy < 3 || dy >= 77 || dx < 3 || dx >= 157) {
-                row_buf[dx] = 0x0038BDF8; // Cyan border
+                color = 0x0038BDF8; // Cyan border
             } else {
                 uint32_t r = (dx * 255) / 160;
                 uint32_t g = (dy * 255) / 80;
                 uint32_t b = 180;
-                row_buf[dx] = (r << 16) | (g << 8) | b;
+                color = (r << 16) | (g << 8) | b;
             }
-        }
-        long off = (long)(((y0 + dy) * xres + x0) * 4);
-        if (syscall3(8, fd, off, 0) != off) sys_exit(4);
-        if (syscall3(1, fd, (long)(uintptr_t)row_buf, (long)sizeof(row_buf)) != (long)sizeof(row_buf)) {
-            sys_exit(5);
+            fb[(y0 + dy) * xres + (x0 + dx)] = color;
         }
     }
 
+    // Verify zero-copy coherence: pread64(17) from `/dev/fb0` sees the exact pixel written via mmap!
+    uint32_t probe = 0;
+    long probe_off = (long)(((y0 + 1) * xres + (x0 + 1)) * 4);
+    if (syscall6(17, fd, (long)(uintptr_t)&probe, 4, probe_off, 0, 0) != 4 || probe != 0x0038BDF8) {
+        sys_exit(7);
+    }
+
+    // msync(fb, aligned_len, MS_SYNC = 4) -> triggers VirtIO-gpu 2D scanout flush
+    size_t aligned_len = (map_len + 4095u) & ~4095u;
+    if (syscall3(26, raw, (long)aligned_len, 4) != 0) sys_exit(8);
+
+    // munmap(fb, aligned_len) -> unmaps borrowed frames without freeing them
+    if (syscall3(11, raw, (long)aligned_len, 0) != 0) sys_exit(9);
+
     syscall3(3, fd, 0, 0);
-    const char msg[] = "[TEST:linux-fb0] PASS (dev-fb0+ioctl+render)\n";
+    const char msg[] = "[TEST:linux-fb0] PASS (dev-fb0+fscreeninfo+mmap-shared+msync)\n";
     syscall3(1, 1, (long)(uintptr_t)msg, (long)(sizeof(msg) - 1));
     sys_exit(0);
 }

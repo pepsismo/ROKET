@@ -492,9 +492,20 @@ const USER32_EXPORTS: [(&str, u64); 3] = [
     ("FillRect", 0x320),
 ];
 
-const GDI32_EXPORTS: [(&str, u64); 2] = [
+const GDI32_SYSCALL_EXPORTS: [(&str, u32, u64); 4] = [
+    ("SetTextColor", 0x1002, 0x370),
+    ("SetBkColor", 0x1003, 0x380),
+    ("SetBkMode", 0x1004, 0x390),
+    ("TextOutA", 0x1005, 0x3A0),
+];
+
+const GDI32_EXPORTS: [(&str, u64); 6] = [
     ("CreateSolidBrush", 0x340),
     ("DeleteObject", 0x360),
+    ("SetTextColor", 0x370),
+    ("SetBkColor", 0x380),
+    ("SetBkMode", 0x390),
+    ("TextOutA", 0x3A0),
 ];
 
 /// Emits Win64 Ring 3 syscall stubs for `ntdll.dll` (`0x00..0x60`) and minimal
@@ -507,6 +518,7 @@ pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
         .iter()
         .chain(WS2_EXPORTS.iter())
         .chain(ADVAPI32_EXPORTS.iter())
+        .chain(GDI32_SYSCALL_EXPORTS.iter())
         .chain(KERNEL32_SYSCALL_EXPORTS.iter())
     {
         let off = offset as usize;

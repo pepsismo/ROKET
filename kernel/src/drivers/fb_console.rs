@@ -697,7 +697,7 @@ pub fn write_bytes(bytes: &[u8]) {
     con.write_bytes(bytes);
 }
 
-fn glyph_for(ch: u8) -> &'static [u8; 8] {
+pub(crate) fn glyph_for(ch: u8) -> &'static [u8; 8] {
     if (0x20..=0x7E).contains(&ch) {
         &FONT_8X8[(ch - 0x20) as usize]
     } else {

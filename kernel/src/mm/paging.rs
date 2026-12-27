@@ -23,6 +23,9 @@ impl PageFlags {
     #[allow(dead_code)]
     pub const NO_CACHE: Self = Self(1 << 4);
     pub const HUGE_PAGE: Self = Self(1 << 7);
+    /// Software PTE bit (architecturally ignored bit 9) marking a shared device/MMIO
+    /// frame that is NOT owned by the process and must NOT be returned to `FRAME_ALLOCATOR`.
+    pub const BORROWED_FRAME: Self = Self(1 << 9);
     pub const NO_EXECUTE: Self = Self(1 << 63);
 
     #[inline]
@@ -392,7 +395,8 @@ pub fn protect_page(virt: VirtAddr, mut flags: PageFlags) -> Result<(), MmError>
     }
 
     let phys = pte.addr();
-    pte.set(phys, flags | PageFlags::PRESENT);
+    let preserved = PageFlags(pte.raw() & PageFlags::BORROWED_FRAME.bits());
+    pte.set(phys, flags | preserved | PageFlags::PRESENT);
     invlpg(virt);
     Ok(())
 }
@@ -454,6 +458,11 @@ pub fn clone_user_pml4(src_pml4: PhysAddr) -> Result<PhysAddr, MmError> {
                             | ((i1 as u64) << 12),
                     );
                     let src_frame = e1.addr();
+                    let flags = PageFlags(e1.raw() & !PHYS_ADDR_MASK);
+                    if flags.contains(PageFlags::BORROWED_FRAME) {
+                        map_page_in(dst_pml4, vaddr, src_frame, flags)?;
+                        continue;
+                    }
                     let dst_frame = frame::alloc_zeroed_frame()?;
 
                     let src_hhdm = phys_to_virt(src_frame)?;
@@ -468,7 +477,6 @@ pub fn clone_user_pml4(src_pml4: PhysAddr) -> Result<PhysAddr, MmError> {
                         );
                     }
 
-                    let flags = PageFlags(e1.raw() & !PHYS_ADDR_MASK);
                     map_page_in(dst_pml4, vaddr, dst_frame, flags)?;
                 }
             }
@@ -527,7 +535,10 @@ pub fn destroy_user_pml4(pml4_phys: PhysAddr) -> Result<usize, MmError> {
                         // SAFETY: `l1_phys` is a valid PT owned by this user PML4.
                         unsafe { table_ref(l1_phys)?.entries[i1] }
                     };
-                    if e1.is_present() && (e1.raw() & PageFlags::USER.bits()) != 0 {
+                    if e1.is_present()
+                        && (e1.raw() & PageFlags::USER.bits()) != 0
+                        && (e1.raw() & PageFlags::BORROWED_FRAME.bits()) == 0
+                    {
                         if frame::dealloc_frame(e1.addr()).is_ok() {
                             freed += 1;
                         }

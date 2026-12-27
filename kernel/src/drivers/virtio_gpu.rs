@@ -622,6 +622,115 @@ pub fn write_pixels_at(byte_offset: usize, data: &[u8]) -> Result<usize, KernelE
     Ok(written)
 }
 
+/// Transfers and flushes the entire 2D scanout resource to the host display.
+pub fn flush_all() -> Result<(), KernelError> {
+    let mut guard = VIRTIO_GPU.lock_irqsave();
+    let gpu = guard.as_mut().ok_or(KernelError::NotFound)?;
+    gpu.transfer_and_flush()
+}
+
+/// Returns a cloned slice of physical backing frames `[page_offset .. page_offset + page_count)`
+/// for zero-copy userland `mmap` of `/dev/fb0`, or `None` if out of bounds or uninitialized.
+pub fn fb_frames_slice(page_offset: usize, page_count: usize) -> Option<Vec<PhysAddr>> {
+    if page_count == 0 {
+        return None;
+    }
+    let guard = VIRTIO_GPU.lock_irqsave();
+    let gpu = guard.as_ref()?;
+    let end = page_offset.checked_add(page_count)?;
+    if end > gpu.fb_frames.len() {
+        return None;
+    }
+    Some(gpu.fb_frames[page_offset..end].to_vec())
+}
+
+/// Reads raw 32-bpp (`0x00RRGGBB`) pixel bytes from the framebuffer starting at `byte_offset`.
+pub fn read_pixels_at(byte_offset: usize, out: &mut [u8]) -> Result<usize, KernelError> {
+    let guard = VIRTIO_GPU.lock_irqsave();
+    let gpu = guard.as_ref().ok_or(KernelError::NotFound)?;
+    let total_bytes = (gpu.fb_width as usize) * (gpu.fb_height as usize) * 4;
+    if byte_offset >= total_bytes || out.is_empty() {
+        return Ok(0);
+    }
+    let n = out.len().min(total_bytes - byte_offset);
+    let mut copied = 0usize;
+    while copied < n {
+        let abs_off = byte_offset + copied;
+        let frame_idx = abs_off / PAGE_SIZE;
+        let in_page = abs_off % PAGE_SIZE;
+        if frame_idx >= gpu.fb_frames.len() {
+            break;
+        }
+        let chunk = (n - copied).min(PAGE_SIZE - in_page);
+        let hhdm = phys_to_virt(gpu.fb_frames[frame_idx])?;
+        // SAFETY: `in_page + chunk <= PAGE_SIZE` inside an owned 4 KiB DMA frame.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                hhdm.as_ptr::<u8>().add(in_page),
+                out.as_mut_ptr().add(copied),
+                chunk,
+            );
+        }
+        copied += chunk;
+    }
+    Ok(copied)
+}
+
+/// Renders an ASCII byte slice at `(x, y)` using the 8x8 console font (`12`-px line box
+/// when `bg_rgb.is_some()`), supporting both `TRANSPARENT` (`bg_rgb = None`) and `OPAQUE`
+/// (`bg_rgb = Some(bg)`) background modes, and flushes the affected scanout rows once.
+pub fn draw_text_and_flush(
+    x: u32,
+    y: u32,
+    text: &[u8],
+    fg_rgb: u32,
+    bg_rgb: Option<u32>,
+) -> Result<(), KernelError> {
+    let mut guard = VIRTIO_GPU.lock_irqsave();
+    let gpu = guard.as_mut().ok_or(KernelError::NotFound)?;
+    if x >= gpu.fb_width || y >= gpu.fb_height || text.is_empty() {
+        return Ok(());
+    }
+    let box_h: u32 = if bg_rgb.is_some() { 10 } else { 8 };
+    let max_y = y.saturating_add(box_h).min(gpu.fb_height);
+
+    for (idx, &ch) in text.iter().enumerate() {
+        let Some(cx) = x.checked_add((idx as u32).saturating_mul(8)) else {
+            break;
+        };
+        if cx >= gpu.fb_width {
+            break;
+        }
+        if let Some(bg) = bg_rgb {
+            let cell_max_x = cx.saturating_add(8).min(gpu.fb_width);
+            for py in (y as usize)..(max_y as usize) {
+                for px in (cx as usize)..(cell_max_x as usize) {
+                    gpu.put_pixel_unchecked(px, py, bg);
+                }
+            }
+        }
+        let glyph = crate::drivers::fb_console::glyph_for(ch);
+        let gy_base = if bg_rgb.is_some() { y.saturating_add(1) } else { y };
+        for (row, &bits) in glyph.iter().enumerate() {
+            let py = gy_base as usize + row;
+            if py >= gpu.fb_height as usize {
+                break;
+            }
+            for col in 0..8usize {
+                let px = cx as usize + col;
+                if px >= gpu.fb_width as usize {
+                    break;
+                }
+                if (bits & (1u8 << col)) != 0 {
+                    gpu.put_pixel_unchecked(px, py, fg_rgb);
+                }
+            }
+        }
+    }
+
+    gpu.transfer_and_flush_lines(y, max_y.saturating_sub(y))
+}
+
 /// Fills a rectangle `(x, y, w, h)` with `color` (`0x00RRGGBB`) and flushes it immediately.
 pub fn draw_rect_and_flush(x: u32, y: u32, w: u32, h: u32, color: u32) -> Result<(), KernelError> {
     let mut guard = VIRTIO_GPU.lock_irqsave();

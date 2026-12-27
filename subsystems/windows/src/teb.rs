@@ -176,6 +176,14 @@ pub fn init_teb_peb(
     peb_page[env_cursor] = 0;
     peb_page[env_cursor + 1] = 0;
 
+    // Per-process GDI screen DC attributes (`[peb+0x1D0..0x1DC]`):
+    //   0x1D0: text_color = 0x00000000 (black)
+    //   0x1D4: bk_color   = 0x00FFFFFF (white)
+    //   0x1D8: bk_mode    = 2 (OPAQUE)
+    peb_page[0x1D0..0x1D4].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+    peb_page[0x1D4..0x1D8].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    peb_page[0x1D8..0x1DC].copy_from_slice(&2u32.to_le_bytes());
+
     let params_vaddr = peb_vaddr + PARAMS_OFFSET as u64;
     let cmdline_vaddr = peb_vaddr + CMDLINE_OFFSET as u64;
     let env_vaddr = peb_vaddr + ENV_OFFSET as u64;

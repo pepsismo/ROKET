@@ -1428,6 +1428,43 @@ fn sys_wait4(ops: &dyn SyscallHost, pid_raw: u64, wstatus_ptr: u64) -> i64 {
 }
 
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
+const FBIOGET_FSCREENINFO: u64 = 0x4602;
+const FBIOPAN_DISPLAY: u64 = 0x4606;
+const FBIO_WAITFORVSYNC: u64 = 0x4004_4620;
+const FB_TYPE_PACKED_PIXELS: u32 = 0;
+const FB_VISUAL_TRUECOLOR: u32 = 2;
+
+/// Linux `struct fb_fix_screeninfo` (`include/uapi/linux/fb.h`, 80 bytes on LP64 x86_64).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FbFixScreenInfo {
+    id: [u8; 16],
+    smem_start: u64,
+    smem_len: u32,
+    type_: u32,
+    type_aux: u32,
+    visual: u32,
+    xpanstep: u16,
+    ypanstep: u16,
+    ywrapstep: u16,
+    _pad0: u16,
+    line_length: u32,
+    _pad1: u32,
+    mmio_start: u64,
+    mmio_len: u32,
+    accel: u32,
+    capabilities: u16,
+    reserved: [u16; 2],
+    _pad2: u16,
+}
+
+const _: () = assert!(size_of::<FbFixScreenInfo>() == 80);
+const _: () = assert!(offset_of!(FbFixScreenInfo, smem_start) == 16);
+const _: () = assert!(offset_of!(FbFixScreenInfo, smem_len) == 24);
+const _: () = assert!(offset_of!(FbFixScreenInfo, visual) == 36);
+const _: () = assert!(offset_of!(FbFixScreenInfo, line_length) == 48);
+const _: () = assert!(offset_of!(FbFixScreenInfo, mmio_start) == 56);
+const _: () = assert!(offset_of!(FbFixScreenInfo, capabilities) == 72);
 
 // TTY ioctls (`include/uapi/asm-generic/ioctls.h` & `termbits.h`).
 const TCGETS: u64 = 0x5401;
@@ -1757,7 +1794,61 @@ fn sys_ioctl(ops: &dyn SyscallHost, fd_raw: u64, req: u64, arg_ptr: u64) -> i64 
         vinfo[8..12].copy_from_slice(&w.to_le_bytes()); // xres_virtual
         vinfo[12..16].copy_from_slice(&h.to_le_bytes()); // yres_virtual
         vinfo[24..28].copy_from_slice(&32u32.to_le_bytes()); // bits_per_pixel
+        // Truecolor BGRX bitfields: red@16(8), green@8(8), blue@0(8)
+        vinfo[40..44].copy_from_slice(&16u32.to_le_bytes());
+        vinfo[44..48].copy_from_slice(&8u32.to_le_bytes());
+        vinfo[52..56].copy_from_slice(&8u32.to_le_bytes());
+        vinfo[56..60].copy_from_slice(&8u32.to_le_bytes());
+        vinfo[64..68].copy_from_slice(&0u32.to_le_bytes());
+        vinfo[68..72].copy_from_slice(&8u32.to_le_bytes());
         return match ops.copy_to_user(arg_ptr, &vinfo) {
+            Ok(()) => 0,
+            Err(err) => to_neg_errno(err),
+        };
+    }
+    if req == FBIOGET_FSCREENINFO {
+        let Some((w, h)) = ops.display_info() else {
+            return -ENOTTY;
+        };
+        let mut id = [0u8; 16];
+        id[..11].copy_from_slice(b"virtio_gpu\0");
+        let finfo = FbFixScreenInfo {
+            id,
+            smem_start: 0,
+            smem_len: w.saturating_mul(h).saturating_mul(4),
+            type_: FB_TYPE_PACKED_PIXELS,
+            type_aux: 0,
+            visual: FB_VISUAL_TRUECOLOR,
+            xpanstep: 0,
+            ypanstep: 0,
+            ywrapstep: 0,
+            _pad0: 0,
+            line_length: w.saturating_mul(4),
+            _pad1: 0,
+            mmio_start: 0,
+            mmio_len: 0,
+            accel: 0,
+            capabilities: 0,
+            reserved: [0; 2],
+            _pad2: 0,
+        };
+        // SAFETY: `FbFixScreenInfo` is `#[repr(C)]` POD of 80 initialized bytes with zero uninit padding.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&finfo as *const FbFixScreenInfo).cast::<u8>(),
+                size_of::<FbFixScreenInfo>(),
+            )
+        };
+        return match ops.copy_to_user(arg_ptr, bytes) {
+            Ok(()) => 0,
+            Err(err) => to_neg_errno(err),
+        };
+    }
+    if req == FBIOPAN_DISPLAY || req == FBIO_WAITFORVSYNC {
+        if ops.display_info().is_none() {
+            return -ENOTTY;
+        }
+        return match ops.flush_display() {
             Ok(()) => 0,
             Err(err) => to_neg_errno(err),
         };
