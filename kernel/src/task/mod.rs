@@ -54,6 +54,7 @@ pub struct Process {
     pub address_space: SpinLock<AddressSpace>,
     pub objects: SpinLock<ObjectTable>,
     pub cwd: SpinLock<String>,
+    pub exe_path: SpinLock<String>,
     pub sig_mask: AtomicU64,
     pub brk_start: AtomicU64,
     pub brk_current: AtomicU64,
@@ -94,6 +95,7 @@ impl Process {
             address_space: SpinLock::new(AddressSpace::from_pml4(pml4_phys)),
             objects: SpinLock::new(objects),
             cwd: SpinLock::new(String::from("/")),
+            exe_path: SpinLock::new(String::new()),
             sig_mask: AtomicU64::new(0),
             brk_start: AtomicU64::new(0),
             brk_current: AtomicU64::new(0),
@@ -118,6 +120,7 @@ impl Process {
             address_space: SpinLock::new(AddressSpace::from_pml4(pml4_phys)),
             objects: SpinLock::new(objects),
             cwd: SpinLock::new(String::from("/")),
+            exe_path: SpinLock::new(String::new()),
             sig_mask: AtomicU64::new(0),
             brk_start: AtomicU64::new(brk_start),
             brk_current: AtomicU64::new(brk_start),
@@ -569,6 +572,24 @@ pub fn set_process_cwd(pid: ProcessId, cwd: String) {
     }
 }
 
+/// Records the normalized executable VFS path for `pid` (exposed via `/proc/<pid>/exe`).
+pub fn set_process_exe_path(pid: ProcessId, exe_path: String) {
+    let sched = SCHEDULER.lock_irqsave();
+    if let Some(proc) = sched.processes.iter().find(|p| p.pid == pid) {
+        *proc.exe_path.lock_irqsave() = exe_path;
+    }
+}
+
+/// Looks up a live (non-exited) `Arc<Process>` by `pid`.
+pub fn find_process(pid: ProcessId) -> Option<Arc<Process>> {
+    let sched = SCHEDULER.lock_irqsave();
+    sched
+        .processes
+        .iter()
+        .find(|p| p.pid == pid && !p.exited.load(Ordering::Acquire))
+        .cloned()
+}
+
 /// Extended fork parameters supporting custom child stack, TLS base, and
 /// `clear_child_tid` (`clone(2)` without `CLONE_THREAD`).
 pub struct ForkOptions {
@@ -667,6 +688,7 @@ where
 
     let mut sched = SCHEDULER.lock_irqsave();
     let child_cwd = parent_proc.cwd.lock_irqsave().clone();
+    let child_exe = parent_proc.exe_path.lock_irqsave().clone();
     let child_sig_mask = parent_proc.sig_mask.load(Ordering::Acquire);
     let child_proc = Arc::new(Process {
         pid,
@@ -675,6 +697,7 @@ where
         address_space: SpinLock::new(child_space),
         objects: SpinLock::new(child_objects),
         cwd: SpinLock::new(child_cwd),
+        exe_path: SpinLock::new(child_exe),
         sig_mask: AtomicU64::new(child_sig_mask),
         brk_start: AtomicU64::new(brk_start),
         brk_current: AtomicU64::new(brk_current),

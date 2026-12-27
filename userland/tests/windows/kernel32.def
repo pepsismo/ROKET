@@ -40,4 +40,19 @@ EXPORTS
     MapViewOfFile
     FlushViewOfFile
     UnmapViewOfFile
+    VirtualProtect
+    VirtualQuery
+    GetModuleHandleA
+    LoadLibraryA
+    GetProcAddress
+    InitializeCriticalSection
+    DeleteCriticalSection
+    EnterCriticalSection
+    LeaveCriticalSection
+    TlsAlloc
+    TlsGetValue
+    TlsSetValue
+    TlsFree
+    FreeLibrary
+    SetUnhandledExceptionFilter
     ExitProcess

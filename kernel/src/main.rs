@@ -1426,6 +1426,15 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         Ok(())
     }
 
+    fn read_link(&self, path: &str, buf: &mut [u8]) -> Result<usize, roket_linux::HostError> {
+        let resolved = resolve_for_current(path);
+        let target = fs::read_link(&resolved).map_err(map_kernel_err)?;
+        let bytes = target.as_bytes();
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
     fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, roket_linux::HostError> {
         let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
         let (obj, status) = proc
@@ -2078,6 +2087,9 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         let cur_tid = <Self as roket_linux::SyscallHost>::current_tid(self);
         let loaded = load_binary_image(&image_bytes, argv, envp, cur_pid, cur_tid)
             .map_err(|_| roket_linux::HostError::InvalidArgument)?;
+        if let Some(proc) = task::current_process() {
+            *proc.exe_path.lock_irqsave() = resolved;
+        }
         task::exec_replace_current(
             task::PersonalityId(loaded.personality_id),
             loaded.user_pml4,
@@ -2802,6 +2814,123 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
             .lock_irqsave()
             .unmap_view(mm::VirtAddr(base_addr))
             .map_err(map_kernel_err_win)
+    }
+
+    fn protect_memory(
+        &self,
+        addr: u64,
+        len: usize,
+        perms: roket_windows::MapPerms,
+    ) -> Result<(), roket_windows::HostError> {
+        use mm::paging::PageFlags;
+        use mm::vma::VmaPerms;
+
+        let mut vma_perms = VmaPerms::USER;
+        if perms.read {
+            vma_perms = vma_perms | VmaPerms::READ;
+        }
+        if perms.write {
+            vma_perms = vma_perms | VmaPerms::WRITE;
+        }
+        if perms.exec {
+            vma_perms = vma_perms | VmaPerms::EXEC;
+        }
+        let proc = task::current_process().ok_or(roket_windows::HostError::InvalidArgument)?;
+        if proc
+            .address_space
+            .lock_irqsave()
+            .protect(mm::VirtAddr(addr), len, vma_perms)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // Fallback for image segments mapped directly via `map_neutral_segment`.
+        let flags = vma_perms
+            .to_page_flags()
+            .map_err(map_kernel_err_win)?;
+        let pages = len / mm::PAGE_SIZE;
+        for i in 0..pages {
+            let va = mm::VirtAddr(addr + (i * mm::PAGE_SIZE) as u64);
+            if mm::paging::translate(va).is_none() {
+                return Err(roket_windows::HostError::BadAddress);
+            }
+            mm::paging::protect_page(va, flags | PageFlags::USER)
+                .map_err(|_| roket_windows::HostError::InvalidArgument)?;
+        }
+        Ok(())
+    }
+
+    fn query_memory(&self, addr: u64) -> Option<(u64, usize, roket_windows::MapPerms)> {
+        use mm::vma::VmaPerms;
+        let proc = task::current_process()?;
+        let page_va = mm::VirtAddr(addr & !mm::PAGE_MASK);
+        if let Some(vma) = proc.address_space.lock_irqsave().find_vma(page_va) {
+            return Some((
+                vma.start.as_u64(),
+                vma.len(),
+                roket_windows::MapPerms {
+                    read: vma.perms.contains(VmaPerms::READ),
+                    write: vma.perms.contains(VmaPerms::WRITE),
+                    exec: vma.perms.contains(VmaPerms::EXEC),
+                },
+            ));
+        }
+        if mm::paging::is_user_accessible(page_va, false) {
+            let writable = mm::paging::is_user_accessible(page_va, true);
+            return Some((
+                page_va.as_u64(),
+                mm::PAGE_SIZE,
+                roket_windows::MapPerms {
+                    read: true,
+                    write: writable,
+                    exec: !writable,
+                },
+            ));
+        }
+        None
+    }
+
+    fn reg_create_or_open_key(
+        &self,
+        hkey: u64,
+        subkey: &str,
+        create: bool,
+    ) -> Result<(u64, bool), u32> {
+        win_reg_create_or_open(hkey, subkey, create)
+    }
+
+    fn reg_set_value(
+        &self,
+        hkey: u64,
+        subkey_opt: Option<&str>,
+        value_name: &str,
+        val_type: u32,
+        data: &[u8],
+    ) -> Result<(), u32> {
+        win_reg_set_value(hkey, subkey_opt, value_name, val_type, data)
+    }
+
+    fn reg_query_value(
+        &self,
+        hkey: u64,
+        subkey_opt: Option<&str>,
+        value_name: &str,
+        out_buf: Option<&mut [u8]>,
+    ) -> Result<(u32, usize), u32> {
+        win_reg_query_value(hkey, subkey_opt, value_name, out_buf)
+    }
+
+    fn reg_delete_value(
+        &self,
+        hkey: u64,
+        subkey_opt: Option<&str>,
+        value_name: &str,
+    ) -> Result<(), u32> {
+        win_reg_delete_value(hkey, subkey_opt, value_name)
+    }
+
+    fn reg_close_key(&self, hkey: u64) -> Result<(), u32> {
+        win_reg_close_key(hkey)
     }
 
     fn close_handle(&self, handle: u32) -> Result<(), roket_windows::HostError> {
@@ -3541,7 +3670,326 @@ struct LoadedBinary {
 }
 
 const USER_STACK_DEMAND_BASE: u64 = 0x0000_7FFF_EFF8_0000;
-const USER_STACK_DEMAND_LEN: usize = 512 * 1024;
+const USER_STACK_DEMAND_LEN: usize = (512 + 16) * 1024;
+
+const WIN_SYSTEM_REG_PATH: &str = "/c/Windows/System32/config/system.reg";
+const WIN_HKEY_HANDLE_BASE: u64 = 0x4000_0000;
+
+struct WinRegValue {
+    key: String,
+    name: String,
+    val_type: u32,
+    data: Vec<u8>,
+}
+
+struct WinRegistryStore {
+    loaded: bool,
+    keys: Vec<String>,
+    values: Vec<WinRegValue>,
+    handles: Vec<Option<(u64, String)>>,
+}
+
+impl WinRegistryStore {
+    const fn new() -> Self {
+        Self {
+            loaded: false,
+            keys: Vec::new(),
+            values: Vec::new(),
+            handles: Vec::new(),
+        }
+    }
+
+    fn ensure_key(&mut self, full_key: &str) -> bool {
+        if self.keys.iter().any(|k| k.eq_ignore_ascii_case(full_key)) {
+            false
+        } else {
+            self.keys.push(String::from(full_key));
+            true
+        }
+    }
+
+    fn has_key(&self, full_key: &str) -> bool {
+        matches!(full_key, "HKCR" | "HKCU" | "HKLM" | "HKU")
+            || self.keys.iter().any(|k| k.eq_ignore_ascii_case(full_key))
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        for root in ["HKCR", "HKCU", "HKLM", "HKU"] {
+            let _ = self.ensure_key(root);
+        }
+        if let Ok(bytes) = fs::read_all(WIN_SYSTEM_REG_PATH)
+            && let Ok(text) = core::str::from_utf8(&bytes)
+        {
+            for raw_line in text.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some(k) = line.strip_prefix("[KEY] ") {
+                    let _ = self.ensure_key(k.trim());
+                    continue;
+                }
+                let mut parts = line.splitn(4, '|');
+                let (Some(k), Some(vname), Some(tstr), Some(hex)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let Ok(vtype) = tstr.parse::<u32>() else {
+                    continue;
+                };
+                let mut decoded = Vec::with_capacity(hex.len() / 2);
+                let hb = hex.as_bytes();
+                let mut idx = 0usize;
+                while idx + 1 < hb.len() {
+                    let hi = (hb[idx] as char).to_digit(16);
+                    let lo = (hb[idx + 1] as char).to_digit(16);
+                    if let (Some(h), Some(l)) = (hi, lo) {
+                        decoded.push(((h << 4) | l) as u8);
+                    }
+                    idx += 2;
+                }
+                let _ = self.ensure_key(k);
+                self.values.push(WinRegValue {
+                    key: String::from(k),
+                    name: String::from(vname),
+                    val_type: vtype,
+                    data: decoded,
+                });
+            }
+            return;
+        }
+
+        // Seed default Windows NT CurrentVersion keys on first boot.
+        let cv_key = "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion";
+        let _ = self.ensure_key("HKLM\\Software");
+        let _ = self.ensure_key("HKLM\\Software\\Microsoft");
+        let _ = self.ensure_key("HKLM\\Software\\Microsoft\\Windows NT");
+        let _ = self.ensure_key(cv_key);
+        self.values.push(WinRegValue {
+            key: String::from(cv_key),
+            name: String::from("ProductName"),
+            val_type: 1,
+            data: Vec::from(&b"roket Hybrid Windows Personality\0"[..]),
+        });
+        self.values.push(WinRegValue {
+            key: String::from(cv_key),
+            name: String::from("SystemRoot"),
+            val_type: 1,
+            data: Vec::from(&b"C:\\Windows\0"[..]),
+        });
+        self.persist();
+    }
+
+    fn persist(&self) {
+        use core::fmt::Write as _;
+        let _ = fs::create_dir("/c/Windows/System32/config");
+        let mut out = String::from("# roket Persistent Windows Registry Hive\n");
+        for k in &self.keys {
+            let _ = writeln!(out, "[KEY] {}", k);
+        }
+        for v in &self.values {
+            let _ = write!(out, "{}|{}|{}|", v.key, v.name, v.val_type);
+            for &b in &v.data {
+                let _ = write!(out, "{:02x}", b);
+            }
+            out.push('\n');
+        }
+        if let Ok(fobj) = fs::open_file(WIN_SYSTEM_REG_PATH, true, true, true) {
+            let _ = fobj.write(out.as_bytes());
+        }
+    }
+
+    fn resolve_hkey(&self, pid: u64, hkey: u64, subkey_opt: Option<&str>) -> Result<String, u32> {
+        use roket_windows::registry::{
+            ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, join_registry_path,
+            predefined_root_prefix,
+        };
+        let base: &str = if let Some(root) = predefined_root_prefix(hkey) {
+            root
+        } else if hkey >= WIN_HKEY_HANDLE_BASE {
+            let slot = (hkey - WIN_HKEY_HANDLE_BASE) as usize;
+            let Some(Some((owner_pid, path))) = self.handles.get(slot) else {
+                return Err(ERROR_INVALID_HANDLE);
+            };
+            if *owner_pid != pid {
+                return Err(ERROR_INVALID_HANDLE);
+            }
+            path.as_str()
+        } else {
+            return Err(ERROR_INVALID_HANDLE);
+        };
+
+        let sub = subkey_opt.unwrap_or("");
+        let mut joined = [0u8; 320];
+        let Some(n) = join_registry_path(base, sub, &mut joined) else {
+            return Err(ERROR_INVALID_PARAMETER);
+        };
+        let Ok(s) = core::str::from_utf8(&joined[..n]) else {
+            return Err(ERROR_INVALID_PARAMETER);
+        };
+        Ok(String::from(s))
+    }
+
+    fn alloc_handle(&mut self, pid: u64, key_path: String) -> u64 {
+        for (i, slot) in self.handles.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some((pid, key_path));
+                return WIN_HKEY_HANDLE_BASE + (i as u64);
+            }
+        }
+        let idx = self.handles.len();
+        self.handles.push(Some((pid, key_path)));
+        WIN_HKEY_HANDLE_BASE + (idx as u64)
+    }
+}
+
+static WIN_REGISTRY: sync::spinlock::SpinLock<WinRegistryStore> =
+    sync::spinlock::SpinLock::new(WinRegistryStore::new());
+
+fn current_win_pid() -> u64 {
+    task::current_process().map(|p| p.pid.0).unwrap_or(0)
+}
+
+fn win_reg_create_or_open(hkey: u64, subkey: &str, create: bool) -> Result<(u64, bool), u32> {
+    use roket_windows::registry::ERROR_FILE_NOT_FOUND;
+    let pid = current_win_pid();
+    let mut reg = WIN_REGISTRY.lock_irqsave();
+    reg.ensure_loaded();
+    let full = reg.resolve_hkey(pid, hkey, Some(subkey))?;
+    if !create {
+        if !reg.has_key(&full) {
+            return Err(ERROR_FILE_NOT_FOUND);
+        }
+        let nh = reg.alloc_handle(pid, full);
+        return Ok((nh, false));
+    }
+    // Create intermediate ancestor keys automatically (just like RegCreateKeyExA!).
+    let mut created_any = false;
+    let bytes = full.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\\' && reg.ensure_key(&full[..idx]) {
+            created_any = true;
+        }
+    }
+    let created_leaf = reg.ensure_key(&full);
+    if created_any || created_leaf {
+        reg.persist();
+    }
+    let nh = reg.alloc_handle(pid, full);
+    Ok((nh, created_leaf))
+}
+
+fn win_reg_set_value(
+    hkey: u64,
+    subkey_opt: Option<&str>,
+    value_name: &str,
+    val_type: u32,
+    data: &[u8],
+) -> Result<(), u32> {
+    use roket_windows::registry::ERROR_FILE_NOT_FOUND;
+    let pid = current_win_pid();
+    let mut reg = WIN_REGISTRY.lock_irqsave();
+    reg.ensure_loaded();
+    let full = reg.resolve_hkey(pid, hkey, subkey_opt)?;
+    if !reg.has_key(&full) {
+        return Err(ERROR_FILE_NOT_FOUND);
+    }
+    if let Some(existing) = reg
+        .values
+        .iter_mut()
+        .find(|v| v.key.eq_ignore_ascii_case(&full) && v.name.eq_ignore_ascii_case(value_name))
+    {
+        existing.val_type = val_type;
+        existing.data.clear();
+        existing.data.extend_from_slice(data);
+    } else {
+        reg.values.push(WinRegValue {
+            key: full,
+            name: String::from(value_name),
+            val_type,
+            data: Vec::from(data),
+        });
+    }
+    reg.persist();
+    Ok(())
+}
+
+fn win_reg_query_value(
+    hkey: u64,
+    subkey_opt: Option<&str>,
+    value_name: &str,
+    out_buf: Option<&mut [u8]>,
+) -> Result<(u32, usize), u32> {
+    use roket_windows::registry::ERROR_FILE_NOT_FOUND;
+    let pid = current_win_pid();
+    let mut reg = WIN_REGISTRY.lock_irqsave();
+    reg.ensure_loaded();
+    let full = reg.resolve_hkey(pid, hkey, subkey_opt)?;
+    let Some(v) = reg
+        .values
+        .iter()
+        .find(|v| v.key.eq_ignore_ascii_case(&full) && v.name.eq_ignore_ascii_case(value_name))
+    else {
+        return Err(ERROR_FILE_NOT_FOUND);
+    };
+    let len = v.data.len();
+    let vtype = v.val_type;
+    if let Some(dst) = out_buf {
+        let n = len.min(dst.len());
+        dst[..n].copy_from_slice(&v.data[..n]);
+    }
+    Ok((vtype, len))
+}
+
+fn win_reg_delete_value(
+    hkey: u64,
+    subkey_opt: Option<&str>,
+    value_name: &str,
+) -> Result<(), u32> {
+    use roket_windows::registry::ERROR_FILE_NOT_FOUND;
+    let pid = current_win_pid();
+    let mut reg = WIN_REGISTRY.lock_irqsave();
+    reg.ensure_loaded();
+    let full = reg.resolve_hkey(pid, hkey, subkey_opt)?;
+    let Some(idx) = reg
+        .values
+        .iter()
+        .position(|v| v.key.eq_ignore_ascii_case(&full) && v.name.eq_ignore_ascii_case(value_name))
+    else {
+        return Err(ERROR_FILE_NOT_FOUND);
+    };
+    reg.values.remove(idx);
+    reg.persist();
+    Ok(())
+}
+
+fn win_reg_close_key(hkey: u64) -> Result<(), u32> {
+    use roket_windows::registry::{ERROR_INVALID_HANDLE, predefined_root_prefix};
+    if predefined_root_prefix(hkey).is_some() {
+        return Ok(());
+    }
+    if hkey < WIN_HKEY_HANDLE_BASE {
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    let pid = current_win_pid();
+    let slot = (hkey - WIN_HKEY_HANDLE_BASE) as usize;
+    let mut reg = WIN_REGISTRY.lock_irqsave();
+    let Some(entry) = reg.handles.get_mut(slot) else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    match entry {
+        Some((owner_pid, _)) if *owner_pid == pid => {
+            *entry = None;
+            Ok(())
+        }
+        _ => Err(ERROR_INVALID_HANDLE),
+    }
+}
 
 fn load_binary_image(
     image: &[u8],
@@ -4085,6 +4533,9 @@ fn spawn_user_binary_module(
         table,
     )
     .map_err(|_| "spawn_user_process failed")?;
+    if let Some(&exe) = argv.first() {
+        task::set_process_exe_path(pid, fs::resolve_path("/", exe));
+    }
     if loaded.personality_id == roket_windows::PERSONALITY_ID && fs::is_dir("/c") {
         task::set_process_cwd(pid, String::from("/c"));
     }

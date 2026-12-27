@@ -50,11 +50,14 @@ USER_LIBROKET_SO="$USER_LINUX_DIR/libroket.so"
 USER_LD_ROKET_SO="$USER_LINUX_DIR/ld-roket.so"
 USER_DYN_APP_ELF="$USER_LINUX_DIR/dyn_app.elf"
 USER_NET_OPTS_ELF="$USER_LINUX_DIR/net_opts.elf"
+USER_STD_APP_ELF="$USER_LINUX_DIR/std_app.elf"
 USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
 EDIT_SRC="${EDIT_SRC:-$HOME/Projects/refs/edit/target/x86_64-unknown-linux-musl/release/edit}"
 USER_WIN_EXE="$USER_LINUX_DIR/hello_win.exe"
 USER_WIN32_EXE="$USER_LINUX_DIR/win32_app.exe"
 USER_ROKET_EXT_DLL="$USER_LINUX_DIR/roket_ext.dll"
+USER_MSVCRT_DLL="$USER_LINUX_DIR/msvcrt.dll"
+USER_WIN_STD_EXE="$USER_LINUX_DIR/win_std_app.exe"
 USER_WIN_GFX_EXE="$USER_LINUX_DIR/win_gfx.exe"
 USER_WIN_NET_EXE="$USER_LINUX_DIR/win_net.exe"
 USER_MAC_BIN="$USER_LINUX_DIR/hello_mac.macho"
@@ -94,6 +97,8 @@ fi
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/linux/net_opts.c" -o "$USER_NET_OPTS_ELF"
+rustc --edition 2024 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=symbols \
+    "$ROOT_DIR/userland/tests/linux/std_app.rs" -o "$USER_STD_APP_ELF"
 
 MINGW_CC="$(command -v x86_64-w64-mingw32-gcc || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-gcc)"
 MINGW_DLLTOOL="$(command -v x86_64-w64-mingw32-dlltool || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-dlltool)"
@@ -103,7 +108,15 @@ echo "[BUILD] Compilando binarios de prueba Windows PE32+ (hello_win.exe, win32_
 "$MINGW_DLLTOOL" -d "$ROOT_DIR/userland/tests/windows/user32.def" -l "$USER_LINUX_DIR/libuser32.a"
 "$MINGW_DLLTOOL" -d "$ROOT_DIR/userland/tests/windows/gdi32.def" -l "$USER_LINUX_DIR/libgdi32.a"
 "$MINGW_DLLTOOL" -d "$ROOT_DIR/userland/tests/windows/ws2_32.def" -l "$USER_LINUX_DIR/libws2_32.a"
+"$MINGW_DLLTOOL" -d "$ROOT_DIR/userland/tests/windows/advapi32.def" -l "$USER_LINUX_DIR/libadvapi32.a"
 "$MINGW_DLLTOOL" -d "$ROOT_DIR/userland/tests/windows/roket_ext.def" -l "$USER_LINUX_DIR/libroket_ext.a"
+"$MINGW_CC" -O2 -shared -nostdlib -fno-builtin -fno-stack-protector -e DllMain \
+    -Wl,--dynamicbase \
+    -o "$USER_MSVCRT_DLL" "$ROOT_DIR/userland/tests/windows/msvcrt.c" \
+    "$USER_LINUX_DIR/libkernel32.a"
+"$MINGW_CC" -O2 -s -Wl,--dynamicbase \
+    -o "$USER_WIN_STD_EXE" "$ROOT_DIR/userland/tests/windows/win_std_app.c" \
+    -ladvapi32
 "$MINGW_CC" -O2 -shared -nostdlib -fno-stack-protector -e DllMain \
     -Wl,--dynamicbase \
     -o "$USER_ROKET_EXT_DLL" "$ROOT_DIR/userland/tests/windows/roket_ext.c" \
@@ -201,7 +214,7 @@ dd if=/dev/zero of="$UEFI_IMG" bs=1M count=64 status=none
 mkfs.fat -F 32 -n ROKET "$UEFI_IMG" >/dev/null
 mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
     ::/bin ::/lib ::/usr ::/usr/lib ::/etc ::/home ::/home/roket \
-    ::/c ::/c/Windows ::/c/Windows/System32 "::/c/Program Files" ::/c/Users ::/c/Users/roket ::/c/Temp
+    ::/c ::/c/Windows ::/c/Windows/System32 ::/c/Windows/System32/config "::/c/Program Files" ::/c/Users ::/c/Users/roket ::/c/Temp
 
 # /boot: exclusivamente bootloader y kernel
 mcopy -i "$UEFI_IMG" "$LIMINE_DIR/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
@@ -222,6 +235,7 @@ mcopy -i "$UEFI_IMG" "$USER_SH_ELF" ::/bin/roket-sh.elf
 mcopy -i "$UEFI_IMG" "$USER_FB_DEMO_ELF" ::/bin/fb_demo.elf
 mcopy -i "$UEFI_IMG" "$USER_DYN_APP_ELF" ::/bin/dyn_app.elf
 mcopy -i "$UEFI_IMG" "$USER_NET_OPTS_ELF" ::/bin/net_opts.elf
+mcopy -i "$UEFI_IMG" "$USER_STD_APP_ELF" ::/bin/std_app.elf
 if [[ -f "$USER_EDIT_ELF" ]]; then
     printf 'roket-edit-test\nsegunda linea\n' > "$BUILD_DIR/edit-test.txt"
     mcopy -i "$UEFI_IMG" "$USER_EDIT_ELF" ::/bin/edit.elf
@@ -236,8 +250,10 @@ mcopy -i "$UEFI_IMG" "$USER_MAC_DYLIB" ::/usr/lib/libroket.dylib
 # /c (Volumen C:\ de Windows PE32+)
 mcopy -i "$UEFI_IMG" "$SYSTEM_INI" ::/c/Windows/system.ini
 mcopy -i "$UEFI_IMG" "$USER_ROKET_EXT_DLL" ::/c/Windows/System32/roket_ext.dll
+mcopy -i "$UEFI_IMG" "$USER_MSVCRT_DLL" ::/c/Windows/System32/msvcrt.dll
 mcopy -i "$UEFI_IMG" "$USER_WIN_EXE" ::/c/Windows/System32/hello_win.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN32_EXE" ::/c/Windows/System32/win32_app.exe
+mcopy -i "$UEFI_IMG" "$USER_WIN_STD_EXE" ::/c/Windows/System32/win_std_app.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_GFX_EXE" ::/c/Windows/System32/win_gfx.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_NET_EXE" ::/c/Windows/System32/win_net.exe
 
@@ -251,7 +267,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT" \
             "$ISO_ROOT/bin" "$ISO_ROOT/lib" "$ISO_ROOT/usr/lib" \
             "$ISO_ROOT/etc" "$ISO_ROOT/home/roket" \
-            "$ISO_ROOT/c/Windows/System32" "$ISO_ROOT/c/Program Files" \
+            "$ISO_ROOT/c/Windows/System32/config" "$ISO_ROOT/c/Program Files" \
             "$ISO_ROOT/c/Users/roket" "$ISO_ROOT/c/Temp"
 
         cp "$KERNEL_ELF" "$ISO_ROOT/boot/roket-kernel"
@@ -273,6 +289,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_FB_DEMO_ELF" "$ISO_ROOT/bin/fb_demo.elf"
         cp "$USER_DYN_APP_ELF" "$ISO_ROOT/bin/dyn_app.elf"
         cp "$USER_NET_OPTS_ELF" "$ISO_ROOT/bin/net_opts.elf"
+        cp "$USER_STD_APP_ELF" "$ISO_ROOT/bin/std_app.elf"
         if [[ -f "$USER_EDIT_ELF" ]]; then
             cp "$USER_EDIT_ELF" "$ISO_ROOT/bin/edit.elf"
             printf 'roket-edit-test\nsegunda linea\n' > "$ISO_ROOT/home/roket/edit-test.txt"
@@ -285,8 +302,10 @@ if [[ "$BUILD_ISO" != "no" ]]; then
 
         cp "$SYSTEM_INI" "$ISO_ROOT/c/Windows/system.ini"
         cp "$USER_ROKET_EXT_DLL" "$ISO_ROOT/c/Windows/System32/roket_ext.dll"
+        cp "$USER_MSVCRT_DLL" "$ISO_ROOT/c/Windows/System32/msvcrt.dll"
         cp "$USER_WIN_EXE" "$ISO_ROOT/c/Windows/System32/hello_win.exe"
         cp "$USER_WIN32_EXE" "$ISO_ROOT/c/Windows/System32/win32_app.exe"
+        cp "$USER_WIN_STD_EXE" "$ISO_ROOT/c/Windows/System32/win_std_app.exe"
         cp "$USER_WIN_GFX_EXE" "$ISO_ROOT/c/Windows/System32/win_gfx.exe"
         cp "$USER_WIN_NET_EXE" "$ISO_ROOT/c/Windows/System32/win_net.exe"
 

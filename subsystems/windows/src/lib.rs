@@ -2,6 +2,7 @@
 
 mod ntstatus;
 mod pe32plus;
+pub mod registry;
 mod syscall;
 mod teb;
 
@@ -157,6 +158,36 @@ pub trait SyscallHost {
     ) -> Result<u64, HostError>;
     fn flush_view(&self, addr: u64, len: usize) -> Result<(), HostError>;
     fn unmap_view(&self, base_addr: u64) -> Result<(), HostError>;
+    fn protect_memory(&self, addr: u64, len: usize, perms: MapPerms) -> Result<(), HostError>;
+    fn query_memory(&self, addr: u64) -> Option<(u64, usize, MapPerms)>;
+    fn reg_create_or_open_key(
+        &self,
+        hkey: u64,
+        subkey: &str,
+        create: bool,
+    ) -> Result<(u64, bool), u32>;
+    fn reg_set_value(
+        &self,
+        hkey: u64,
+        subkey_opt: Option<&str>,
+        value_name: &str,
+        val_type: u32,
+        data: &[u8],
+    ) -> Result<(), u32>;
+    fn reg_query_value(
+        &self,
+        hkey: u64,
+        subkey_opt: Option<&str>,
+        value_name: &str,
+        out_buf: Option<&mut [u8]>,
+    ) -> Result<(u32, usize), u32>;
+    fn reg_delete_value(
+        &self,
+        hkey: u64,
+        subkey_opt: Option<&str>,
+        value_name: &str,
+    ) -> Result<(), u32>;
+    fn reg_close_key(&self, hkey: u64) -> Result<(), u32>;
     fn reserve_memory(&self, hint: Option<u64>, len: usize, perms: MapPerms) -> Result<u64, HostError>;
     fn commit_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
     fn free_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
@@ -267,7 +298,7 @@ pub fn init_runtime_blocks(
     )
 }
 
-pub use pe32plus::NTDLL_THREAD_START_OFFSET;
+pub use pe32plus::{NTDLL_THREAD_START_OFFSET, lookup_builtin_export};
 pub use teb::init_thread_teb;
 
 /// Dispatches an NT x64 syscall (`RAX` = SSN, `R10, RDX, R8, R9` + `user_rsp + 0x28..`).

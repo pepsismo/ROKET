@@ -902,4 +902,21 @@ impl AddressSpace {
     pub fn find_vma(&self, addr: VirtAddr) -> Option<&Vma> {
         self.vmas.iter().find(|v| v.contains_addr(addr))
     }
+
+    /// Captures a lightweight `(start, end, perms, offset)` snapshot of all user VMAs
+    /// for `/proc/<pid>/maps` and memory-region introspection (`VirtualQuery`).
+    pub fn snapshot_vmas(&self) -> Vec<(u64, u64, VmaPerms, u64)> {
+        let mut out = Vec::with_capacity(self.vmas.len());
+        for v in &self.vmas {
+            if !v.perms.contains(VmaPerms::USER) {
+                continue;
+            }
+            let off = match v.backing {
+                VmaBacking::FileShared { offset, .. } => offset,
+                _ => 0,
+            };
+            out.push((v.start.as_u64(), v.end.as_u64(), v.perms, off));
+        }
+        out
+    }
 }

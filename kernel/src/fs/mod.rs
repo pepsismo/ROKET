@@ -1,9 +1,12 @@
 pub mod fat32;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
+use core::sync::atomic::Ordering;
 
 use crate::error::KernelError;
 use crate::object::{KernelObject, ObjectKind, ObjectMeta, SeekFrom};
@@ -12,6 +15,7 @@ use crate::sync::spinlock::SpinLock;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MountBackend {
     DevFs,
+    ProcFs,
     TmpFs,
     Fat32Subtree,
     Fat32Root,
@@ -23,14 +27,14 @@ struct MountPoint {
 }
 
 /// Neutral VFS mount table ordered by longest prefix first.
-/// - `/dev`: virtual kernel device nodes (`null`, `zero`, `fb0`)
-/// - `/tmp`: volatile RAM filesystem shared across personalities
-/// - `/c`: persistent FAT32 subtree dedicated to the Windows `C:\` volume
-/// - `/`: persistent FAT32 root with synthesized mount directories
-const MOUNTS: [MountPoint; 4] = [
+const MOUNTS: [MountPoint; 5] = [
     MountPoint {
         prefix: "/dev",
         backend: MountBackend::DevFs,
+    },
+    MountPoint {
+        prefix: "/proc",
+        backend: MountBackend::ProcFs,
     },
     MountPoint {
         prefix: "/tmp",
@@ -131,11 +135,156 @@ pub fn resolve_path(cwd: &str, path: &str) -> String {
     }
 }
 
+fn resolve_proc_target(seg: &str) -> Option<Arc<crate::task::Process>> {
+    if seg == "self" {
+        return crate::task::current_process();
+    }
+    let pid_num: u64 = seg.parse().ok()?;
+    crate::task::find_process(crate::task::ProcessId(pid_num))
+}
+
+fn is_procfs_dir(rel: &str) -> bool {
+    if rel.is_empty() {
+        return true;
+    }
+    if !rel.contains('/') {
+        return resolve_proc_target(rel).is_some();
+    }
+    false
+}
+
+fn generate_procfs_bytes(rel: &str) -> Result<Vec<u8>, KernelError> {
+    match rel {
+        "" => return Err(KernelError::InvalidArgument),
+        "meminfo" => {
+            let st = crate::mm::frame::stats();
+            let (total_kb, free_kb) = (st.total_usable_frames * 4, st.free_frames * 4);
+            let s = format!(
+                "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\n",
+                total_kb, free_kb, free_kb
+            );
+            return Ok(s.into_bytes());
+        }
+        "cpuinfo" => {
+            let s = "processor\t: 0\n\
+                     vendor_id\t: RoketHybrid\n\
+                     model name\t: roket x86_64 Multi-ABI Virtual CPU\n\
+                     cpu MHz\t\t: 2000.000\n\
+                     flags\t\t: fpu sse sse2 syscall nx\n\n";
+            return Ok(Vec::from(s.as_bytes()));
+        }
+        "version" => {
+            return Ok(Vec::from(
+                &b"Linux version 6.6.0-roket (roket@hybrid) #1 SMP PREEMPT\n"[..],
+            ));
+        }
+        "mounts" => {
+            let s = "fat32 / vfat rw 0 0\n\
+                     devfs /dev devtmpfs rw 0 0\n\
+                     proc /proc proc rw 0 0\n\
+                     tmpfs /tmp tmpfs rw 0 0\n\
+                     fat32 /c vfat rw 0 0\n";
+            return Ok(Vec::from(s.as_bytes()));
+        }
+        _ => {}
+    }
+
+    let Some((head, leaf)) = rel.split_once('/') else {
+        if resolve_proc_target(rel).is_some() {
+            return Err(KernelError::InvalidArgument);
+        }
+        return Err(KernelError::NotFound);
+    };
+    let proc = resolve_proc_target(head).ok_or(KernelError::NotFound)?;
+    match leaf {
+        "status" => {
+            let exe = proc.exe_path.lock_irqsave().clone();
+            let name = exe
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("roket-task");
+            let threads = proc.live_threads.load(Ordering::Acquire);
+            let s = format!(
+                "Name:\t{}\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nThreads:\t{}\n",
+                name, proc.pid.0, proc.pid.0, threads
+            );
+            Ok(s.into_bytes())
+        }
+        "cmdline" => {
+            let mut exe = proc.exe_path.lock_irqsave().clone().into_bytes();
+            exe.push(0);
+            Ok(exe)
+        }
+        "maps" => {
+            let vmas = proc.address_space.lock_irqsave().snapshot_vmas();
+            let mut out = String::new();
+            for (start, end, perms, off) in vmas {
+                let r = if perms.contains(crate::mm::vma::VmaPerms::READ) { 'r' } else { '-' };
+                let w = if perms.contains(crate::mm::vma::VmaPerms::WRITE) { 'w' } else { '-' };
+                let x = if perms.contains(crate::mm::vma::VmaPerms::EXEC) { 'x' } else { '-' };
+                let tag = if end == 0x0000_7FFF_F000_4000 {
+                    "                   [stack]"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "{:012x}-{:012x} {}{}{}p {:08x} 00:00 0{}",
+                    start, end, r, w, x, off, tag
+                );
+            }
+            Ok(out.into_bytes())
+        }
+        "exe" => {
+            let exe = proc.exe_path.lock_irqsave().clone();
+            if exe.is_empty() {
+                return Err(KernelError::NotFound);
+            }
+            read_all(&exe)
+        }
+        _ => Err(KernelError::NotFound),
+    }
+}
+
+/// Resolves a virtual symbolic link (such as `/proc/self/exe` or `/proc/self/cwd`).
+pub fn read_link(path: &str) -> Result<String, KernelError> {
+    let norm = normalize_path(path);
+    if let (MountBackend::ProcFs, rel) = resolve_mount(&norm) {
+        if let Some((head, leaf)) = rel.split_once('/') {
+            let proc = resolve_proc_target(head).ok_or(KernelError::NotFound)?;
+            match leaf {
+                "exe" => {
+                    let exe = proc.exe_path.lock_irqsave().clone();
+                    if exe.is_empty() {
+                        return Err(KernelError::NotFound);
+                    }
+                    return Ok(exe);
+                }
+                "cwd" => return Ok(proc.cwd.lock_irqsave().clone()),
+                "maps" | "status" | "cmdline" => return Err(KernelError::InvalidArgument),
+                _ => return Err(KernelError::NotFound),
+            }
+        }
+        if is_procfs_dir(rel) || matches!(rel, "meminfo" | "cpuinfo" | "version" | "mounts") {
+            return Err(KernelError::InvalidArgument);
+        }
+        return Err(KernelError::NotFound);
+    }
+
+    if is_dir(&norm) || open_file(&norm, false, false, false).is_ok() {
+        Err(KernelError::InvalidArgument)
+    } else {
+        Err(KernelError::NotFound)
+    }
+}
+
 /// Returns `true` if `path` refers to an existing directory in any mounted VFS backend.
 pub fn is_dir(path: &str) -> bool {
     let norm = normalize_path(path);
     match resolve_mount(&norm) {
         (MountBackend::DevFs, rel) => rel.is_empty(),
+        (MountBackend::ProcFs, rel) => is_procfs_dir(rel),
         (MountBackend::TmpFs, rel) => TMPFS.lock_irqsave().is_dir(rel),
         (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::list_dir(&norm).is_ok(),
     }
@@ -146,6 +295,7 @@ pub fn read_all(path: &str) -> Result<Vec<u8>, KernelError> {
     let norm = normalize_path(path);
     match resolve_mount(&norm) {
         (MountBackend::DevFs, _) => Err(KernelError::InvalidArgument),
+        (MountBackend::ProcFs, rel) => generate_procfs_bytes(rel),
         (MountBackend::TmpFs, rel) => {
             let tmp = TMPFS.lock_irqsave();
             if tmp.is_dir(rel) {
@@ -249,6 +399,13 @@ pub fn open_file(
             }
             open_devfs(rel)
         }
+        (MountBackend::ProcFs, rel) => {
+            if writable || create || truncate {
+                return Err(KernelError::PermissionDenied);
+            }
+            let bytes = generate_procfs_bytes(rel)?;
+            Ok(Arc::new(FileObject::new(bytes)))
+        }
         (MountBackend::TmpFs, rel) => open_tmpfs(rel, create, truncate, writable),
         (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => {
             open_fat32(norm, create, truncate, writable)
@@ -263,7 +420,7 @@ pub fn create_dir(path: &str) -> Result<(), KernelError> {
         return Err(KernelError::AlreadyExists);
     }
     match resolve_mount(&norm) {
-        (MountBackend::DevFs, _) => Err(KernelError::PermissionDenied),
+        (MountBackend::DevFs | MountBackend::ProcFs, _) => Err(KernelError::PermissionDenied),
         (MountBackend::TmpFs, rel) => {
             let mut tmp = TMPFS.lock_irqsave();
             if tmp.is_dir(rel) || tmp.files.iter().any(|(p, _)| p == rel) {
@@ -286,7 +443,7 @@ pub fn remove(path: &str) -> Result<(), KernelError> {
         return Err(KernelError::PermissionDenied);
     }
     match resolve_mount(&norm) {
-        (MountBackend::DevFs, _) => Err(KernelError::PermissionDenied),
+        (MountBackend::DevFs | MountBackend::ProcFs, _) => Err(KernelError::PermissionDenied),
         (MountBackend::TmpFs, rel) => {
             let mut tmp = TMPFS.lock_irqsave();
             if let Some(idx) = tmp.files.iter().position(|(p, _)| p == rel) {
@@ -324,7 +481,8 @@ pub fn rename(old_path: &str, new_path: &str, replace_existing: bool) -> Result<
     }
 
     match (resolve_mount(&old_norm), resolve_mount(&new_norm)) {
-        ((MountBackend::DevFs, _), _) | (_, (MountBackend::DevFs, _)) => {
+        ((MountBackend::DevFs | MountBackend::ProcFs, _), _)
+        | (_, (MountBackend::DevFs | MountBackend::ProcFs, _)) => {
             Err(KernelError::PermissionDenied)
         }
         ((MountBackend::TmpFs, old_rel), (MountBackend::TmpFs, new_rel)) => {
@@ -408,7 +566,7 @@ pub fn truncate_path(path: &str, new_len: u64) -> Result<(), KernelError> {
     let norm = normalize_path(path);
     let target_len = usize::try_from(new_len).map_err(|_| KernelError::OutOfMemory)?;
     match resolve_mount(&norm) {
-        (MountBackend::DevFs, _) => Err(KernelError::InvalidArgument),
+        (MountBackend::DevFs | MountBackend::ProcFs, _) => Err(KernelError::InvalidArgument),
         (MountBackend::TmpFs, rel) => {
             let tmp = TMPFS.lock_irqsave();
             if tmp.is_dir(rel) {
@@ -474,12 +632,37 @@ pub fn open_dir(path: &str) -> Result<Arc<DirObject>, KernelError> {
                 (String::from("fb0"), false),
             ]
         }
+        (MountBackend::ProcFs, rel) => {
+            if rel.is_empty() {
+                let mut v = vec![
+                    (String::from("self"), true),
+                    (String::from("cpuinfo"), false),
+                    (String::from("meminfo"), false),
+                    (String::from("version"), false),
+                    (String::from("mounts"), false),
+                ];
+                if let Some(cur) = crate::task::current_process() {
+                    v.push((format!("{}", cur.pid.0), true));
+                }
+                v
+            } else if resolve_proc_target(rel).is_some() {
+                vec![
+                    (String::from("exe"), false),
+                    (String::from("cwd"), true),
+                    (String::from("maps"), false),
+                    (String::from("status"), false),
+                    (String::from("cmdline"), false),
+                ]
+            } else {
+                return Err(KernelError::NotFound);
+            }
+        }
         (MountBackend::TmpFs, rel) => list_tmpfs_dir(rel)?,
         (MountBackend::Fat32Subtree, _) => fat32::list_dir(&norm)?,
         (MountBackend::Fat32Root, _) => {
             let mut list = fat32::list_dir(&norm)?;
             if norm == "/" {
-                for synthetic in ["dev", "tmp", "c"] {
+                for synthetic in ["dev", "proc", "tmp", "c"] {
                     let exists = list
                         .iter()
                         .any(|(name, _)| name.eq_ignore_ascii_case(synthetic));

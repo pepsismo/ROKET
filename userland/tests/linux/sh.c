@@ -890,6 +890,9 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         char l32[] = "cd /home/roket";
         char l33[] = "echo pipe-builtin-ok | cat";
         char l34[] = "echo hello-from-linux | win32_app --pipe-tag | mac_app --pipe-verify";
+        char l35[] = "std_app";
+        char l36[] = "win_std_app --from-shell";
+        char l37[] = "cat /c/Windows/System32/config/system.reg";
         if (run_line(l1) != 0) sys_exit(1);
         if (run_line(l2) != 0) sys_exit(2);
         if (run_line(l3) != 0) sys_exit(3);
@@ -924,7 +927,10 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l32) != 0) sys_exit(32);
         if (run_line(l33) != 0) sys_exit(33);
         if (run_line(l34) != 0) sys_exit(34);
-        puts_raw("[TEST:roket-sh] PASS (fhs+path+pathext+hybrid-vfs-c+lfn+rename+truncate+pipes-3os+devfs+gfx+net+exec-win32)\n");
+        if (run_line(l35) != 0) sys_exit(35);
+        if (run_line(l36) != 0) sys_exit(36);
+        if (run_line(l37) != 0) sys_exit(37);
+        puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net)\n");
         sys_exit(0);
     }
 

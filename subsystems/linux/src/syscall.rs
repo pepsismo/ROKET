@@ -27,8 +27,10 @@ const SYS_PWRITE64: u64 = 18;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
 const SYS_PIPE: u64 = 22;
+const SYS_SCHED_YIELD: u64 = 24;
 const SYS_MREMAP: u64 = 25;
 const SYS_MSYNC: u64 = 26;
+const SYS_MADVISE: u64 = 28;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_NANOSLEEP: u64 = 35;
@@ -62,11 +64,19 @@ const SYS_READLINK: u64 = 89;
 const SYS_GETTIMEOFDAY: u64 = 96;
 const SYS_GETRLIMIT: u64 = 97;
 const SYS_SYSINFO: u64 = 99;
+const SYS_GETUID: u64 = 102;
+const SYS_GETGID: u64 = 104;
+const SYS_GETEUID: u64 = 107;
+const SYS_GETEGID: u64 = 108;
 const SYS_SIGALTSTACK: u64 = 131;
+const SYS_SCHED_SETSCHEDULER: u64 = 144;
+const SYS_PRCTL: u64 = 157;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
 const SYS_TKILL: u64 = 200;
 const SYS_FUTEX: u64 = 202;
+const SYS_SCHED_SETAFFINITY: u64 = 203;
+const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
@@ -78,6 +88,7 @@ const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_UNLINKAT: u64 = 263;
 const SYS_RENAMEAT: u64 = 264;
+const SYS_READLINKAT: u64 = 267;
 const SYS_FACCESSAT: u64 = 269;
 const SYS_PPOLL: u64 = 271;
 const SYS_SET_ROBUST_LIST: u64 = 273;
@@ -2010,15 +2021,86 @@ fn sys_tgkill(ops: &dyn SyscallHost, tgid_raw: u64, tid_raw: u64, sig_raw: u64) 
 }
 
 fn sys_readlink(ops: &dyn SyscallHost, path_ptr: u64, buf_ptr: u64, bufsize_raw: u64) -> i64 {
-    // No symlinks in the hybrid VFS: validate the buffer like the kernel does,
-    // then report ENOENT (musl/realpath treat this as "not a link").
-    if buf_ptr == 0 || bufsize_raw == 0 {
+    sys_readlinkat(ops, AT_FDCWD as i64 as u64, path_ptr, buf_ptr, bufsize_raw)
+}
+
+fn sys_readlinkat(
+    ops: &dyn SyscallHost,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    buf_ptr: u64,
+    bufsize_raw: u64,
+) -> i64 {
+    if buf_ptr == 0 {
         return -EFAULT;
     }
-    let mut buf = [0u8; MAX_PATH_LEN];
-    match copy_user_cstr(ops, path_ptr, &mut buf) {
-        Ok(_) => -ENOENT,
-        Err(e) => e,
+    let Ok(bufsize) = usize::try_from(bufsize_raw) else {
+        return -EINVAL;
+    };
+    if bufsize == 0 {
+        return -EINVAL;
+    }
+    let mut pbuf = [0u8; MAX_PATH_LEN];
+    let plen = match copy_user_cstr(ops, path_ptr, &mut pbuf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => return -ENOENT,
+        Err(e) => return e,
+    };
+    let Ok(path) = core::str::from_utf8(&pbuf[..plen]) else {
+        return -EINVAL;
+    };
+    if !path.starts_with('/') && (dirfd_raw as i32) != AT_FDCWD {
+        return -EBADF;
+    }
+    let mut target = [0u8; MAX_PATH_LEN];
+    match ops.read_link(path, &mut target) {
+        Ok(n) => {
+            let copy_len = n.min(bufsize);
+            if let Err(e) = ops.copy_to_user(buf_ptr, &target[..copy_len]) {
+                return to_neg_errno(e);
+            }
+            copy_len as i64
+        }
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_prctl(ops: &dyn SyscallHost, option: u64, arg2: u64) -> i64 {
+    const PR_SET_NAME: u64 = 15;
+    const PR_GET_NAME: u64 = 16;
+    match option {
+        PR_SET_NAME => {
+            let mut name_buf = [0u8; 16];
+            let _ = copy_user_cstr(ops, arg2, &mut name_buf);
+            0
+        }
+        PR_GET_NAME => {
+            if arg2 == 0 {
+                return -EFAULT;
+            }
+            let name = b"roket-thread\0\0\0\0";
+            match ops.copy_to_user(arg2, name) {
+                Ok(()) => 0,
+                Err(e) => to_neg_errno(e),
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn sys_sched_getaffinity(ops: &dyn SyscallHost, pid_raw: u64, size_raw: u64, mask_ptr: u64) -> i64 {
+    let pid = pid_raw as i64;
+    if pid < 0 || size_raw < 8 {
+        return -EINVAL;
+    }
+    if mask_ptr == 0 {
+        return -EFAULT;
+    }
+    let mut mask = [0u8; 8];
+    mask[0] = 1; // CPU 0 online
+    match ops.copy_to_user(mask_ptr, &mask) {
+        Ok(()) => 8,
+        Err(e) => to_neg_errno(e),
     }
 }
 
@@ -2495,8 +2577,19 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_WRITEV => sys_writev(ops, args[0], args[1], args[2]),
         SYS_ACCESS => sys_faccessat(ops, AT_FDCWD as i64 as u64, args[0], args[1]),
         SYS_PIPE => sys_pipe2(ops, args[0], 0),
+        SYS_SCHED_YIELD => {
+            ops.sleep_ns(0);
+            0
+        }
         SYS_MREMAP => sys_mremap(ops, args[0], args[1], args[2], args[3], args[4]),
         SYS_MSYNC => sys_msync(ops, args[0], args[1], args[2]),
+        SYS_MADVISE => {
+            if (args[0] & ((PAGE_SIZE - 1) as u64)) != 0 {
+                -EINVAL
+            } else {
+                0
+            }
+        }
         SYS_DUP => sys_dup(ops, args[0]),
         SYS_DUP2 => sys_dup2(ops, args[0], args[1]),
         SYS_NANOSLEEP => sys_nanosleep(ops, args[0], args[1]),
@@ -2538,7 +2631,10 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_GETTIMEOFDAY => sys_gettimeofday(ops, args[0], args[1]),
         SYS_GETRLIMIT => sys_prlimit64(ops, args[0], args[1]),
         SYS_SYSINFO => sys_sysinfo(ops, args[0]),
+        SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
         SYS_SIGALTSTACK => sys_sigaltstack(ops, args[0], args[1]),
+        SYS_SCHED_SETSCHEDULER => 0,
+        SYS_PRCTL => sys_prctl(ops, args[0], args[1]),
         SYS_ARCH_PRCTL => sys_arch_prctl(ops, args[0], args[1]),
         SYS_GETTID => ops.current_tid() as i64,
         SYS_SET_TID_ADDRESS => {
@@ -2546,6 +2642,8 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
             ops.current_tid() as i64
         }
         SYS_FUTEX => sys_futex(ops, args[0], args[1], args[2], args[3]),
+        SYS_SCHED_SETAFFINITY => 0,
+        SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(ops, args[0], args[1], args[2]),
         SYS_GETDENTS64 => sys_getdents64(ops, args[0], args[1], args[2]),
         SYS_CLOCK_GETTIME => sys_clock_gettime(ops, args[0], args[1]),
         SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(ops, args[0], args[1], args[2], args[3]),
@@ -2554,6 +2652,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_NEWFSTATAT => sys_newfstatat(ops, args[0], args[1], args[2], args[3]),
         SYS_UNLINKAT => sys_unlinkat(ops, args[0], args[1], args[2]),
         SYS_RENAMEAT => sys_renameat2(ops, args[0], args[1], args[2], args[3], 0),
+        SYS_READLINKAT => sys_readlinkat(ops, args[0], args[1], args[2], args[3]),
         SYS_FACCESSAT => sys_faccessat(ops, args[0], args[1], args[2]),
         SYS_PPOLL => sys_ppoll(ops, args[0], args[1], args[2]),
         SYS_SET_ROBUST_LIST => sys_set_robust_list(args[1]),

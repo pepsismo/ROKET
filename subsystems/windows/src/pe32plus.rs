@@ -3,7 +3,7 @@ use core::ptr;
 
 use crate::{BinaryImage, BinarySegment, HostError, ImageMemory};
 
-pub const MAX_SECTIONS: usize = 16;
+pub const MAX_SECTIONS: usize = 32;
 
 const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D; // "MZ"
 const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550; // "PE\0\0"
@@ -22,6 +22,7 @@ const IMAGE_ORDINAL_FLAG64: u64 = 1u64 << 63;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
 
 const USER_MAX_ADDR: u64 = 0x0000_7FFF_FFFF_FFFF;
 
@@ -274,6 +275,13 @@ pub fn parse_pe32plus<'a>(
         if memsz == 0 {
             continue;
         }
+        // Skip DWARF/PDB `.debug_*` discardable sections while keeping `.reloc` so
+        // `apply_base_relocations` can read relocation blocks from mapped memory.
+        if (sec.characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0
+            && (reloc_dd.virtual_address == 0 || sec.virtual_address != reloc_dd.virtual_address)
+        {
+            continue;
+        }
 
         let writable = (sec.characteristics & IMAGE_SCN_MEM_WRITE) != 0;
         let executable = (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
@@ -369,8 +377,18 @@ const WS2_EXPORTS: [(&str, u32, u64); 10] = [
 /// launches newly created Win64 threads (`R12 = lpStartAddress, R13 = lpParameter`).
 pub const NTDLL_THREAD_START_OFFSET: u64 = 0x720;
 
+/// `advapi32.dll` Registry exports: `(name, SSN, stub offset)`.
+const ADVAPI32_EXPORTS: [(&str, u32, u64); 6] = [
+    ("RegCreateKeyExA", 0x1050, 0x760),
+    ("RegOpenKeyExA", 0x1051, 0x770),
+    ("RegSetValueExA", 0x1052, 0x780),
+    ("RegQueryValueExA", 0x1053, 0x790),
+    ("RegDeleteValueA", 0x1054, 0x7A0),
+    ("RegCloseKey", 0x1055, 0x7B0),
+];
+
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 31] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 36] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
@@ -402,9 +420,14 @@ const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 31] = [
     ("MapViewOfFile", 0x104C, 0x710),
     ("FlushViewOfFile", 0x104D, 0x740),
     ("UnmapViewOfFile", 0x104E, 0x750),
+    ("VirtualProtect", 0x1056, 0x7C0),
+    ("VirtualQuery", 0x1057, 0x7D0),
+    ("GetModuleHandleA", 0x1058, 0x7E0),
+    ("LoadLibraryA", 0x1059, 0x7F0),
+    ("GetProcAddress", 0x105A, 0x800),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 41] = [
+const KERNEL32_EXPORTS: [(&str, u64); 56] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -446,6 +469,21 @@ const KERNEL32_EXPORTS: [(&str, u64); 41] = [
     ("MapViewOfFile", 0x710),
     ("FlushViewOfFile", 0x740),
     ("UnmapViewOfFile", 0x750),
+    ("VirtualProtect", 0x7C0),
+    ("VirtualQuery", 0x7D0),
+    ("GetModuleHandleA", 0x7E0),
+    ("LoadLibraryA", 0x7F0),
+    ("GetProcAddress", 0x800),
+    ("InitializeCriticalSection", 0x810),
+    ("DeleteCriticalSection", 0x820),
+    ("EnterCriticalSection", 0x830),
+    ("LeaveCriticalSection", 0x860),
+    ("TlsAlloc", 0x870),
+    ("TlsGetValue", 0x898),
+    ("TlsSetValue", 0x8B0),
+    ("TlsFree", 0x8D0),
+    ("FreeLibrary", 0x8D8),
+    ("SetUnhandledExceptionFilter", 0x8E0),
 ];
 
 const USER32_EXPORTS: [(&str, u64); 3] = [
@@ -468,6 +506,7 @@ pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
     for &(_name, ssn, offset) in NTDLL_EXPORTS
         .iter()
         .chain(WS2_EXPORTS.iter())
+        .chain(ADVAPI32_EXPORTS.iter())
         .chain(KERNEL32_SYSCALL_EXPORTS.iter())
     {
         let off = offset as usize;
@@ -681,7 +720,116 @@ pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
     let tstart = NTDLL_THREAD_START_OFFSET as usize;
     page[tstart..tstart + rtl_user_thread_start.len()].copy_from_slice(&rtl_user_thread_start);
 
+    // kernel32!InitializeCriticalSection @ 0x810 & DeleteCriticalSection @ 0x820
+    #[rustfmt::skip]
+    let cs_init: [u8; 16] = [
+        0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00,       // mov qword ptr [rcx], 0
+        0x48, 0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, // mov qword ptr [rcx+8], 0
+        0xC3,                                           // ret
+    ];
+    page[0x810..0x810 + cs_init.len()].copy_from_slice(&cs_init);
+    page[0x820..0x820 + cs_init.len()].copy_from_slice(&cs_init);
+
+    // kernel32!EnterCriticalSection @ 0x830 (re-entrant spinlock keyed by TEB TID gs:[0x48])
+    #[rustfmt::skip]
+    let cs_enter: [u8; 36] = [
+        0x65, 0x8B, 0x14, 0x25, 0x48, 0x00, 0x00, 0x00, // mov edx, gs:[0x48]
+        0x39, 0x11,                                     // cmp [rcx], edx
+        0x74, 0x14,                                     // je .Lrec (+20 -> 0x20)
+        0x31, 0xC0,                                     // .Lspin: xor eax, eax
+        0xF0, 0x0F, 0xB1, 0x11,                         // lock cmpxchg [rcx], edx
+        0x74, 0x04,                                     // je .Lgot (+4 -> 0x18)
+        0xF3, 0x90,                                     // pause
+        0xEB, 0xF4,                                     // jmp .Lspin (-12 -> 0x0C)
+        0xC7, 0x41, 0x08, 0x01, 0x00, 0x00, 0x00,       // .Lgot: mov dword ptr [rcx+8], 1
+        0xC3,                                           // ret
+        0xFF, 0x41, 0x08,                               // .Lrec: inc dword ptr [rcx+8]
+        0xC3,                                           // ret
+    ];
+    page[0x830..0x830 + cs_enter.len()].copy_from_slice(&cs_enter);
+
+    // kernel32!LeaveCriticalSection @ 0x860
+    #[rustfmt::skip]
+    let cs_leave: [u8; 12] = [
+        0xFF, 0x49, 0x08,                   // dec dword ptr [rcx+8]
+        0x75, 0x06,                         // jnz +6
+        0xC7, 0x01, 0x00, 0x00, 0x00, 0x00, // mov dword ptr [rcx], 0
+        0xC3,                               // ret
+    ];
+    page[0x860..0x860 + cs_leave.len()].copy_from_slice(&cs_leave);
+
+    // kernel32!TlsAlloc @ 0x870 (atomic slot allocator 0..63 in [peb+0x1F0])
+    #[rustfmt::skip]
+    let tls_alloc: [u8; 33] = [
+        0x65, 0x48, 0x8B, 0x14, 0x25, 0x60, 0x00, 0x00, 0x00, // mov rdx, gs:[0x60] (PEB)
+        0xB8, 0x01, 0x00, 0x00, 0x00,                         // mov eax, 1
+        0xF0, 0x0F, 0xC1, 0x82, 0xF0, 0x01, 0x00, 0x00,       // lock xadd [rdx+0x1F0], eax
+        0x83, 0xF8, 0x40,                                     // cmp eax, 64
+        0x72, 0x05,                                           // jb +5
+        0xB8, 0xFF, 0xFF, 0xFF, 0xFF,                         // mov eax, 0xFFFFFFFF
+        0xC3,                                                 // ret
+    ];
+    page[0x870..0x870 + tls_alloc.len()].copy_from_slice(&tls_alloc);
+
+    // kernel32!TlsGetValue(DWORD idx) @ 0x898 -> gs:[0x200 + rcx*8]
+    #[rustfmt::skip]
+    let tls_get: [u8; 18] = [
+        0x83, 0xF9, 0x40,                                     // cmp ecx, 64
+        0x73, 0x0A,                                           // jae +10
+        0x65, 0x48, 0x8B, 0x04, 0xCD, 0x00, 0x02, 0x00, 0x00, // mov rax, gs:[rcx*8+0x200]
+        0xC3,                                                 // ret
+        0x31, 0xC0,                                           // xor eax, eax
+        0xC3,                                                 // ret
+    ];
+    page[0x898..0x898 + tls_get.len()].copy_from_slice(&tls_get);
+
+    // kernel32!TlsSetValue(DWORD idx, LPVOID val) @ 0x8B0 -> gs:[0x200 + rcx*8] = rdx
+    #[rustfmt::skip]
+    let tls_set: [u8; 23] = [
+        0x83, 0xF9, 0x40,                                     // cmp ecx, 64
+        0x73, 0x0F,                                           // jae +15
+        0x65, 0x48, 0x89, 0x14, 0xCD, 0x00, 0x02, 0x00, 0x00, // mov gs:[rcx*8+0x200], rdx
+        0xB8, 0x01, 0x00, 0x00, 0x00,                         // mov eax, 1
+        0xC3,                                                 // ret
+        0x31, 0xC0,                                           // xor eax, eax
+        0xC3,                                                 // ret
+    ];
+    page[0x8B0..0x8B0 + tls_set.len()].copy_from_slice(&tls_set);
+
+    // kernel32!TlsFree @ 0x8D0 & FreeLibrary @ 0x8D8 -> mov eax, 1; ret
+    let ret_true: [u8; 6] = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
+    page[0x8D0..0x8D6].copy_from_slice(&ret_true);
+    page[0x8D8..0x8DE].copy_from_slice(&ret_true);
+
+    // kernel32!SetUnhandledExceptionFilter @ 0x8E0 -> xor eax, eax; ret
+    let ret_zero: [u8; 3] = [0x31, 0xC0, 0xC3];
+    page[0x8E0..0x8E3].copy_from_slice(&ret_zero);
+
     Ok(())
+}
+
+/// Resolves a built-in system DLL export name against the stub page at `stub_page_vaddr`
+/// (used by `kernel32!GetProcAddress`).
+pub fn lookup_builtin_export(fn_name: &str, stub_page_vaddr: u64) -> Option<u64> {
+    for &(name, off) in KERNEL32_EXPORTS
+        .iter()
+        .chain(USER32_EXPORTS.iter())
+        .chain(GDI32_EXPORTS.iter())
+    {
+        if name == fn_name {
+            return Some(stub_page_vaddr + off);
+        }
+    }
+    for &(name, _ssn, off) in NTDLL_EXPORTS
+        .iter()
+        .chain(ADVAPI32_EXPORTS.iter())
+        .chain(WS2_EXPORTS.iter())
+    {
+        if name == fn_name {
+            return Some(stub_page_vaddr + off);
+        }
+    }
+    None
 }
 
 pub fn apply_base_relocations(
@@ -882,15 +1030,25 @@ where
         let dll_len = read_c_string(mem, parsed.image_base + u64::from(name_rva), &mut dll_buf)?;
         let dll_name = core::str::from_utf8(&dll_buf[..dll_len]).map_err(|_| HostError::InvalidArgument)?;
         let is_ntdll = dll_name.eq_ignore_ascii_case("ntdll.dll");
-        let is_kernel32 = dll_name.eq_ignore_ascii_case("kernel32.dll");
+        let is_kernel32 = dll_name.eq_ignore_ascii_case("kernel32.dll")
+            || dll_name.eq_ignore_ascii_case("kernelbase.dll");
+        let is_advapi32 = dll_name.eq_ignore_ascii_case("advapi32.dll");
         let is_user32 = dll_name.eq_ignore_ascii_case("user32.dll");
         let is_gdi32 = dll_name.eq_ignore_ascii_case("gdi32.dll");
         let is_ws2 = dll_name.eq_ignore_ascii_case("ws2_32.dll");
-        let ext_dll = if !is_ntdll && !is_kernel32 && !is_user32 && !is_gdi32 && !is_ws2 {
-            Some(load_external_dll(dll_name, mem)?)
+        let effective_ext_name = if dll_name.eq_ignore_ascii_case("ucrtbase.dll")
+            || (dll_name.len() >= 15 && dll_name[..15].eq_ignore_ascii_case("api-ms-win-crt-"))
+        {
+            "msvcrt.dll"
         } else {
-            None
+            dll_name
         };
+        let ext_dll =
+            if !is_ntdll && !is_kernel32 && !is_advapi32 && !is_user32 && !is_gdi32 && !is_ws2 {
+                Some(load_external_dll(effective_ext_name, mem)?)
+            } else {
+                None
+            };
 
         let lookup_rva = if orig_first_thunk != 0 {
             orig_first_thunk
@@ -953,6 +1111,13 @@ where
                 }
             } else if is_kernel32 {
                 for &(export_name, stub_off) in &KERNEL32_EXPORTS {
+                    if export_name == fn_name {
+                        matched_stub = Some(stub_page_vaddr + stub_off);
+                        break;
+                    }
+                }
+            } else if is_advapi32 {
+                for &(export_name, _ssn, stub_off) in &ADVAPI32_EXPORTS {
                     if export_name == fn_name {
                         matched_stub = Some(stub_page_vaddr + stub_off);
                         break;

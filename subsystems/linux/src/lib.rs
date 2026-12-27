@@ -166,6 +166,7 @@ pub trait SyscallHost {
     fn truncate_handle(&self, handle: u32, new_len: u64) -> Result<(), HostError>;
     fn get_cwd(&self, buf: &mut [u8]) -> Result<usize, HostError>;
     fn set_cwd(&self, path: &str) -> Result<(), HostError>;
+    fn read_link(&self, path: &str, buf: &mut [u8]) -> Result<usize, HostError>;
     fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, HostError>;
     fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, HostError>;
     fn pread_handle(&self, handle: u32, offset: u64, buf: &mut [u8]) -> Result<usize, HostError>;

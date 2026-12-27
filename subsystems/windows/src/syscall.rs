@@ -60,6 +60,19 @@ const SSN_K32_MAP_VIEW_OF_FILE: u64 = 0x104C;
 const SSN_K32_FLUSH_VIEW_OF_FILE: u64 = 0x104D;
 const SSN_K32_UNMAP_VIEW_OF_FILE: u64 = 0x104E;
 
+// Advapi32 Registry + Kernel32 CRT runtime services (see docs/specs/procfs-msvcrt-and-registry.md).
+const SSN_ADV_REG_CREATE_KEY_EX_A: u64 = 0x1050;
+const SSN_ADV_REG_OPEN_KEY_EX_A: u64 = 0x1051;
+const SSN_ADV_REG_SET_VALUE_EX_A: u64 = 0x1052;
+const SSN_ADV_REG_QUERY_VALUE_EX_A: u64 = 0x1053;
+const SSN_ADV_REG_DELETE_VALUE_A: u64 = 0x1054;
+const SSN_ADV_REG_CLOSE_KEY: u64 = 0x1055;
+const SSN_K32_VIRTUAL_PROTECT: u64 = 0x1056;
+const SSN_K32_VIRTUAL_QUERY: u64 = 0x1057;
+const SSN_K32_GET_MODULE_HANDLE_A: u64 = 0x1058;
+const SSN_K32_LOAD_LIBRARY_A: u64 = 0x1059;
+const SSN_K32_GET_PROC_ADDRESS: u64 = 0x105A;
+
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
@@ -108,6 +121,25 @@ struct ProcessInformation64 {
     dw_process_id: u32,
     dw_thread_id: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemoryBasicInformation64 {
+    base_address: u64,
+    allocation_base: u64,
+    allocation_protect: u32,
+    partition_id: u16,
+    _pad0: u16,
+    region_size: u64,
+    state: u32,
+    protect: u32,
+    region_type: u32,
+    _pad1: u32,
+}
+
+const _: () = assert!(size_of::<MemoryBasicInformation64>() == 48);
+const _: () = assert!(offset_of!(MemoryBasicInformation64, region_size) == 0x18);
+const _: () = assert!(offset_of!(MemoryBasicInformation64, protect) == 0x24);
 
 const _: () = assert!(size_of::<Win32FindDataA>() == 320);
 const _: () = assert!(offset_of!(Win32FindDataA, n_file_size_low) == 32);
@@ -1675,6 +1707,418 @@ fn k32_unmap_view_of_file(ops: &dyn SyscallHost, base_addr: u64) -> u64 {
     }
 }
 
+fn adv_reg_create_key_ex_a(
+    ops: &dyn SyscallHost,
+    hkey: u64,
+    subkey_ptr: u64,
+    user_rsp: u64,
+) -> u64 {
+    use crate::registry::{
+        ERROR_INVALID_PARAMETER as REG_EINVAL, ERROR_SUCCESS, REG_CREATED_NEW_KEY,
+        REG_OPENED_EXISTING_KEY,
+    };
+    let Ok(phk_result) = read_user_u64(ops, user_rsp.wrapping_add(0x40)) else {
+        return u64::from(REG_EINVAL);
+    };
+    let Ok(disp_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x48)) else {
+        return u64::from(REG_EINVAL);
+    };
+    if phk_result == 0 {
+        return u64::from(REG_EINVAL);
+    }
+    let mut sub_buf = [0u8; 256];
+    let subkey = if subkey_ptr != 0 {
+        let Some(slen) = read_user_cstr_256(ops, subkey_ptr, &mut sub_buf) else {
+            return u64::from(REG_EINVAL);
+        };
+        let Ok(s) = core::str::from_utf8(&sub_buf[..slen]) else {
+            return u64::from(REG_EINVAL);
+        };
+        s
+    } else {
+        ""
+    };
+    match ops.reg_create_or_open_key(hkey, subkey, true) {
+        Ok((new_hkey, created)) => {
+            if ops.copy_to_user(phk_result, &new_hkey.to_le_bytes()).is_err() {
+                let _ = ops.reg_close_key(new_hkey);
+                return u64::from(REG_EINVAL);
+            }
+            if disp_ptr != 0 {
+                let disp = if created {
+                    REG_CREATED_NEW_KEY
+                } else {
+                    REG_OPENED_EXISTING_KEY
+                };
+                let _ = ops.copy_to_user(disp_ptr, &disp.to_le_bytes());
+            }
+            u64::from(ERROR_SUCCESS)
+        }
+        Err(status) => u64::from(status),
+    }
+}
+
+fn adv_reg_open_key_ex_a(
+    ops: &dyn SyscallHost,
+    hkey: u64,
+    subkey_ptr: u64,
+    user_rsp: u64,
+) -> u64 {
+    use crate::registry::{ERROR_INVALID_PARAMETER as REG_EINVAL, ERROR_SUCCESS};
+    let Ok(phk_result) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        return u64::from(REG_EINVAL);
+    };
+    if phk_result == 0 {
+        return u64::from(REG_EINVAL);
+    }
+    let mut sub_buf = [0u8; 256];
+    let subkey = if subkey_ptr != 0 {
+        let Some(slen) = read_user_cstr_256(ops, subkey_ptr, &mut sub_buf) else {
+            return u64::from(REG_EINVAL);
+        };
+        let Ok(s) = core::str::from_utf8(&sub_buf[..slen]) else {
+            return u64::from(REG_EINVAL);
+        };
+        s
+    } else {
+        ""
+    };
+    match ops.reg_create_or_open_key(hkey, subkey, false) {
+        Ok((new_hkey, _)) => {
+            if ops.copy_to_user(phk_result, &new_hkey.to_le_bytes()).is_err() {
+                let _ = ops.reg_close_key(new_hkey);
+                return u64::from(REG_EINVAL);
+            }
+            u64::from(ERROR_SUCCESS)
+        }
+        Err(status) => u64::from(status),
+    }
+}
+
+fn adv_reg_set_value_ex_a(
+    ops: &dyn SyscallHost,
+    hkey: u64,
+    val_name_ptr: u64,
+    val_type_raw: u64,
+    user_rsp: u64,
+) -> u64 {
+    use crate::registry::{ERROR_INVALID_PARAMETER as REG_EINVAL, ERROR_SUCCESS};
+    let Ok(data_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        return u64::from(REG_EINVAL);
+    };
+    let Ok(cb_data_u64) = read_user_u64(ops, user_rsp.wrapping_add(0x30)) else {
+        return u64::from(REG_EINVAL);
+    };
+    let cb_data = cb_data_u64 as u32 as usize;
+    if cb_data > 512 || (cb_data > 0 && data_ptr == 0) {
+        return u64::from(REG_EINVAL);
+    }
+    let mut name_buf = [0u8; 256];
+    let val_name = if val_name_ptr != 0 {
+        let Some(nlen) = read_user_cstr_256(ops, val_name_ptr, &mut name_buf) else {
+            return u64::from(REG_EINVAL);
+        };
+        let Ok(s) = core::str::from_utf8(&name_buf[..nlen]) else {
+            return u64::from(REG_EINVAL);
+        };
+        s
+    } else {
+        ""
+    };
+    let mut data_buf = [0u8; 512];
+    if cb_data > 0 && ops.copy_from_user(&mut data_buf[..cb_data], data_ptr).is_err() {
+        return u64::from(REG_EINVAL);
+    }
+    match ops.reg_set_value(hkey, None, val_name, val_type_raw as u32, &data_buf[..cb_data]) {
+        Ok(()) => u64::from(ERROR_SUCCESS),
+        Err(status) => u64::from(status),
+    }
+}
+
+fn adv_reg_query_value_ex_a(
+    ops: &dyn SyscallHost,
+    hkey: u64,
+    val_name_ptr: u64,
+    type_ptr: u64,
+    user_rsp: u64,
+) -> u64 {
+    use crate::registry::{
+        ERROR_INVALID_PARAMETER as REG_EINVAL, ERROR_MORE_DATA, ERROR_SUCCESS,
+    };
+    let Ok(data_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        return u64::from(REG_EINVAL);
+    };
+    let Ok(cb_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x30)) else {
+        return u64::from(REG_EINVAL);
+    };
+    if data_ptr != 0 && cb_ptr == 0 {
+        return u64::from(REG_EINVAL);
+    }
+    let mut name_buf = [0u8; 256];
+    let val_name = if val_name_ptr != 0 {
+        let Some(nlen) = read_user_cstr_256(ops, val_name_ptr, &mut name_buf) else {
+            return u64::from(REG_EINVAL);
+        };
+        let Ok(s) = core::str::from_utf8(&name_buf[..nlen]) else {
+            return u64::from(REG_EINVAL);
+        };
+        s
+    } else {
+        ""
+    };
+
+    let mut caller_cap = 0usize;
+    if cb_ptr != 0 {
+        let mut raw_cb = [0u8; 4];
+        if ops.copy_from_user(&mut raw_cb, cb_ptr).is_err() {
+            return u64::from(REG_EINVAL);
+        }
+        caller_cap = u32::from_le_bytes(raw_cb) as usize;
+    }
+
+    let mut val_buf = [0u8; 512];
+    let (vtype, vlen) = match ops.reg_query_value(hkey, None, val_name, Some(&mut val_buf)) {
+        Ok(pair) => pair,
+        Err(status) => return u64::from(status),
+    };
+
+    if type_ptr != 0 && ops.copy_to_user(type_ptr, &vtype.to_le_bytes()).is_err() {
+        return u64::from(REG_EINVAL);
+    }
+    if cb_ptr != 0 && ops.copy_to_user(cb_ptr, &(vlen as u32).to_le_bytes()).is_err() {
+        return u64::from(REG_EINVAL);
+    }
+    if data_ptr == 0 {
+        return u64::from(ERROR_SUCCESS);
+    }
+    if caller_cap < vlen {
+        return u64::from(ERROR_MORE_DATA);
+    }
+    if vlen > 0 && ops.copy_to_user(data_ptr, &val_buf[..vlen]).is_err() {
+        return u64::from(REG_EINVAL);
+    }
+    u64::from(ERROR_SUCCESS)
+}
+
+fn adv_reg_delete_value_a(ops: &dyn SyscallHost, hkey: u64, val_name_ptr: u64) -> u64 {
+    use crate::registry::{ERROR_INVALID_PARAMETER as REG_EINVAL, ERROR_SUCCESS};
+    let mut name_buf = [0u8; 256];
+    let val_name = if val_name_ptr != 0 {
+        let Some(nlen) = read_user_cstr_256(ops, val_name_ptr, &mut name_buf) else {
+            return u64::from(REG_EINVAL);
+        };
+        let Ok(s) = core::str::from_utf8(&name_buf[..nlen]) else {
+            return u64::from(REG_EINVAL);
+        };
+        s
+    } else {
+        ""
+    };
+    match ops.reg_delete_value(hkey, None, val_name) {
+        Ok(()) => u64::from(ERROR_SUCCESS),
+        Err(status) => u64::from(status),
+    }
+}
+
+fn adv_reg_close_key(ops: &dyn SyscallHost, hkey: u64) -> u64 {
+    match ops.reg_close_key(hkey) {
+        Ok(()) => u64::from(crate::registry::ERROR_SUCCESS),
+        Err(status) => u64::from(status),
+    }
+}
+
+fn k32_virtual_protect(
+    ops: &dyn SyscallHost,
+    addr: u64,
+    size_raw: u64,
+    new_prot_raw: u64,
+    old_prot_ptr: u64,
+) -> u64 {
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_EXECUTE: u32 = 0x10;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+    if old_prot_ptr == 0 || size_raw == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let page_base = addr & !0xFFF;
+    let end = match addr.checked_add(size_raw) {
+        Some(e) => (e + 0xFFF) & !0xFFF,
+        None => {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    };
+    let Ok(aligned_len) = usize::try_from(end.saturating_sub(page_base)) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+
+    let prot = (new_prot_raw as u32) & 0xFF;
+    let perms = match prot {
+        PAGE_NOACCESS => MapPerms {
+            read: false,
+            write: false,
+            exec: false,
+        },
+        PAGE_READONLY => MapPerms {
+            read: true,
+            write: false,
+            exec: false,
+        },
+        PAGE_READWRITE | PAGE_WRITECOPY => MapPerms {
+            read: true,
+            write: true,
+            exec: false,
+        },
+        PAGE_EXECUTE | PAGE_EXECUTE_READ => MapPerms {
+            read: true,
+            write: false,
+            exec: true,
+        },
+        // Keep W^X discipline: map RWX request to RW for data reloc fixups.
+        PAGE_EXECUTE_READWRITE => MapPerms {
+            read: true,
+            write: true,
+            exec: false,
+        },
+        _ => {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    };
+
+    let old_prot = match ops.query_memory(page_base) {
+        Some((_, _, p)) if p.exec => PAGE_EXECUTE_READ,
+        Some((_, _, p)) if p.write => PAGE_READWRITE,
+        Some((_, _, p)) if p.read => PAGE_READONLY,
+        _ => PAGE_READWRITE,
+    };
+
+    if ops.protect_memory(page_base, aligned_len, perms).is_err() {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if ops
+        .copy_to_user(old_prot_ptr, &old_prot.to_le_bytes())
+        .is_err()
+    {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn k32_virtual_query(ops: &dyn SyscallHost, addr: u64, buf_ptr: u64, len_raw: u64) -> u64 {
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_FREE: u32 = 0x10000;
+    const MEM_PRIVATE: u32 = 0x20000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+
+    if buf_ptr == 0 || (len_raw as usize) < size_of::<MemoryBasicInformation64>() {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let page_addr = addr & !0xFFF;
+    let mbi = match ops.query_memory(page_addr) {
+        Some((base, region_size, perms)) => {
+            let prot = if perms.exec {
+                PAGE_EXECUTE_READ
+            } else if perms.write {
+                PAGE_READWRITE
+            } else if perms.read {
+                PAGE_READONLY
+            } else {
+                PAGE_NOACCESS
+            };
+            MemoryBasicInformation64 {
+                base_address: base,
+                allocation_base: base,
+                allocation_protect: prot,
+                partition_id: 0,
+                _pad0: 0,
+                region_size: region_size as u64,
+                state: MEM_COMMIT,
+                protect: prot,
+                region_type: MEM_PRIVATE,
+                _pad1: 0,
+            }
+        }
+        None => MemoryBasicInformation64 {
+            base_address: page_addr,
+            allocation_base: 0,
+            allocation_protect: 0,
+            partition_id: 0,
+            _pad0: 0,
+            region_size: 4096,
+            state: MEM_FREE,
+            protect: PAGE_NOACCESS,
+            region_type: 0,
+            _pad1: 0,
+        },
+    };
+    // SAFETY: `MemoryBasicInformation64` is `#[repr(C)]` (48 bytes) with all fields initialized.
+    let raw = unsafe {
+        core::slice::from_raw_parts(
+            (&mbi as *const MemoryBasicInformation64) as *const u8,
+            size_of::<MemoryBasicInformation64>(),
+        )
+    };
+    if ops.copy_to_user(buf_ptr, raw).is_err() {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    size_of::<MemoryBasicInformation64>() as u64
+}
+
+fn k32_get_module_handle_a(ops: &dyn SyscallHost, name_ptr: u64) -> u64 {
+    const STUB_BASE: u64 = 0x0000_7FFF_D000_0000;
+    if name_ptr == 0 {
+        return read_user_u64(ops, PEB_USER_VADDR + 0x10).unwrap_or(0x0000_0002_0000_0000);
+    }
+    let mut nbuf = [0u8; 256];
+    let Some(nlen) = read_user_cstr_256(ops, name_ptr, &mut nbuf) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(name) = core::str::from_utf8(&nbuf[..nlen]) else {
+        return 0;
+    };
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    if base.eq_ignore_ascii_case("kernel32.dll")
+        || base.eq_ignore_ascii_case("kernel32")
+        || base.eq_ignore_ascii_case("kernelbase.dll")
+        || base.eq_ignore_ascii_case("ntdll.dll")
+        || base.eq_ignore_ascii_case("ntdll")
+        || base.eq_ignore_ascii_case("advapi32.dll")
+        || base.eq_ignore_ascii_case("user32.dll")
+        || base.eq_ignore_ascii_case("gdi32.dll")
+        || base.eq_ignore_ascii_case("ws2_32.dll")
+    {
+        return STUB_BASE;
+    }
+    set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
+    0
+}
+
+fn k32_get_proc_address(ops: &dyn SyscallHost, _hmod: u64, proc_name_ptr: u64) -> u64 {
+    const STUB_BASE: u64 = 0x0000_7FFF_D000_0000;
+    if proc_name_ptr < 0x10000 {
+        return 0;
+    }
+    let mut nbuf = [0u8; 256];
+    let Some(nlen) = read_user_cstr_256(ops, proc_name_ptr, &mut nbuf) else {
+        return 0;
+    };
+    let Ok(fn_name) = core::str::from_utf8(&nbuf[..nlen]) else {
+        return 0;
+    };
+    crate::lookup_builtin_export(fn_name, STUB_BASE).unwrap_or(0)
+}
+
 fn k32_create_process_a(
     ops: &dyn SyscallHost,
     app_ptr: u64,
@@ -1987,6 +2431,16 @@ pub fn dispatch64(
         SSN_K32_MAP_VIEW_OF_FILE => k32_map_view_of_file(ops, r10, rdx, r8, r9, user_rsp),
         SSN_K32_FLUSH_VIEW_OF_FILE => k32_flush_view_of_file(ops, r10, rdx),
         SSN_K32_UNMAP_VIEW_OF_FILE => k32_unmap_view_of_file(ops, r10),
+        SSN_ADV_REG_CREATE_KEY_EX_A => adv_reg_create_key_ex_a(ops, r10, rdx, user_rsp),
+        SSN_ADV_REG_OPEN_KEY_EX_A => adv_reg_open_key_ex_a(ops, r10, rdx, user_rsp),
+        SSN_ADV_REG_SET_VALUE_EX_A => adv_reg_set_value_ex_a(ops, r10, rdx, r9, user_rsp),
+        SSN_ADV_REG_QUERY_VALUE_EX_A => adv_reg_query_value_ex_a(ops, r10, rdx, r9, user_rsp),
+        SSN_ADV_REG_DELETE_VALUE_A => adv_reg_delete_value_a(ops, r10, rdx),
+        SSN_ADV_REG_CLOSE_KEY => adv_reg_close_key(ops, r10),
+        SSN_K32_VIRTUAL_PROTECT => k32_virtual_protect(ops, r10, rdx, r8, r9),
+        SSN_K32_VIRTUAL_QUERY => k32_virtual_query(ops, r10, rdx, r8),
+        SSN_K32_GET_MODULE_HANDLE_A | SSN_K32_LOAD_LIBRARY_A => k32_get_module_handle_a(ops, r10),
+        SSN_K32_GET_PROC_ADDRESS => k32_get_proc_address(ops, r10, rdx),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }
