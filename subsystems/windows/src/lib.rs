@@ -140,6 +140,23 @@ pub trait SyscallHost {
         param: u64,
     ) -> Result<(u64, u32), HostError>;
     fn wait_handle(&self, handle: u32, timeout_ns: Option<u64>) -> Result<(), HostError>;
+    fn create_section(
+        &self,
+        file_handle: Option<u32>,
+        max_size: usize,
+        writable: bool,
+        name: Option<&str>,
+    ) -> Result<(u32, bool), HostError>;
+    fn map_section_view(
+        &self,
+        section_handle: u32,
+        offset: u64,
+        len: usize,
+        perms: MapPerms,
+        copy_on_write: bool,
+    ) -> Result<u64, HostError>;
+    fn flush_view(&self, addr: u64, len: usize) -> Result<(), HostError>;
+    fn unmap_view(&self, base_addr: u64) -> Result<(), HostError>;
     fn reserve_memory(&self, hint: Option<u64>, len: usize, perms: MapPerms) -> Result<u64, HostError>;
     fn commit_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
     fn free_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;

@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::arch::x86_64::idt;
 use crate::error::KernelError;
 use crate::mm::{self, VirtAddr, paging, uaccess};
-use crate::object::EventObject;
+use crate::object::{EventObject, SectionObject};
 use crate::sync::spinlock::SpinLock;
 use crate::task;
 
@@ -16,9 +16,11 @@ struct AddrWaiter {
 }
 
 const MAX_NAMED_EVENTS: usize = 64;
+const MAX_NAMED_SECTIONS: usize = 64;
 
 static ADDR_WAITERS: SpinLock<Vec<AddrWaiter>> = SpinLock::new(Vec::new());
 static NAMED_EVENTS: SpinLock<Vec<(String, Weak<EventObject>)>> = SpinLock::new(Vec::new());
+static NAMED_SECTIONS: SpinLock<Vec<(String, Weak<SectionObject>)>> = SpinLock::new(Vec::new());
 
 fn resolve_user_phys_key(user_addr: u64, width_bytes: usize) -> Result<u64, KernelError> {
     if (width_bytes != 4 && width_bytes != 8)
@@ -158,4 +160,32 @@ pub fn open_or_create_named_event(
     let ev = Arc::new(EventObject::with_mode(manual_reset, initial));
     table.push((String::from(name), Arc::downgrade(&ev)));
     Ok((ev, false))
+}
+
+/// Opens an existing live named `SectionObject` or constructs and registers a new
+/// one via `create_fn`, returning `(section_arc, already_existed)`. Held via `Weak`
+/// so the named section disappears once all handles and mapped views are released.
+pub fn open_or_create_named_section<F>(
+    name: &str,
+    create_fn: F,
+) -> Result<(Arc<SectionObject>, bool), KernelError>
+where
+    F: FnOnce() -> Result<SectionObject, KernelError>,
+{
+    if name.is_empty() || name.len() > 128 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut table = NAMED_SECTIONS.lock_irqsave();
+    table.retain(|(_, weak)| weak.strong_count() > 0);
+    if let Some((_, weak)) = table.iter().find(|(n, _)| n == name)
+        && let Some(sec) = weak.upgrade()
+    {
+        return Ok((sec, true));
+    }
+    if table.len() >= MAX_NAMED_SECTIONS {
+        return Err(KernelError::OutOfMemory);
+    }
+    let sec = Arc::new(create_fn()?);
+    table.push((String::from(name), Arc::downgrade(&sec)));
+    Ok((sec, false))
 }

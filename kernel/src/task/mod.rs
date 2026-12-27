@@ -1111,6 +1111,7 @@ pub fn exit_current_process(status: i32) -> ! {
         }
     };
     if let Some(proc) = proc_opt {
+        proc.address_space.lock_irqsave().flush_all_shared();
         *proc.objects.lock_irqsave() = ObjectTable::new(0);
     }
     exit_current_thread();
@@ -1158,6 +1159,7 @@ pub fn exit_current_user_thread(status: i32) -> ! {
     };
 
     if let Some(proc) = last_proc {
+        proc.address_space.lock_irqsave().flush_all_shared();
         *proc.objects.lock_irqsave() = ObjectTable::new(0);
     }
     exit_current_thread();

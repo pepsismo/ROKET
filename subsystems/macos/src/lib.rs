@@ -209,6 +209,8 @@ pub trait SyscallHost {
     fn set_cwd(&self, path: &str) -> Result<(), HostError>;
     fn read_handle(&self, handle: u32, buf: &mut [u8]) -> Result<usize, HostError>;
     fn write_handle(&self, handle: u32, data: &[u8]) -> Result<usize, HostError>;
+    fn pread_handle(&self, handle: u32, offset: u64, buf: &mut [u8]) -> Result<usize, HostError>;
+    fn pwrite_handle(&self, handle: u32, offset: u64, data: &[u8]) -> Result<usize, HostError>;
     fn seek_handle(&self, handle: u32, whence: SeekWhence) -> Result<u64, HostError>;
     fn stat_handle(&self, handle: u32) -> Result<HandleStat, HostError>;
     fn dup_handle(&self, old: u32) -> Result<u32, HostError>;
@@ -244,6 +246,18 @@ pub trait SyscallHost {
         perms: MapPerms,
         fixed: bool,
     ) -> Result<u64, HostError>;
+    #[allow(clippy::too_many_arguments)]
+    fn map_file(
+        &self,
+        hint: Option<u64>,
+        len: usize,
+        perms: MapPerms,
+        fixed: bool,
+        handle: u32,
+        offset: u64,
+        shared: bool,
+    ) -> Result<u64, HostError>;
+    fn sync_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
     fn protect_memory(&self, addr: u64, len: usize, perms: MapPerms) -> Result<(), HostError>;
     fn unmap_memory(&self, addr: u64, len: usize) -> Result<(), HostError>;
     fn current_pid(&self) -> u64;

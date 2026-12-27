@@ -55,6 +55,10 @@ const SSN_K32_SET_EVENT: u64 = 0x1047;
 const SSN_K32_RESET_EVENT: u64 = 0x1048;
 const SSN_K32_CREATE_THREAD: u64 = 0x1049;
 const SSN_K32_EXIT_THREAD: u64 = 0x104A;
+const SSN_K32_CREATE_FILE_MAPPING_A: u64 = 0x104B;
+const SSN_K32_MAP_VIEW_OF_FILE: u64 = 0x104C;
+const SSN_K32_FLUSH_VIEW_OF_FILE: u64 = 0x104D;
+const SSN_K32_UNMAP_VIEW_OF_FILE: u64 = 0x104E;
 
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
@@ -64,10 +68,19 @@ const PEB_USER_VADDR: u64 = 0x0000_7FFF_E000_0000;
 const TEB_USER_VADDR: u64 = 0x0000_7FFF_E000_1000;
 const WIN_STD_INPUT_HANDLE: u64 = 0x0001_0000;
 const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
+
+const PAGE_WRITECOPY: u32 = 0x08;
+const SEC_FLAGS_MASK: u32 = 0x1D00_0000; // SEC_IMAGE | SEC_RESERVE | SEC_COMMIT | SEC_NOCACHE
+
+const FILE_MAP_COPY: u32 = 0x0000_0001;
+const FILE_MAP_WRITE: u32 = 0x0000_0002;
+const FILE_MAP_READ: u32 = 0x0000_0004;
 const WAIT_OBJECT_0: u64 = 0;
 const WAIT_TIMEOUT: u64 = 258;
 const WAIT_FAILED: u64 = 0xFFFF_FFFF;
@@ -1496,6 +1509,172 @@ fn k32_create_thread(
     u64::from(kh) << 2
 }
 
+fn k32_create_file_mapping_a(
+    ops: &dyn SyscallHost,
+    hfile_raw: u64,
+    protect_raw: u64,
+    max_size_high_raw: u64,
+    user_rsp: u64,
+) -> u64 {
+    let Ok(max_size_low_u64) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(name_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x30)) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+
+    let protect = (protect_raw as u32) & !SEC_FLAGS_MASK;
+    let writable = match protect {
+        PAGE_READWRITE => true,
+        PAGE_READONLY | PAGE_WRITECOPY => false,
+        _ => {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    };
+
+    let max_size_64 = ((max_size_high_raw & 0xFFFF_FFFF) << 32) | (max_size_low_u64 & 0xFFFF_FFFF);
+    let Ok(max_size) = usize::try_from(max_size_64) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+
+    let file_kh_opt = if hfile_raw == u64::MAX || hfile_raw == 0 {
+        if max_size == 0 {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        None
+    } else {
+        let Ok(kh) = translate_win_handle(hfile_raw) else {
+            set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        Some(kh)
+    };
+
+    let mut name_raw = [0u8; 256];
+    let name_opt = if name_ptr != 0 {
+        let Some(nlen) = read_user_cstr_256(ops, name_ptr, &mut name_raw) else {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if nlen == 0 {
+            None
+        } else {
+            let Ok(s) = core::str::from_utf8(&name_raw[..nlen]) else {
+                set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+                return 0;
+            };
+            Some(s)
+        }
+    } else {
+        None
+    };
+
+    match ops.create_section(file_kh_opt, max_size, writable, name_opt) {
+        Ok((kh, existed)) => {
+            set_teb_last_error(ops, if existed { ERROR_ALREADY_EXISTS } else { 0 });
+            u64::from(kh) << 2
+        }
+        Err(HostError::PermissionDenied) => {
+            set_teb_last_error(ops, ERROR_ACCESS_DENIED);
+            0
+        }
+        Err(HostError::BadHandle) => {
+            set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+            0
+        }
+        Err(_) => {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+}
+
+fn k32_map_view_of_file(
+    ops: &dyn SyscallHost,
+    hmap_raw: u64,
+    access_raw: u64,
+    off_high_raw: u64,
+    off_low_raw: u64,
+    user_rsp: u64,
+) -> u64 {
+    let Ok(kh) = translate_win_handle(hmap_raw) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let Ok(bytes_to_map_u64) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(bytes_to_map) = usize::try_from(bytes_to_map_u64) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let offset = ((off_high_raw & 0xFFFF_FFFF) << 32) | (off_low_raw & 0xFFFF_FFFF);
+    if (offset & 0xFFF) != 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    let access = access_raw as u32;
+    let copy_on_write = (access & FILE_MAP_COPY) != 0;
+    let want_write = copy_on_write || (access & FILE_MAP_WRITE) != 0;
+    let want_read = want_write || (access & FILE_MAP_READ) != 0;
+    if !want_read {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let perms = MapPerms {
+        read: true,
+        write: want_write,
+        exec: false,
+    };
+
+    match ops.map_section_view(kh, offset, bytes_to_map, perms, copy_on_write) {
+        Ok(addr) => addr,
+        Err(HostError::PermissionDenied) => {
+            set_teb_last_error(ops, ERROR_ACCESS_DENIED);
+            0
+        }
+        Err(HostError::BadHandle) => {
+            set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+            0
+        }
+        Err(_) => {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+}
+
+fn k32_flush_view_of_file(ops: &dyn SyscallHost, addr: u64, len_raw: u64) -> u64 {
+    let Ok(len) = usize::try_from(len_raw) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    match ops.flush_view(addr, len) {
+        Ok(()) => 1,
+        Err(_) => {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+}
+
+fn k32_unmap_view_of_file(ops: &dyn SyscallHost, base_addr: u64) -> u64 {
+    match ops.unmap_view(base_addr) {
+        Ok(()) => 1,
+        Err(_) => {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+}
+
 fn k32_create_process_a(
     ops: &dyn SyscallHost,
     app_ptr: u64,
@@ -1804,6 +1983,10 @@ pub fn dispatch64(
         SSN_K32_RESET_EVENT => k32_set_or_reset_event(ops, r10, false),
         SSN_K32_CREATE_THREAD => k32_create_thread(ops, rdx, r8, r9, user_rsp),
         SSN_K32_EXIT_THREAD => ops.exit_thread(r10 as u32 as i32),
+        SSN_K32_CREATE_FILE_MAPPING_A => k32_create_file_mapping_a(ops, r10, r8, r9, user_rsp),
+        SSN_K32_MAP_VIEW_OF_FILE => k32_map_view_of_file(ops, r10, rdx, r8, r9, user_rsp),
+        SSN_K32_FLUSH_VIEW_OF_FILE => k32_flush_view_of_file(ops, r10, rdx),
+        SSN_K32_UNMAP_VIEW_OF_FILE => k32_unmap_view_of_file(ops, r10),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }

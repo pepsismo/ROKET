@@ -32,6 +32,31 @@ static inline darwin_ret_t bsd_call4(uint64_t nr, uint64_t a0, uint64_t a1, uint
     return out;
 }
 
+static inline darwin_ret_t bsd_call6(
+    uint64_t nr,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t a4,
+    uint64_t a5
+) {
+    darwin_ret_t out;
+    uint8_t cf = 0;
+    register uint64_t r10 __asm__("r10") = a3;
+    register uint64_t r8  __asm__("r8")  = a4;
+    register uint64_t r9  __asm__("r9")  = a5;
+    __asm__ volatile (
+        "syscall\n\t"
+        "setc %2"
+        : "=a"(out.rax), "=d"(out.rdx), "=r"(cf)
+        : "a"(BSD_SYSCALL(nr)), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory"
+    );
+    out.err = (int)cf;
+    return out;
+}
+
 static __attribute__((noreturn)) void bsd_exit(int code) {
     bsd_call4(1, (uint64_t)code, 0, 0, 0);
     __builtin_unreachable();
@@ -260,7 +285,38 @@ __attribute__((used)) static void mac_c_main(uint64_t *initial_sp) {
     r = bsd_call4(516, 1, (uint64_t)(uintptr_t)&ulock_word, 0, 0);           /* 0 waiters -> ENOENT=2 */
     if (!r.err || r.rax != 2) bsd_exit(50);
 
-    const char msg[] = "[TEST:macos-c] PASS (c-macho64+dylib+envp+dirent64+pipe-eof+fcntl+ulock+tcp-http+fork-exec-linux)\n";
+    /* Etapa 2: Darwin pread(153)/pwrite(154) + file-backed mmap(197, MAP_SHARED=1) + msync(65, MS_SYNC=0x10)! */
+    darwin_ret_t mfd = bsd_call4(5, (uint64_t)(uintptr_t)"/tmp/macos_mmap.bin", 0x0602 /* O_RDWR|O_CREAT|O_TRUNC */, 0644, 0);
+    if (mfd.err) bsd_exit(51);
+    r = bsd_call4(4, mfd.rax, (uint64_t)(uintptr_t)"darwin-mmap-base", 16, 0);
+    if (r.err || r.rax != 16) bsd_exit(52);
+    r = bsd_call4(199, mfd.rax, 3, 0 /* SEEK_SET */, 0);
+    if (r.err || r.rax != 3) bsd_exit(53);
+    r = bsd_call4(154, mfd.rax, (uint64_t)(uintptr_t)"SYNC", 4, 12); /* pwrite at 12 without moving cursor 3! */
+    if (r.err || r.rax != 4) bsd_exit(54);
+    if (bsd_call4(199, mfd.rax, 0, 1 /* SEEK_CUR */, 0).rax != 3) bsd_exit(55);
+
+    darwin_ret_t fmap = bsd_call6(197, 0, 4096, 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, mfd.rax, 0);
+    if (fmap.err || fmap.rax == 0) bsd_exit(56);
+    bsd_call4(6, mfd.rax, 0, 0, 0); /* close FD before mutation + msync */
+    uint8_t *mp = (uint8_t *)(uintptr_t)fmap.rax;
+    if (mp[0] != 'd' || mp[12] != 'S' || mp[15] != 'C') bsd_exit(57);
+    mp[0] = 'X';
+    mp[1] = 'N';
+    mp[2] = 'U';
+    r = bsd_call4(65, fmap.rax, 4096, 0x0010 /* MS_SYNC */, 0);
+    if (r.err) bsd_exit(58);
+    r = bsd_call4(73, fmap.rax, 4096, 0, 0);
+    if (r.err) bsd_exit(59);
+
+    darwin_ret_t vfd = bsd_call4(5, (uint64_t)(uintptr_t)"/tmp/macos_mmap.bin", 0, 0, 0);
+    if (vfd.err) bsd_exit(60);
+    char check4[4] = {0};
+    r = bsd_call4(153, vfd.rax, (uint64_t)(uintptr_t)check4, 4, 0); /* pread(153) */
+    bsd_call4(6, vfd.rax, 0, 0, 0);
+    if (r.err || r.rax != 4 || check4[0] != 'X' || check4[1] != 'N' || check4[2] != 'U') bsd_exit(61);
+
+    const char msg[] = "[TEST:macos-c] PASS (c-macho64+dylib+file-mmap+pread+pipe-eof+fcntl+ulock+tcp-http+fork-exec-linux)\n";
     bsd_call4(4, 1, (uint64_t)(uintptr_t)msg, sizeof(msg) - 1, 0);
     bsd_exit(0);
 }

@@ -22,6 +22,7 @@ const BSD_ACCESS: u64 = 33;
 const BSD_DUP: u64 = 41;
 const BSD_PIPE: u64 = 42;
 const BSD_EXECVE: u64 = 59;
+const BSD_MSYNC: u64 = 65;
 const BSD_MUNMAP: u64 = 73;
 const BSD_MPROTECT: u64 = 74;
 const BSD_DUP2: u64 = 90;
@@ -33,6 +34,8 @@ const BSD_RENAME: u64 = 128;
 const BSD_SENDTO: u64 = 133;
 const BSD_MKDIR: u64 = 136;
 const BSD_RMDIR: u64 = 137;
+const BSD_PREAD: u64 = 153;
+const BSD_PWRITE: u64 = 154;
 const BSD_MMAP: u64 = 197;
 const BSD_LSEEK: u64 = 199;
 const BSD_TRUNCATE: u64 = 200;
@@ -80,12 +83,17 @@ const UL_COMPARE_AND_WAIT64: u32 = 5;
 const UL_COMPARE_AND_WAIT64_SHARED: u32 = 6;
 const ULF_WAKE_ALL: u32 = 0x0000_0100;
 
-// Darwin mmap(2) flags (bsd/sys/mman.h)
+// Darwin mmap(2) & msync(2) flags (bsd/sys/mman.h)
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
+const MAP_SHARED: u64 = 0x0001;
+const MAP_PRIVATE: u64 = 0x0002;
 const MAP_FIXED: u64 = 0x0010;
 const MAP_ANON: u64 = 0x1000;
+const MS_ASYNC: u64 = 0x0001;
+const MS_INVALIDATE: u64 = 0x0002;
+const MS_SYNC: u64 = 0x0010;
 
 // Darwin errno values (bsd/sys/errno.h)
 const ENOENT: u64 = 2;
@@ -294,16 +302,23 @@ fn sys_mmap(
     len_raw: u64,
     prot: u64,
     flags: u64,
+    fd_raw: u64,
+    offset: u64,
 ) -> SyscallOutcome {
-    if (flags & MAP_ANON) == 0 {
-        return SyscallOutcome::err(ENOSYS);
+    if len_raw == 0 {
+        return SyscallOutcome::err(EINVAL);
     }
-    let Ok(len) = usize::try_from(len_raw) else {
+    let is_shared = (flags & MAP_SHARED) != 0;
+    let is_private = (flags & MAP_PRIVATE) != 0;
+    if is_shared == is_private {
+        return SyscallOutcome::err(EINVAL);
+    }
+    let Some(aligned_u64) = len_raw.checked_add(0xFFF).map(|v| v & !0xFFF) else {
         return SyscallOutcome::err(EINVAL);
     };
-    if len == 0 {
+    let Ok(aligned_len) = usize::try_from(aligned_u64) else {
         return SyscallOutcome::err(EINVAL);
-    }
+    };
     let perms = MapPerms {
         read: (prot & PROT_READ) != 0,
         write: (prot & PROT_WRITE) != 0,
@@ -312,12 +327,173 @@ fn sys_mmap(
     if perms.write && perms.exec {
         return SyscallOutcome::err(EACCES);
     }
-    let hint = if addr == 0 { None } else { Some(addr) };
     let fixed = (flags & MAP_FIXED) != 0;
-    match ops.map_anonymous(hint, len, perms, fixed) {
+    if fixed && (addr == 0 || (addr & 0xFFF) != 0) {
+        return SyscallOutcome::err(EINVAL);
+    }
+    let hint = if addr == 0 { None } else { Some(addr) };
+    if (flags & MAP_ANON) != 0 {
+        return match ops.map_anonymous(hint, aligned_len, perms, fixed) {
+            Ok(mapped) => SyscallOutcome::ok(mapped),
+            Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+        };
+    }
+    if (offset & 0xFFF) != 0 || (offset as i64) < 0 {
+        return SyscallOutcome::err(EINVAL);
+    }
+    let Some(fd) = parse_fd(fd_raw) else {
+        return SyscallOutcome::err(EBADF);
+    };
+    match ops.map_file(hint, aligned_len, perms, fixed, fd, offset, is_shared) {
         Ok(mapped) => SyscallOutcome::ok(mapped),
         Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
     }
+}
+
+fn sys_msync(ops: &dyn SyscallHost, addr: u64, len_raw: u64, flags: u64) -> SyscallOutcome {
+    if (addr & 0xFFF) != 0 {
+        return SyscallOutcome::err(EINVAL);
+    }
+    if (flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) != 0
+        || (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC)
+    {
+        return SyscallOutcome::err(EINVAL);
+    }
+    if len_raw == 0 {
+        return SyscallOutcome::ok(0);
+    }
+    let Some(aligned_u64) = len_raw.checked_add(0xFFF).map(|v| v & !0xFFF) else {
+        return SyscallOutcome::err(EINVAL);
+    };
+    let Ok(aligned_len) = usize::try_from(aligned_u64) else {
+        return SyscallOutcome::err(EINVAL);
+    };
+    match ops.sync_memory(addr, aligned_len) {
+        Ok(()) => SyscallOutcome::ok(0),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_pread(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    user_buf: u64,
+    count_raw: u64,
+    pos_raw: u64,
+) -> SyscallOutcome {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return SyscallOutcome::err(EBADF);
+    };
+    if (pos_raw as i64) < 0 {
+        return SyscallOutcome::err(EINVAL);
+    }
+    let Ok(count) = usize::try_from(count_raw) else {
+        return SyscallOutcome::err(EINVAL);
+    };
+    if count == 0 {
+        return match ops.pread_handle(fd, pos_raw, &mut []) {
+            Ok(_) => SyscallOutcome::ok(0),
+            Err(HostError::NotSupported) => SyscallOutcome::err(ESPIPE),
+            Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+        };
+    }
+    let mut total = 0usize;
+    let mut chunk = [0u8; 256];
+    while total < count {
+        let step = (count - total).min(chunk.len());
+        let Some(cur_pos) = pos_raw.checked_add(total as u64) else {
+            return SyscallOutcome::err(EINVAL);
+        };
+        match ops.pread_handle(fd, cur_pos, &mut chunk[..step]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(dst) = user_buf.checked_add(total as u64) else {
+                    return SyscallOutcome::err(EFAULT);
+                };
+                if let Err(e) = ops.copy_to_user(dst, &chunk[..n]) {
+                    return if total > 0 {
+                        SyscallOutcome::ok(total as u64)
+                    } else {
+                        SyscallOutcome::err(to_darwin_errno(e))
+                    };
+                }
+                total += n;
+                if n < step {
+                    break;
+                }
+            }
+            Err(HostError::NotSupported) => return SyscallOutcome::err(ESPIPE),
+            Err(e) => {
+                return if total > 0 {
+                    SyscallOutcome::ok(total as u64)
+                } else {
+                    SyscallOutcome::err(to_darwin_errno(e))
+                };
+            }
+        }
+    }
+    SyscallOutcome::ok(total as u64)
+}
+
+fn sys_pwrite(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    user_buf: u64,
+    count_raw: u64,
+    pos_raw: u64,
+) -> SyscallOutcome {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return SyscallOutcome::err(EBADF);
+    };
+    if (pos_raw as i64) < 0 {
+        return SyscallOutcome::err(EINVAL);
+    }
+    let Ok(count) = usize::try_from(count_raw) else {
+        return SyscallOutcome::err(EINVAL);
+    };
+    if count == 0 {
+        return match ops.pwrite_handle(fd, pos_raw, &[]) {
+            Ok(_) => SyscallOutcome::ok(0),
+            Err(HostError::NotSupported) => SyscallOutcome::err(ESPIPE),
+            Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+        };
+    }
+    let mut total = 0usize;
+    let mut chunk = [0u8; 256];
+    while total < count {
+        let step = (count - total).min(chunk.len());
+        let Some(src) = user_buf.checked_add(total as u64) else {
+            return SyscallOutcome::err(EFAULT);
+        };
+        let Some(cur_pos) = pos_raw.checked_add(total as u64) else {
+            return SyscallOutcome::err(EINVAL);
+        };
+        if let Err(e) = ops.copy_from_user(&mut chunk[..step], src) {
+            return if total > 0 {
+                SyscallOutcome::ok(total as u64)
+            } else {
+                SyscallOutcome::err(to_darwin_errno(e))
+            };
+        }
+        match ops.pwrite_handle(fd, cur_pos, &chunk[..step]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if n < step {
+                    break;
+                }
+            }
+            Err(HostError::NotSupported) => return SyscallOutcome::err(ESPIPE),
+            Err(e) => {
+                return if total > 0 {
+                    SyscallOutcome::ok(total as u64)
+                } else {
+                    SyscallOutcome::err(to_darwin_errno(e))
+                };
+            }
+        }
+    }
+    SyscallOutcome::ok(total as u64)
 }
 
 fn sys_munmap(ops: &dyn SyscallHost, addr: u64, len_raw: u64) -> SyscallOutcome {
@@ -1050,11 +1226,14 @@ pub fn dispatch(ops: &dyn SyscallHost, raw_nr: u64, args: [u64; 6]) -> SyscallOu
         BSD_DUP => sys_dup(ops, args[0]),
         BSD_PIPE => sys_pipe(ops),
         BSD_EXECVE => sys_execve(ops, args[0], args[1], args[2]),
+        BSD_MSYNC => sys_msync(ops, args[0], args[1], args[2]),
         BSD_MUNMAP => sys_munmap(ops, args[0], args[1]),
         BSD_MPROTECT => sys_mprotect(ops, args[0], args[1], args[2]),
         BSD_DUP2 => sys_dup2(ops, args[0], args[1]),
         BSD_FCNTL | BSD_FCNTL_NOCANCEL => sys_fcntl(ops, args[0], args[1], args[2]),
-        BSD_MMAP => sys_mmap(ops, args[0], args[1], args[2], args[3]),
+        BSD_PREAD => sys_pread(ops, args[0], args[1], args[2], args[3]),
+        BSD_PWRITE => sys_pwrite(ops, args[0], args[1], args[2], args[3]),
+        BSD_MMAP => sys_mmap(ops, args[0], args[1], args[2], args[3], args[4], args[5]),
         BSD_LSEEK => sys_lseek(ops, args[0], args[1], args[2]),
         BSD_TRUNCATE => sys_truncate(ops, args[0], args[1]),
         BSD_FTRUNCATE => sys_ftruncate(ops, args[0], args[1]),

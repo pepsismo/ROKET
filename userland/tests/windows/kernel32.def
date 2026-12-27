@@ -36,4 +36,8 @@ EXPORTS
     CreateEventA
     SetEvent
     ResetEvent
+    CreateFileMappingA
+    MapViewOfFile
+    FlushViewOfFile
+    UnmapViewOfFile
     ExitProcess

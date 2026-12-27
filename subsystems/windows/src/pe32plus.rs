@@ -370,7 +370,7 @@ const WS2_EXPORTS: [(&str, u32, u64); 10] = [
 pub const NTDLL_THREAD_START_OFFSET: u64 = 0x720;
 
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 27] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 31] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
@@ -398,9 +398,13 @@ const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 27] = [
     ("ResetEvent", 0x1048, 0x6D0),
     ("CreateThread", 0x1049, 0x6E0),
     ("ExitThread", 0x104A, 0x6F0),
+    ("CreateFileMappingA", 0x104B, 0x700),
+    ("MapViewOfFile", 0x104C, 0x710),
+    ("FlushViewOfFile", 0x104D, 0x740),
+    ("UnmapViewOfFile", 0x104E, 0x750),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 37] = [
+const KERNEL32_EXPORTS: [(&str, u64); 41] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -438,6 +442,10 @@ const KERNEL32_EXPORTS: [(&str, u64); 37] = [
     ("ResetEvent", 0x6D0),
     ("CreateThread", 0x6E0),
     ("ExitThread", 0x6F0),
+    ("CreateFileMappingA", 0x700),
+    ("MapViewOfFile", 0x710),
+    ("FlushViewOfFile", 0x740),
+    ("UnmapViewOfFile", 0x750),
 ];
 
 const USER32_EXPORTS: [(&str, u64); 3] = [

@@ -595,10 +595,70 @@ static int run_c_tests(void) {
     if (syscall3(234, my_pid, tid0, 0) != -3) return 109;
     if (syscall3(11, (long)(uintptr_t)tstack_mem, 2 * 32768, 0) != 0) return 110;
 
+    /* 3h. Etapa 2: pread64(17)/pwrite64(18), file-backed mmap(MAP_PRIVATE & MAP_SHARED)+msync(26), and mremap(25)! */
+    const char *mm_path = "/c/Temp/mmap_etapa2.bin";
+    long mfd = syscall6(257, -100, (long)(uintptr_t)mm_path, 0x242 /* O_RDWR|O_CREAT|O_TRUNC */, 0644, 0, 0);
+    if (mfd < 3) return 111;
+    if (syscall3(1, mfd, (long)(uintptr_t)"0123456789abcdef", 16) != 16) return 112;
+    /* Set stream cursor to 5, then perform pwrite64(18) at offset 10 and pread64(17) at offset 8 -> cursor MUST remain 5! */
+    if (syscall3(8, mfd, 5, 0 /* SEEK_SET */) != 5) return 113;
+    if (syscall6(18, mfd, (long)(uintptr_t)"ABCDEF", 6, 10, 0, 0) != 6) return 114;
+    char pr_buf[8] = {0};
+    if (syscall6(17, mfd, (long)(uintptr_t)pr_buf, 8, 8, 0, 0) != 8) return 115;
+    if (pr_buf[0] != '8' || pr_buf[1] != '9' || pr_buf[2] != 'A' || pr_buf[7] != 'F') return 116;
+    if (syscall3(8, mfd, 0, 1 /* SEEK_CUR */) != 5) return 117;
+
+    /* pread64 on a pipe must return -ESPIPE (-29) */
+    int32_t esp_p[2] = {-1, -1};
+    if (syscall3(22, (long)(uintptr_t)esp_p, 0, 0) != 0) return 118;
+    if (syscall6(17, esp_p[0], (long)(uintptr_t)pr_buf, 4, 0, 0, 0) != -29) return 119;
+    syscall3(3, esp_p[0], 0, 0);
+    syscall3(3, esp_p[1], 0, 0);
+
+    /* MAP_PRIVATE (0x02): mutate mapped memory -> disk file must remain "0123456789ABCDEF" */
+    uint8_t *priv_map = (uint8_t *)(uintptr_t)syscall6(9, 0, 4096, 3 /* RW */, 0x02 /* MAP_PRIVATE */, mfd, 0);
+    if ((intptr_t)priv_map <= 0 || priv_map[0] != '0' || priv_map[10] != 'A') return 120;
+    priv_map[0] = 'Z';
+    if (syscall3(11, (long)(uintptr_t)priv_map, 4096, 0) != 0) return 121;
+    if (syscall6(17, mfd, (long)(uintptr_t)pr_buf, 4, 0, 0, 0) != 4 || pr_buf[0] != '0') return 122;
+
+    /* MAP_SHARED (0x01): close(mfd) immediately after mmap, mutate memory, msync(MS_SYNC=4), munmap -> persisted to FAT32! */
+    uint8_t *sh_map = (uint8_t *)(uintptr_t)syscall6(9, 0, 4096, 3 /* RW */, 0x01 /* MAP_SHARED */, mfd, 0);
+    if ((intptr_t)sh_map <= 0) return 123;
+    syscall3(3, mfd, 0, 0); /* close FD while view is still active! */
+    sh_map[0] = 'L';
+    sh_map[1] = 'N';
+    sh_map[2] = 'X';
+    if (syscall3(26, (long)(uintptr_t)sh_map, 4096, 4 /* MS_SYNC */) != 0) return 124;
+    if (syscall3(11, (long)(uintptr_t)sh_map, 4096, 0) != 0) return 125;
+
+    long vfd = syscall6(257, -100, (long)(uintptr_t)mm_path, 0, 0, 0, 0);
+    if (vfd < 3) return 126;
+    if (syscall6(17, vfd, (long)(uintptr_t)pr_buf, 4, 0, 0, 0) != 4
+        || pr_buf[0] != 'L' || pr_buf[1] != 'N' || pr_buf[2] != 'X' || pr_buf[3] != '3') {
+        return 127;
+    }
+    syscall3(3, vfd, 0, 0);
+
+    /* mremap(25, MREMAP_MAYMOVE=1): grow 4 KiB -> 32 KiB, verify data preserved, shrink -> 8 KiB, munmap */
+    uint8_t *rm = (uint8_t *)(uintptr_t)syscall6(9, 0, 4096, 3, 0x22, -1, 0);
+    if ((intptr_t)rm <= 0) return 128;
+    rm[0] = 0xDE;
+    rm[4095] = 0xAD;
+    /* Place a blocker right after `rm` so mremap MUST relocate via MREMAP_MAYMOVE! */
+    uint8_t *blk = (uint8_t *)(uintptr_t)syscall6(9, (long)(uintptr_t)(rm + 4096), 4096, 3, 0x22, -1, 0);
+    uint8_t *rm2 = (uint8_t *)(uintptr_t)syscall6(25, (long)(uintptr_t)rm, 4096, 32768, 1 /* MREMAP_MAYMOVE */, 0, 0);
+    if ((intptr_t)rm2 <= 0 || rm2[0] != 0xDE || rm2[4095] != 0xAD) return 129;
+    rm2[32767] = 0xBE;
+    uint8_t *rm3 = (uint8_t *)(uintptr_t)syscall6(25, (long)(uintptr_t)rm2, 32768, 8192, 0, 0, 0);
+    if (rm3 != rm2 || rm3[0] != 0xDE || rm3[4095] != 0xAD) return 130;
+    if (syscall3(11, (long)(uintptr_t)rm3, 8192, 0) != 0) return 131;
+    if ((intptr_t)blk > 0) syscall3(11, (long)(uintptr_t)blk, 4096, 0);
+
     /* 4. Emit PASS marker using sys_writev (syscall 20) */
     const char *p0 = "[TEST:linux-c] ";
     const char *p1 = "PASS";
-    const char *p2 = " (gcc+sse2+pf-stack96k+clone-threads+tls+futex-join+vfs+pipe-eof+fork-exec-win)\n";
+    const char *p2 = " (gcc+sse2+pf-stack96k+clone-threads+file-mmap+mremap+pread64+pipe-eof+fork-exec-win)\n";
     struct iovec iov[3] = {
         { p0, c_strlen(p0) },
         { p1, c_strlen(p1) },

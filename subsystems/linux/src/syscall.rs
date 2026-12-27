@@ -22,10 +22,13 @@ const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_IOCTL: u64 = 16;
+const SYS_PREAD64: u64 = 17;
+const SYS_PWRITE64: u64 = 18;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
 const SYS_PIPE: u64 = 22;
 const SYS_MREMAP: u64 = 25;
+const SYS_MSYNC: u64 = 26;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_NANOSLEEP: u64 = 35;
@@ -244,9 +247,17 @@ const PROT_READ: u64 = 0x1;
 const PROT_WRITE: u64 = 0x2;
 const PROT_EXEC: u64 = 0x4;
 
+const MAP_SHARED: u64 = 0x01;
 const MAP_PRIVATE: u64 = 0x02;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
+
+const MREMAP_MAYMOVE: u64 = 0x01;
+const MREMAP_FIXED: u64 = 0x02;
+
+const MS_ASYNC: u64 = 0x01;
+const MS_INVALIDATE: u64 = 0x02;
+const MS_SYNC: u64 = 0x04;
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
@@ -424,12 +435,22 @@ fn sys_close(ops: &dyn SyscallHost, fd_raw: u64) -> i64 {
     }
 }
 
-fn sys_mmap(ops: &dyn SyscallHost, addr: u64, length: u64, prot: u64, flags: u64) -> i64 {
+fn sys_mmap(
+    ops: &dyn SyscallHost,
+    addr: u64,
+    length: u64,
+    prot: u64,
+    flags: u64,
+    fd_raw: u64,
+    offset: u64,
+) -> i64 {
     if length == 0 {
         return -EINVAL;
     }
-    if (flags & MAP_ANONYMOUS) == 0 || (flags & MAP_PRIVATE) == 0 {
-        return -ENOSYS;
+    let is_shared = (flags & MAP_SHARED) != 0;
+    let is_private = (flags & MAP_PRIVATE) != 0;
+    if is_shared == is_private {
+        return -EINVAL;
     }
 
     let write = (prot & PROT_WRITE) != 0;
@@ -449,6 +470,9 @@ fn sys_mmap(ops: &dyn SyscallHost, addr: u64, length: u64, prot: u64, flags: u64
     };
 
     let fixed = (flags & MAP_FIXED) != 0;
+    if fixed && (addr == 0 || (addr & ((PAGE_SIZE - 1) as u64)) != 0) {
+        return -EINVAL;
+    }
     let hint = if addr == 0 { None } else { Some(addr) };
     let perms = MapPerms {
         read: (prot & PROT_READ) != 0,
@@ -456,10 +480,200 @@ fn sys_mmap(ops: &dyn SyscallHost, addr: u64, length: u64, prot: u64, flags: u64
         exec,
     };
 
-    match ops.map_anonymous(hint, aligned_len, perms, fixed) {
+    if (flags & MAP_ANONYMOUS) != 0 {
+        return match ops.map_anonymous(hint, aligned_len, perms, fixed) {
+            Ok(mapped_addr) => mapped_addr as i64,
+            Err(err) => to_neg_errno(err),
+        };
+    }
+
+    if (offset & ((PAGE_SIZE - 1) as u64)) != 0 || (offset as i64) < 0 {
+        return -EINVAL;
+    }
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    match ops.map_file(hint, aligned_len, perms, fixed, fd, offset, is_shared) {
         Ok(mapped_addr) => mapped_addr as i64,
         Err(err) => to_neg_errno(err),
     }
+}
+
+fn sys_msync(ops: &dyn SyscallHost, addr: u64, length: u64, flags: u64) -> i64 {
+    if (addr & ((PAGE_SIZE - 1) as u64)) != 0 {
+        return -EINVAL;
+    }
+    if (flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) != 0
+        || (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC)
+    {
+        return -EINVAL;
+    }
+    if length == 0 {
+        return 0;
+    }
+    let Some(aligned_len_u64) = length
+        .checked_add((PAGE_SIZE - 1) as u64)
+        .map(|v| v & !((PAGE_SIZE - 1) as u64))
+    else {
+        return -EINVAL;
+    };
+    let Ok(aligned_len) = usize::try_from(aligned_len_u64) else {
+        return -EINVAL;
+    };
+    match ops.sync_memory(addr, aligned_len) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_mremap(
+    ops: &dyn SyscallHost,
+    old_addr: u64,
+    old_size: u64,
+    new_size: u64,
+    flags: u64,
+    new_addr: u64,
+) -> i64 {
+    if (old_addr & ((PAGE_SIZE - 1) as u64)) != 0 || old_size == 0 || new_size == 0 {
+        return -EINVAL;
+    }
+    if (flags & !(MREMAP_MAYMOVE | MREMAP_FIXED)) != 0 {
+        return -EINVAL;
+    }
+    let may_move = (flags & MREMAP_MAYMOVE) != 0;
+    let is_fixed = (flags & MREMAP_FIXED) != 0;
+    if is_fixed && (!may_move || new_addr == 0 || (new_addr & ((PAGE_SIZE - 1) as u64)) != 0) {
+        return -EINVAL;
+    }
+    let (Some(old_aligned), Some(new_aligned)) = (
+        old_size
+            .checked_add((PAGE_SIZE - 1) as u64)
+            .map(|v| v & !((PAGE_SIZE - 1) as u64)),
+        new_size
+            .checked_add((PAGE_SIZE - 1) as u64)
+            .map(|v| v & !((PAGE_SIZE - 1) as u64)),
+    ) else {
+        return -EINVAL;
+    };
+    let (Ok(old_len), Ok(new_len)) = (usize::try_from(old_aligned), usize::try_from(new_aligned))
+    else {
+        return -EINVAL;
+    };
+    let fixed_target = if is_fixed { Some(new_addr) } else { None };
+    match ops.remap_memory(old_addr, old_len, new_len, may_move, fixed_target) {
+        Ok(va) => va as i64,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_pread64(ops: &dyn SyscallHost, fd_raw: u64, user_buf: u64, count_raw: u64, pos_raw: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    if (pos_raw as i64) < 0 {
+        return -EINVAL;
+    }
+    let Ok(count) = usize::try_from(count_raw) else {
+        return -EINVAL;
+    };
+    if count == 0 {
+        return match ops.pread_handle(fd, pos_raw, &mut []) {
+            Ok(_) => 0,
+            Err(HostError::NotSupported) => -ESPIPE,
+            Err(err) => to_neg_errno(err),
+        };
+    }
+    let mut total_read = 0usize;
+    let mut chunk = [0u8; IO_CHUNK_SIZE];
+    while total_read < count {
+        let step = (count - total_read).min(IO_CHUNK_SIZE);
+        let Some(cur_pos) = pos_raw.checked_add(total_read as u64) else {
+            return if total_read > 0 { total_read as i64 } else { -EINVAL };
+        };
+        match ops.pread_handle(fd, cur_pos, &mut chunk[..step]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(dst_addr) = user_buf.checked_add(total_read as u64) else {
+                    return -EFAULT;
+                };
+                if let Err(err) = ops.copy_to_user(dst_addr, &chunk[..n]) {
+                    return if total_read > 0 {
+                        total_read as i64
+                    } else {
+                        to_neg_errno(err)
+                    };
+                }
+                total_read += n;
+                if n < step {
+                    break;
+                }
+            }
+            Err(HostError::NotSupported) => return -ESPIPE,
+            Err(err) => {
+                return if total_read > 0 {
+                    total_read as i64
+                } else {
+                    to_neg_errno(err)
+                };
+            }
+        }
+    }
+    total_read as i64
+}
+
+fn sys_pwrite64(ops: &dyn SyscallHost, fd_raw: u64, user_buf: u64, count_raw: u64, pos_raw: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    if (pos_raw as i64) < 0 {
+        return -EINVAL;
+    }
+    let Ok(count) = usize::try_from(count_raw) else {
+        return -EINVAL;
+    };
+    if count == 0 {
+        return match ops.pwrite_handle(fd, pos_raw, &[]) {
+            Ok(_) => 0,
+            Err(HostError::NotSupported) => -ESPIPE,
+            Err(err) => to_neg_errno(err),
+        };
+    }
+    let mut total_written = 0usize;
+    let mut chunk = [0u8; IO_CHUNK_SIZE];
+    while total_written < count {
+        let step = (count - total_written).min(IO_CHUNK_SIZE);
+        let Some(src_addr) = user_buf.checked_add(total_written as u64) else {
+            return -EFAULT;
+        };
+        let Some(cur_pos) = pos_raw.checked_add(total_written as u64) else {
+            return if total_written > 0 { total_written as i64 } else { -EINVAL };
+        };
+        if let Err(err) = ops.copy_from_user(&mut chunk[..step], src_addr) {
+            return if total_written > 0 {
+                total_written as i64
+            } else {
+                to_neg_errno(err)
+            };
+        }
+        match ops.pwrite_handle(fd, cur_pos, &chunk[..step]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_written += n;
+                if n < step {
+                    break;
+                }
+            }
+            Err(HostError::NotSupported) => return -ESPIPE,
+            Err(err) => {
+                return if total_written > 0 {
+                    total_written as i64
+                } else {
+                    to_neg_errno(err)
+                };
+            }
+        }
+    }
+    total_written as i64
 }
 
 fn sys_munmap(ops: &dyn SyscallHost, addr: u64, length: u64) -> i64 {
@@ -2269,17 +2483,20 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_FSTAT => sys_fstat(ops, args[0], args[1]),
         SYS_POLL => sys_poll(ops, args[0], args[1], args[2]),
         SYS_LSEEK => sys_lseek(ops, args[0], args[1], args[2]),
-        SYS_MMAP => sys_mmap(ops, args[0], args[1], args[2], args[3]),
+        SYS_MMAP => sys_mmap(ops, args[0], args[1], args[2], args[3], args[4], args[5]),
         SYS_MPROTECT => sys_mprotect(ops, args[0], args[1], args[2]),
         SYS_MUNMAP => sys_munmap(ops, args[0], args[1]),
         SYS_BRK => ops.brk(args[0]) as i64,
         SYS_RT_SIGACTION => sys_rt_sigaction(ops, args[0], args[1], args[2], args[3]),
         SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(ops, args[0], args[1], args[2], args[3]),
         SYS_IOCTL => sys_ioctl(ops, args[0], args[1], args[2]),
+        SYS_PREAD64 => sys_pread64(ops, args[0], args[1], args[2], args[3]),
+        SYS_PWRITE64 => sys_pwrite64(ops, args[0], args[1], args[2], args[3]),
         SYS_WRITEV => sys_writev(ops, args[0], args[1], args[2]),
         SYS_ACCESS => sys_faccessat(ops, AT_FDCWD as i64 as u64, args[0], args[1]),
         SYS_PIPE => sys_pipe2(ops, args[0], 0),
-        SYS_MREMAP => -ENOSYS, // no VMA remap primitive yet; musl tolerates ENOSYS here
+        SYS_MREMAP => sys_mremap(ops, args[0], args[1], args[2], args[3], args[4]),
+        SYS_MSYNC => sys_msync(ops, args[0], args[1], args[2]),
         SYS_DUP => sys_dup(ops, args[0]),
         SYS_DUP2 => sys_dup2(ops, args[0], args[1]),
         SYS_NANOSLEEP => sys_nanosleep(ops, args[0], args[1]),

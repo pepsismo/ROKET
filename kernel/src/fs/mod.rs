@@ -617,6 +617,46 @@ impl KernelObject for FileObject {
         Ok(next as u64)
     }
 
+    fn pread(&self, offset: u64, buf: &mut [u8]) -> Result<usize, KernelError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        let data = self.data.lock_irqsave();
+        if off >= data.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(data.len() - off);
+        buf[..n].copy_from_slice(&data[off..off + n]);
+        Ok(n)
+    }
+
+    fn pwrite(&self, offset: u64, buf: &[u8]) -> Result<usize, KernelError> {
+        if !self.writable {
+            return Err(KernelError::PermissionDenied);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let off = usize::try_from(offset).map_err(|_| KernelError::OutOfMemory)?;
+        let mut data = self.data.lock_irqsave();
+        let end = off.checked_add(buf.len()).ok_or(KernelError::OutOfMemory)?;
+        if end > data.len() {
+            data.resize(end, 0);
+        }
+        data[off..end].copy_from_slice(buf);
+        if let Some(ref path) = self.persist_path {
+            fat32::write_file(path, &data)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn is_writable_file(&self) -> bool {
+        self.writable
+    }
+
     fn truncate(&self, new_len: u64) -> Result<(), KernelError> {
         if !self.writable {
             return Err(KernelError::PermissionDenied);
@@ -661,6 +701,14 @@ impl KernelObject for NullDeviceObject {
         Ok(0)
     }
 
+    fn pread(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, KernelError> {
+        Ok(0)
+    }
+
+    fn pwrite(&self, _offset: u64, buf: &[u8]) -> Result<usize, KernelError> {
+        Ok(buf.len())
+    }
+
     fn meta(&self) -> ObjectMeta {
         ObjectMeta {
             kind: ObjectKind::File,
@@ -688,6 +736,15 @@ impl KernelObject for ZeroDeviceObject {
 
     fn seek(&self, _pos: SeekFrom) -> Result<u64, KernelError> {
         Ok(0)
+    }
+
+    fn pread(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, KernelError> {
+        buf.fill(0);
+        Ok(buf.len())
+    }
+
+    fn pwrite(&self, _offset: u64, buf: &[u8]) -> Result<usize, KernelError> {
+        Ok(buf.len())
     }
 
     fn meta(&self) -> ObjectMeta {
@@ -721,6 +778,11 @@ impl KernelObject for FramebufferObject {
         let n = crate::drivers::virtio_gpu::write_pixels_at(*pos, buf)?;
         *pos = pos.saturating_add(n);
         Ok(n)
+    }
+
+    fn pwrite(&self, offset: u64, buf: &[u8]) -> Result<usize, KernelError> {
+        let off = usize::try_from(offset).map_err(|_| KernelError::InvalidArgument)?;
+        crate::drivers::virtio_gpu::write_pixels_at(off, buf)
     }
 
     fn seek(&self, pos: SeekFrom) -> Result<u64, KernelError> {

@@ -1451,6 +1451,42 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         obj.write_with_mode(data, nonblock).map_err(map_kernel_err)
     }
 
+    fn pread_handle(
+        &self,
+        handle: u32,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(|e| match e {
+                error::KernelError::PermissionDenied => roket_linux::HostError::BadHandle,
+                other => map_kernel_err(other),
+            })?;
+        obj.pread(offset, buf).map_err(map_kernel_err)
+    }
+
+    fn pwrite_handle(
+        &self,
+        handle: u32,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::WRITE)
+            .map_err(|e| match e {
+                error::KernelError::PermissionDenied => roket_linux::HostError::BadHandle,
+                other => map_kernel_err(other),
+            })?;
+        obj.pwrite(offset, data).map_err(map_kernel_err)
+    }
+
     fn seek_handle(
         &self,
         handle: u32,
@@ -1717,6 +1753,10 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         let addr = {
             let mut space = proc.address_space.lock_irqsave();
             let req_hint = hint.map(mm::VirtAddr);
+            if fixed {
+                let target = req_hint.ok_or(roket_linux::HostError::InvalidArgument)?;
+                space.unmap_overlapping(target, len).map_err(map_kernel_err)?;
+            }
             let addr = match space.reserve(req_hint, len, vma_perms, VmaBacking::Anonymous) {
                 Ok(a) => a,
                 Err(_) if !fixed && req_hint.is_some() => space
@@ -1741,6 +1781,100 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         // Yield cooperatively so concurrent processes interleave across syscalls.
         task::yield_now();
         Ok(addr.as_u64())
+    }
+
+    fn map_file(
+        &self,
+        hint: Option<u64>,
+        len: usize,
+        perms: roket_linux::MapPerms,
+        fixed: bool,
+        handle: u32,
+        offset: u64,
+        shared: bool,
+    ) -> Result<u64, roket_linux::HostError> {
+        use mm::vma::VmaPerms;
+
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let required_rights = if shared && perms.write {
+            object::Rights::READ | object::Rights::WRITE
+        } else {
+            object::Rights::READ
+        };
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), required_rights)
+            .map_err(map_kernel_err)?;
+        if obj.kind() != object::ObjectKind::File {
+            return Err(roket_linux::HostError::InvalidArgument);
+        }
+        if shared && perms.write && !obj.is_writable_file() {
+            return Err(roket_linux::HostError::PermissionDenied);
+        }
+
+        let mut vma_perms = VmaPerms::USER;
+        if perms.read {
+            vma_perms = vma_perms | VmaPerms::READ;
+        }
+        if perms.write {
+            vma_perms = vma_perms | VmaPerms::WRITE;
+        }
+        if perms.exec {
+            vma_perms = vma_perms | VmaPerms::EXEC;
+        }
+
+        let file_size = obj.meta().size;
+        let writeback_len = usize::try_from(file_size.saturating_sub(offset))
+            .unwrap_or(len)
+            .min(len);
+
+        let va = proc
+            .address_space
+            .lock_irqsave()
+            .map_file_backed(
+                hint.map(mm::VirtAddr),
+                len,
+                writeback_len,
+                vma_perms,
+                fixed,
+                obj,
+                offset,
+                shared,
+            )
+            .map_err(map_kernel_err)?;
+        Ok(va.as_u64())
+    }
+
+    fn sync_memory(&self, addr: u64, len: usize) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::InvalidArgument)?;
+        proc.address_space
+            .lock_irqsave()
+            .sync_range(mm::VirtAddr(addr), len)
+            .map_err(map_kernel_err)
+    }
+
+    fn remap_memory(
+        &self,
+        old_addr: u64,
+        old_len: usize,
+        new_len: usize,
+        may_move: bool,
+        fixed_new_addr: Option<u64>,
+    ) -> Result<u64, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::InvalidArgument)?;
+        let va = proc
+            .address_space
+            .lock_irqsave()
+            .remap(
+                mm::VirtAddr(old_addr),
+                old_len,
+                new_len,
+                may_move,
+                fixed_new_addr.map(mm::VirtAddr),
+            )
+            .map_err(map_kernel_err)?;
+        Ok(va.as_u64())
     }
 
     fn protect_memory(
@@ -2519,6 +2653,157 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
         }
     }
 
+    fn create_section(
+        &self,
+        file_handle: Option<u32>,
+        max_size: usize,
+        writable: bool,
+        name: Option<&str>,
+    ) -> Result<(u32, bool), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let file_info: Option<(Arc<dyn object::KernelObject>, usize)> = match file_handle {
+            Some(fh) => {
+                let req = if writable {
+                    object::Rights::READ | object::Rights::WRITE
+                } else {
+                    object::Rights::READ
+                };
+                let fobj = proc
+                    .objects
+                    .lock_irqsave()
+                    .get(object::HandleId(fh), req)
+                    .map_err(map_kernel_err_win)?;
+                if fobj.kind() != object::ObjectKind::File {
+                    return Err(roket_windows::HostError::InvalidArgument);
+                }
+                if writable && !fobj.is_writable_file() {
+                    return Err(roket_windows::HostError::PermissionDenied);
+                }
+                let fsize = usize::try_from(fobj.meta().size)
+                    .map_err(|_| roket_windows::HostError::OutOfMemory)?;
+                let eff_size = if max_size == 0 {
+                    if fsize == 0 {
+                        return Err(roket_windows::HostError::InvalidArgument);
+                    }
+                    fsize
+                } else {
+                    if max_size > fsize {
+                        if !writable {
+                            return Err(roket_windows::HostError::PermissionDenied);
+                        }
+                        fobj.truncate(max_size as u64).map_err(map_kernel_err_win)?;
+                    }
+                    max_size
+                };
+                Some((fobj, eff_size))
+            }
+            None => None,
+        };
+
+        let build_sec = || -> Result<object::SectionObject, error::KernelError> {
+            match file_info {
+                Some((fobj, eff_size)) => Ok(object::SectionObject::new_file(fobj, eff_size, writable)),
+                None => Ok(object::SectionObject::new_pagefile(max_size, writable)),
+            }
+        };
+
+        let (sec_arc, existed) = match name {
+            Some(n) => sync::wait::open_or_create_named_section(n, build_sec)
+                .map_err(map_kernel_err_win)?,
+            None => (Arc::new(build_sec().map_err(map_kernel_err_win)?), false),
+        };
+
+        let sec_obj: Arc<dyn object::KernelObject> = sec_arc;
+        let mut rights = object::Rights::READ | object::Rights::DUP | object::Rights::CLOSE;
+        if sec_obj.is_writable_file() {
+            rights = rights | object::Rights::WRITE;
+        }
+        let kh = proc
+            .objects
+            .lock_irqsave()
+            .insert_from(3, sec_obj, rights)
+            .map_err(map_kernel_err_win)?;
+        Ok((kh.0, existed))
+    }
+
+    fn map_section_view(
+        &self,
+        section_handle: u32,
+        offset: u64,
+        len: usize,
+        perms: roket_windows::MapPerms,
+        copy_on_write: bool,
+    ) -> Result<u64, roket_windows::HostError> {
+        use mm::vma::VmaPerms;
+
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let req = if perms.write && !copy_on_write {
+            object::Rights::READ | object::Rights::WRITE
+        } else {
+            object::Rights::READ
+        };
+        let sec_obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(section_handle), req)
+            .map_err(map_kernel_err_win)?;
+        let Some(sec) = sec_obj.as_section() else {
+            return Err(roket_windows::HostError::InvalidArgument);
+        };
+
+        let sec_max = sec.max_size() as u64;
+        if offset >= sec_max {
+            return Err(roket_windows::HostError::InvalidArgument);
+        }
+        let avail = usize::try_from(sec_max - offset)
+            .map_err(|_| roket_windows::HostError::InvalidArgument)?;
+        let view_bytes = if len == 0 {
+            avail
+        } else if len > avail {
+            return Err(roket_windows::HostError::InvalidArgument);
+        } else {
+            len
+        };
+        let aligned_len = (view_bytes + mm::PAGE_SIZE - 1) & !(mm::PAGE_SIZE - 1);
+
+        let mut vma_perms = VmaPerms::USER | VmaPerms::READ;
+        if perms.write {
+            vma_perms = vma_perms | VmaPerms::WRITE;
+        }
+
+        let va = proc
+            .address_space
+            .lock_irqsave()
+            .map_file_backed(
+                None,
+                aligned_len,
+                view_bytes,
+                vma_perms,
+                false,
+                sec_obj,
+                offset,
+                !copy_on_write,
+            )
+            .map_err(map_kernel_err_win)?;
+        Ok(va.as_u64())
+    }
+
+    fn flush_view(&self, addr: u64, len: usize) -> Result<(), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        proc.address_space
+            .lock_irqsave()
+            .sync_range(mm::VirtAddr(addr), len)
+            .map_err(map_kernel_err_win)
+    }
+
+    fn unmap_view(&self, base_addr: u64) -> Result<(), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        proc.address_space
+            .lock_irqsave()
+            .unmap_view(mm::VirtAddr(base_addr))
+            .map_err(map_kernel_err_win)
+    }
+
     fn close_handle(&self, handle: u32) -> Result<(), roket_windows::HostError> {
         let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
         proc.objects
@@ -2894,6 +3179,26 @@ impl roket_macos::SyscallHost for NeutralSyscallHost {
             .map_err(map_linux_err_to_mac)
     }
 
+    fn pread_handle(
+        &self,
+        handle: u32,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::pread_handle(self, handle, offset, buf)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn pwrite_handle(
+        &self,
+        handle: u32,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::pwrite_handle(self, handle, offset, data)
+            .map_err(map_linux_err_to_mac)
+    }
+
     fn seek_handle(
         &self,
         handle: u32,
@@ -3056,6 +3361,32 @@ impl roket_macos::SyscallHost for NeutralSyscallHost {
             exec: perms.exec,
         };
         <Self as roket_linux::SyscallHost>::map_anonymous(self, hint, len, lperms, fixed)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn map_file(
+        &self,
+        hint: Option<u64>,
+        len: usize,
+        perms: roket_macos::MapPerms,
+        fixed: bool,
+        handle: u32,
+        offset: u64,
+        shared: bool,
+    ) -> Result<u64, roket_macos::HostError> {
+        let lperms = roket_linux::MapPerms {
+            read: perms.read,
+            write: perms.write,
+            exec: perms.exec,
+        };
+        <Self as roket_linux::SyscallHost>::map_file(
+            self, hint, len, lperms, fixed, handle, offset, shared,
+        )
+        .map_err(map_linux_err_to_mac)
+    }
+
+    fn sync_memory(&self, addr: u64, len: usize) -> Result<(), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::sync_memory(self, addr, len)
             .map_err(map_linux_err_to_mac)
     }
 

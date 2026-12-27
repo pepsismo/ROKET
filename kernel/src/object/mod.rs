@@ -99,6 +99,21 @@ pub trait KernelObject: Send + Sync {
         Err(KernelError::NotSupported)
     }
 
+    /// Positional read at `offset` without reading or mutating the stream cursor.
+    fn pread(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// Positional write at `offset` without reading or mutating the stream cursor.
+    fn pwrite(&self, _offset: u64, _buf: &[u8]) -> Result<usize, KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// Reports whether the underlying backing file/section permits shared writes.
+    fn is_writable_file(&self) -> bool {
+        false
+    }
+
     fn truncate(&self, _new_len: u64) -> Result<(), KernelError> {
         Err(KernelError::InvalidArgument)
     }
@@ -168,6 +183,10 @@ pub trait KernelObject: Send + Sync {
     }
 
     fn as_event(&self) -> Option<&EventObject> {
+        None
+    }
+
+    fn as_section(&self) -> Option<&SectionObject> {
         None
     }
 
@@ -681,6 +700,115 @@ impl KernelObject for ThreadObject {
             kind: ObjectKind::Thread,
             size: self.tid,
         }
+    }
+}
+
+enum SectionStorage {
+    File(Arc<dyn KernelObject>),
+    Pagefile(SpinLock<Vec<u8>>),
+}
+
+/// Neutral memory-mapping section object (`CreateFileMappingA` / shared buffer)
+/// backed either by a VFS `FileObject` or an in-memory pagefile buffer.
+pub struct SectionObject {
+    storage: SectionStorage,
+    max_size: usize,
+    writable: bool,
+}
+
+impl SectionObject {
+    pub fn new_file(file: Arc<dyn KernelObject>, max_size: usize, writable: bool) -> Self {
+        Self {
+            storage: SectionStorage::File(file),
+            max_size,
+            writable,
+        }
+    }
+
+    pub fn new_pagefile(max_size: usize, writable: bool) -> Self {
+        let mut buf = Vec::new();
+        buf.resize(max_size, 0);
+        Self {
+            storage: SectionStorage::Pagefile(SpinLock::new(buf)),
+            max_size,
+            writable,
+        }
+    }
+
+    pub const fn max_size(&self) -> usize {
+        self.max_size
+    }
+}
+
+impl KernelObject for SectionObject {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::Section
+    }
+
+    fn pread(&self, offset: u64, buf: &mut [u8]) -> Result<usize, KernelError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if off >= self.max_size {
+            return Ok(0);
+        }
+        let cap = buf.len().min(self.max_size - off);
+        match &self.storage {
+            SectionStorage::File(f) => f.pread(offset, &mut buf[..cap]),
+            SectionStorage::Pagefile(lock) => {
+                let data = lock.lock_irqsave();
+                if off >= data.len() {
+                    return Ok(0);
+                }
+                let n = cap.min(data.len() - off);
+                buf[..n].copy_from_slice(&data[off..off + n]);
+                Ok(n)
+            }
+        }
+    }
+
+    fn pwrite(&self, offset: u64, buf: &[u8]) -> Result<usize, KernelError> {
+        if !self.writable {
+            return Err(KernelError::PermissionDenied);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let off = usize::try_from(offset).map_err(|_| KernelError::InvalidArgument)?;
+        if off >= self.max_size {
+            return Ok(0);
+        }
+        let cap = buf.len().min(self.max_size - off);
+        match &self.storage {
+            SectionStorage::File(f) => f.pwrite(offset, &buf[..cap]),
+            SectionStorage::Pagefile(lock) => {
+                let mut data = lock.lock_irqsave();
+                let end = off.checked_add(cap).ok_or(KernelError::OutOfMemory)?;
+                if end > data.len() {
+                    data.resize(end, 0);
+                }
+                data[off..end].copy_from_slice(&buf[..cap]);
+                Ok(cap)
+            }
+        }
+    }
+
+    fn is_writable_file(&self) -> bool {
+        self.writable
+    }
+
+    fn meta(&self) -> ObjectMeta {
+        ObjectMeta {
+            kind: ObjectKind::Section,
+            size: self.max_size as u64,
+        }
+    }
+
+    fn as_section(&self) -> Option<&SectionObject> {
+        Some(self)
     }
 }
 

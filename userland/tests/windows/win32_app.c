@@ -24,6 +24,12 @@ typedef const uint16_t *LPCWSTR;
 #define FILE_ATTRIBUTE_DIRECTORY 0x00000010U
 #define FILE_ATTRIBUTE_ARCHIVE   0x00000020U
 #define INVALID_FILE_ATTRIBUTES  0xFFFFFFFFU
+#define PAGE_READONLY            0x02U
+#define PAGE_READWRITE           0x04U
+#define PAGE_WRITECOPY           0x08U
+#define FILE_MAP_COPY            0x00000001U
+#define FILE_MAP_WRITE           0x00000002U
+#define FILE_MAP_READ            0x00000004U
 
 typedef struct {
     DWORD dwFileAttributes;
@@ -118,6 +124,23 @@ __declspec(dllimport) BOOL CreatePipe(HANDLE *hReadPipe, HANDLE *hWritePipe, voi
 __declspec(dllimport) HANDLE CreateEventA(void *lpEventAttributes, BOOL bManualReset, BOOL bInitialState, LPCSTR lpName);
 __declspec(dllimport) BOOL SetEvent(HANDLE hEvent);
 __declspec(dllimport) BOOL ResetEvent(HANDLE hEvent);
+__declspec(dllimport) HANDLE CreateFileMappingA(
+    HANDLE hFile,
+    void *lpFileMappingAttributes,
+    DWORD flProtect,
+    DWORD dwMaximumSizeHigh,
+    DWORD dwMaximumSizeLow,
+    LPCSTR lpName
+);
+__declspec(dllimport) LPVOID MapViewOfFile(
+    HANDLE hFileMappingObject,
+    DWORD dwDesiredAccess,
+    DWORD dwFileOffsetHigh,
+    DWORD dwFileOffsetLow,
+    size_t dwNumberOfBytesToMap
+);
+__declspec(dllimport) BOOL FlushViewOfFile(const void *lpBaseAddress, size_t dwNumberOfBytesToFlush);
+__declspec(dllimport) BOOL UnmapViewOfFile(const void *lpBaseAddress);
 __declspec(dllimport) __attribute__((noreturn)) void ExitProcess(uint32_t uExitCode);
 __declspec(dllimport) uint64_t roket_dll_mix(uint64_t a, uint64_t b);
 
@@ -422,7 +445,67 @@ __attribute__((used)) static void win32_main(void) {
     SetLastError(0);
     if (!CloseHandle(hThread)) ExitProcess(74);
 
-    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll PF-Stack+CreateThread+Pipe+Event+Env+CreateProcess-ELF)\n";
+    /* 8. Etapa 2: CreateFileMappingA + MapViewOfFile (FILE_MAP_COPY & FILE_MAP_WRITE) + FlushViewOfFile + UnmapViewOfFile! */
+    HANDLE hMFile = CreateFileA(
+        "C:\\Temp\\win32_section.bin",
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        NULL,
+        CREATE_ALWAYS,
+        0,
+        NULL
+    );
+    if (hMFile == INVALID_HANDLE_VALUE) ExitProcess(75);
+    DWORD mw = 0;
+    if (!WriteFile(hMFile, "win-sec-initial!", 16, &mw, NULL) || mw != 16) ExitProcess(76);
+
+    HANDLE hSec = CreateFileMappingA(hMFile, NULL, PAGE_READWRITE, 0, 0, NULL);
+    if (hSec == NULL) ExitProcess(77);
+    /* Close hMFile BEFORE mapping/flushing to prove SectionObject retains file backing! */
+    if (!CloseHandle(hMFile)) ExitProcess(78);
+
+    /* Copy-on-write view (FILE_MAP_COPY): mutations stay private */
+    char *cowView = (char *)MapViewOfFile(hSec, FILE_MAP_COPY, 0, 0, 0);
+    if (cowView == NULL || cowView[0] != 'w' || cowView[15] != '!') ExitProcess(79);
+    cowView[0] = 'Q';
+    if (!UnmapViewOfFile(cowView)) ExitProcess(80);
+
+    /* Shared writable view (FILE_MAP_WRITE): close hSec while view is mapped, mutate, FlushViewOfFile(0), UnmapViewOfFile! */
+    char *rwView = (char *)MapViewOfFile(hSec, FILE_MAP_WRITE, 0, 0, 0);
+    if (rwView == NULL || rwView[0] != 'w') ExitProcess(81);
+    if (!CloseHandle(hSec)) ExitProcess(82);
+    rwView[0] = 'W';
+    rwView[1] = '6';
+    rwView[2] = '4';
+    if (!FlushViewOfFile(rwView, 0)) ExitProcess(83);
+    if (!UnmapViewOfFile(rwView)) ExitProcess(84);
+
+    HANDLE hVerify = CreateFileA("C:\\Temp\\win32_section.bin", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (hVerify == INVALID_HANDLE_VALUE) ExitProcess(85);
+    char vbuf[16] = {0};
+    DWORD vr = 0;
+    if (!ReadFile(hVerify, vbuf, 16, &vr, NULL) || vr != 16
+        || vbuf[0] != 'W' || vbuf[1] != '6' || vbuf[2] != '4' || vbuf[3] != '-') {
+        ExitProcess(86);
+    }
+    CloseHandle(hVerify);
+
+    /* Named pagefile-backed section (`INVALID_HANDLE_VALUE` + `ERROR_ALREADY_EXISTS`) */
+    HANDLE hAnon1 = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "RoketNamedSection");
+    if (hAnon1 == NULL) ExitProcess(87);
+    HANDLE hAnon2 = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "RoketNamedSection");
+    if (hAnon2 == NULL || GetLastError() != ERROR_ALREADY_EXISTS) ExitProcess(88);
+    uint32_t *sv1 = (uint32_t *)MapViewOfFile(hAnon1, FILE_MAP_WRITE, 0, 0, 4096);
+    if (sv1 == NULL) ExitProcess(89);
+    sv1[0] = 0x53454332U;
+    if (!FlushViewOfFile(sv1, 4096) || !UnmapViewOfFile(sv1)) ExitProcess(90);
+    uint32_t *sv2 = (uint32_t *)MapViewOfFile(hAnon2, FILE_MAP_READ, 0, 0, 4096);
+    if (sv2 == NULL || sv2[0] != 0x53454332U) ExitProcess(91);
+    if (!UnmapViewOfFile(sv2)) ExitProcess(92);
+    CloseHandle(hAnon1);
+    CloseHandle(hAnon2);
+
+    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll PF-Stack+CreateThread+FileMapping+Pipe+Event+CreateProcess-ELF)\n";
     DWORD len = c_strlen(msg);
     DWORD written = 0;
     if (!WriteFile(hOut, msg, len, &written, NULL) || written != len) {
