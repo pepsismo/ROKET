@@ -380,17 +380,22 @@ const WS2_EXPORTS: [(&str, u32, u64); 12] = [
 pub const NTDLL_THREAD_START_OFFSET: u64 = 0x720;
 
 /// `advapi32.dll` Registry exports: `(name, SSN, stub offset)`.
-const ADVAPI32_EXPORTS: [(&str, u32, u64); 6] = [
+const ADVAPI32_EXPORTS: [(&str, u32, u64); 11] = [
     ("RegCreateKeyExA", 0x1050, 0x760),
     ("RegOpenKeyExA", 0x1051, 0x770),
     ("RegSetValueExA", 0x1052, 0x780),
     ("RegQueryValueExA", 0x1053, 0x790),
     ("RegDeleteValueA", 0x1054, 0x7A0),
     ("RegCloseKey", 0x1055, 0x7B0),
+    ("RegCreateKeyExW", 0x1071, 0xA60),
+    ("RegOpenKeyExW", 0x1072, 0xA70),
+    ("RegSetValueExW", 0x1073, 0xA80),
+    ("RegQueryValueExW", 0x1074, 0xA90),
+    ("RegDeleteValueW", 0x1075, 0xAA0),
 ];
 
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 37] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 58] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
@@ -428,9 +433,30 @@ const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 37] = [
     ("LoadLibraryA", 0x1059, 0x7F0),
     ("GetProcAddress", 0x105A, 0x800),
     ("GetExitCodeProcess", 0x105B, 0x900),
+    ("MultiByteToWideChar", 0x105C, 0x910),
+    ("WideCharToMultiByte", 0x105D, 0x920),
+    ("CreateFileW", 0x105E, 0x930),
+    ("DeleteFileW", 0x105F, 0x940),
+    ("CreateDirectoryW", 0x1060, 0x950),
+    ("RemoveDirectoryW", 0x1061, 0x960),
+    ("GetFileAttributesW", 0x1062, 0x970),
+    ("GetCurrentDirectoryW", 0x1063, 0x980),
+    ("SetCurrentDirectoryW", 0x1064, 0x990),
+    ("GetEnvironmentVariableW", 0x1065, 0x9A0),
+    ("GetModuleHandleW", 0x1066, 0x9B0),
+    ("LoadLibraryW", 0x1067, 0x9C0),
+    ("GetModuleFileNameA", 0x1068, 0x9D0),
+    ("GetModuleFileNameW", 0x1069, 0x9E0),
+    ("GetConsoleMode", 0x106A, 0x9F0),
+    ("SetConsoleMode", 0x106B, 0xA00),
+    ("WriteConsoleA", 0x106C, 0xA10),
+    ("WriteConsoleW", 0x106D, 0xA20),
+    ("ReadConsoleA", 0x106E, 0xA30),
+    ("ReadConsoleW", 0x106F, 0xA40),
+    ("GetConsoleScreenBufferInfo", 0x1070, 0xA50),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 57] = [
+const KERNEL32_EXPORTS: [(&str, u64); 78] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -488,6 +514,27 @@ const KERNEL32_EXPORTS: [(&str, u64); 57] = [
     ("FreeLibrary", 0x8D8),
     ("SetUnhandledExceptionFilter", 0x8E0),
     ("GetExitCodeProcess", 0x900),
+    ("MultiByteToWideChar", 0x910),
+    ("WideCharToMultiByte", 0x920),
+    ("CreateFileW", 0x930),
+    ("DeleteFileW", 0x940),
+    ("CreateDirectoryW", 0x950),
+    ("RemoveDirectoryW", 0x960),
+    ("GetFileAttributesW", 0x970),
+    ("GetCurrentDirectoryW", 0x980),
+    ("SetCurrentDirectoryW", 0x990),
+    ("GetEnvironmentVariableW", 0x9A0),
+    ("GetModuleHandleW", 0x9B0),
+    ("LoadLibraryW", 0x9C0),
+    ("GetModuleFileNameA", 0x9D0),
+    ("GetModuleFileNameW", 0x9E0),
+    ("GetConsoleMode", 0x9F0),
+    ("SetConsoleMode", 0xA00),
+    ("WriteConsoleA", 0xA10),
+    ("WriteConsoleW", 0xA20),
+    ("ReadConsoleA", 0xA30),
+    ("ReadConsoleW", 0xA40),
+    ("GetConsoleScreenBufferInfo", 0xA50),
 ];
 
 const USER32_EXPORTS: [(&str, u64); 3] = [

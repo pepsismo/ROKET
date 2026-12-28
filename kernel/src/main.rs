@@ -2929,6 +2929,90 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
         Ok(Some(code))
     }
 
+    fn load_library(&self, name: &str) -> Result<u64, roket_windows::HostError> {
+        win_runtime_load_library(name)
+    }
+
+    fn find_loaded_module(&self, name: &str) -> Option<u64> {
+        win_find_module(current_win_pid(), name)
+    }
+
+    fn resolve_module_proc(
+        &self,
+        hmodule: u64,
+        name: Option<&str>,
+        ordinal: u16,
+    ) -> Option<u64> {
+        win_resolve_module_export(current_win_pid(), hmodule, name, ordinal)
+    }
+
+    fn get_module_path(&self, hmodule: u64, buf: &mut [u8]) -> Result<usize, roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::NotFound)?;
+        let path_str = if hmodule == 0 {
+            proc.exe_path.lock_irqsave().clone()
+        } else {
+            win_get_dll_vfs_path(proc.pid.0, hmodule).ok_or(roket_windows::HostError::NotFound)?
+        };
+        let bytes = path_str.as_bytes();
+        if bytes.is_empty() || bytes.len() > buf.len() {
+            return Err(roket_windows::HostError::NotFound);
+        }
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn console_get_mode(&self, handle: u32) -> Result<(bool, bool), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let rights = if handle == 0 {
+            object::Rights::READ
+        } else {
+            object::Rights::WRITE
+        };
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), rights)
+            .map_err(map_kernel_err_win)?;
+        let mode = obj.console_mode().map_err(map_kernel_err_win)?;
+        Ok((mode.raw, mode.echo))
+    }
+
+    fn console_set_mode(
+        &self,
+        handle: u32,
+        raw: bool,
+        echo: bool,
+    ) -> Result<(), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let rights = if handle == 0 {
+            object::Rights::READ
+        } else {
+            object::Rights::WRITE
+        };
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), rights)
+            .map_err(map_kernel_err_win)?;
+        obj.set_console_mode(drivers::keyboard::ConsoleMode { raw, echo })
+            .map_err(map_kernel_err_win)
+    }
+
+    fn console_get_size(&self, handle: u32) -> Result<(u16, u16), roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let rights = if handle == 0 {
+            object::Rights::READ
+        } else {
+            object::Rights::WRITE
+        };
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), rights)
+            .map_err(map_kernel_err_win)?;
+        obj.console_size().map_err(map_kernel_err_win)
+    }
+
     fn create_section(
         &self,
         file_handle: Option<u32>,
@@ -4350,6 +4434,275 @@ impl WinRegistryStore {
 static WIN_REGISTRY: sync::spinlock::SpinLock<WinRegistryStore> =
     sync::spinlock::SpinLock::new(WinRegistryStore::new());
 
+#[derive(Clone)]
+struct WinLoadedDll {
+    name: String,
+    vfs_path: String,
+    base: u64,
+    export_dir: (u32, u32),
+}
+
+static WIN_MODULES: sync::spinlock::SpinLock<Vec<(u64, Vec<WinLoadedDll>)>> =
+    sync::spinlock::SpinLock::new(Vec::new());
+
+fn dll_name_matches(dll_name: &str, query: &str) -> bool {
+    let qbase = query.rsplit(['\\', '/']).next().unwrap_or(query);
+    if dll_name.eq_ignore_ascii_case(qbase) {
+        return true;
+    }
+    let d_stem = if dll_name.len() > 4 && dll_name[dll_name.len() - 4..].eq_ignore_ascii_case(".dll")
+    {
+        &dll_name[..dll_name.len() - 4]
+    } else {
+        dll_name
+    };
+    let q_stem = if qbase.len() > 4 && qbase[qbase.len() - 4..].eq_ignore_ascii_case(".dll") {
+        &qbase[..qbase.len() - 4]
+    } else {
+        qbase
+    };
+    d_stem.eq_ignore_ascii_case(q_stem)
+}
+
+fn win_set_process_modules(pid: u64, dlls: Vec<WinLoadedDll>) {
+    let mut all = WIN_MODULES.lock_irqsave();
+    if let Some(entry) = all.iter_mut().find(|(p, _)| *p == pid) {
+        entry.1 = dlls;
+    } else {
+        all.push((pid, dlls));
+    }
+}
+
+fn win_find_module(pid: u64, query: &str) -> Option<u64> {
+    let all = WIN_MODULES.lock_irqsave();
+    let (_, list) = all.iter().find(|(p, _)| *p == pid)?;
+    list.iter()
+        .find(|d| dll_name_matches(&d.name, query) || d.vfs_path.eq_ignore_ascii_case(query))
+        .map(|d| d.base)
+}
+
+fn win_get_dll_vfs_path(pid: u64, hmodule: u64) -> Option<String> {
+    let all = WIN_MODULES.lock_irqsave();
+    let (_, list) = all.iter().find(|(p, _)| *p == pid)?;
+    list.iter()
+        .find(|d| d.base == hmodule)
+        .map(|d| d.vfs_path.clone())
+}
+
+fn win_resolve_module_export(
+    pid: u64,
+    hmodule: u64,
+    name: Option<&str>,
+    ordinal: u16,
+) -> Option<u64> {
+    let proc = task::current_process()?;
+    let exp_dir = {
+        let all = WIN_MODULES.lock_irqsave();
+        let (_, list) = all.iter().find(|(p, _)| *p == pid)?;
+        list.iter().find(|d| d.base == hmodule)?.export_dir
+    };
+    let mem = Pml4ImageMemory { pml4: proc.pml4() };
+    if let Some(fn_name) = name {
+        roket_windows::resolve_dll_export_by_name(&mem, hmodule, exp_dir, fn_name).ok()
+    } else {
+        roket_windows::resolve_dll_export_by_ordinal(&mem, hmodule, exp_dir, ordinal).ok()
+    }
+}
+
+fn locate_win_dll_in_vfs(
+    requested: &str,
+    exe_dir: Option<&str>,
+    cwd: Option<&str>,
+) -> Option<(Vec<u8>, String, String)> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_sep = trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':');
+    let mut normalized = String::new();
+    for ch in trimmed.chars() {
+        normalized.push(if ch == '\\' { '/' } else { ch });
+    }
+    if !normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .contains('.')
+    {
+        normalized.push_str(".dll");
+    }
+    let base_name = String::from(normalized.rsplit('/').next().unwrap_or(&normalized));
+
+    let mut candidates: Vec<String> = Vec::new();
+    if has_sep {
+        let bytes = normalized.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            let drive = bytes[0].to_ascii_uppercase();
+            let rest = &normalized[2..];
+            if drive == b'C' {
+                let mut p = String::from("/c");
+                if !rest.starts_with('/') {
+                    p.push('/');
+                }
+                p.push_str(rest);
+                candidates.push(fs::resolve_path("/", &p));
+            } else if drive == b'Z' {
+                candidates.push(fs::resolve_path("/", if rest.is_empty() { "/" } else { rest }));
+            }
+        } else {
+            let base_cwd = cwd.unwrap_or("/c");
+            candidates.push(fs::resolve_path(base_cwd, &normalized));
+        }
+    } else {
+        if let Some(dir) = exe_dir {
+            let mut p = String::from(dir);
+            p.push('/');
+            p.push_str(&base_name);
+            candidates.push(p);
+        }
+        for prefix in ["/c/Windows/System32/", "/c/Windows/", "/boot/"] {
+            let mut p = String::from(prefix);
+            p.push_str(&base_name);
+            candidates.push(p);
+        }
+        if let Some(c) = cwd {
+            let mut p = String::from(c);
+            if !p.ends_with('/') {
+                p.push('/');
+            }
+            p.push_str(&base_name);
+            candidates.push(p);
+        }
+    }
+
+    for cand in candidates {
+        if let Ok(bytes) = fs::read_all(&cand) {
+            return Some((bytes, cand, base_name));
+        }
+    }
+    None
+}
+
+fn win_runtime_load_library(requested: &str) -> Result<u64, roket_windows::HostError> {
+    use mm::vma::{VmaBacking, VmaPerms};
+    const NTDLL_STUB_VADDR: u64 = 0x0000_7FFF_D000_0000;
+
+    let proc = task::current_process().ok_or(roket_windows::HostError::NotFound)?;
+    let pid = proc.pid.0;
+    if let Some(existing) = win_find_module(pid, requested) {
+        return Ok(existing);
+    }
+
+    let exe_path = proc.exe_path.lock_irqsave().clone();
+    let exe_dir = exe_path
+        .rfind('/')
+        .filter(|&idx| idx > 0)
+        .map(|idx| &exe_path[..idx]);
+    let cwd = proc.cwd.lock_irqsave().clone();
+
+    let (dll_bytes, resolved_path, base_name) =
+        locate_win_dll_in_vfs(requested, exe_dir, Some(&cwd))
+            .ok_or(roket_windows::HostError::NotFound)?;
+
+    let slot = {
+        let all = WIN_MODULES.lock_irqsave();
+        all.iter()
+            .find(|(p, _)| *p == pid)
+            .map(|(_, l)| l.len())
+            .unwrap_or(0)
+    };
+    let dll_base = 0x0000_0003_0000_0000u64 + (slot as u64) * 0x1000_0000;
+    let dll_parsed = roket_windows::parse_binary_at(&dll_bytes, Some(dll_base))?;
+    let user_pml4 = proc.pml4();
+
+    for dseg in dll_parsed.segments() {
+        map_neutral_segment(
+            user_pml4,
+            dseg.vaddr,
+            dseg.memsz,
+            dseg.data,
+            dseg.writable,
+            dseg.executable,
+        )
+        .map_err(|_| roket_windows::HostError::OutOfMemory)?;
+
+        let page_start = dseg.vaddr & !mm::PAGE_MASK;
+        let page_end = (dseg.vaddr.saturating_add(dseg.memsz).saturating_add(mm::PAGE_MASK))
+            & !mm::PAGE_MASK;
+        let page_len = (page_end.saturating_sub(page_start)) as usize;
+        if page_len > 0 {
+            let mut perms = VmaPerms::USER | VmaPerms::READ;
+            if dseg.writable {
+                perms = perms | VmaPerms::WRITE;
+            }
+            if dseg.executable {
+                perms = perms | VmaPerms::EXEC;
+            }
+            let mut space = proc.address_space.lock_irqsave();
+            if space
+                .reserve(
+                    Some(mm::VirtAddr(page_start)),
+                    page_len,
+                    perms,
+                    VmaBacking::Anonymous,
+                )
+                .is_ok()
+            {
+                let _ = space.commit(mm::VirtAddr(page_start), page_len);
+            }
+        }
+    }
+
+    let mut img_mem = Pml4ImageMemory { pml4: user_pml4 };
+    roket_windows::apply_relocations(&dll_parsed, &mut img_mem)?;
+    roket_windows::resolve_imports_with_dlls(
+        &dll_parsed,
+        &mut img_mem,
+        NTDLL_STUB_VADDR,
+        |dep_name, _mem| {
+            let dep_base = win_runtime_load_library(dep_name)?;
+            let all = WIN_MODULES.lock_irqsave();
+            let (_, list) = all
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .ok_or(roket_windows::HostError::NotFound)?;
+            let dep = list
+                .iter()
+                .find(|d| d.base == dep_base)
+                .ok_or(roket_windows::HostError::NotFound)?;
+            Ok((dep.base, dep.export_dir))
+        },
+    )?;
+
+    let exp = dll_parsed.export_dir;
+    {
+        let mut all = WIN_MODULES.lock_irqsave();
+        if let Some((_, list)) = all.iter_mut().find(|(p, _)| *p == pid) {
+            list.push(WinLoadedDll {
+                name: base_name,
+                vfs_path: resolved_path.clone(),
+                base: dll_base,
+                export_dir: exp,
+            });
+        } else {
+            let mut list = Vec::with_capacity(2);
+            list.push(WinLoadedDll {
+                name: base_name,
+                vfs_path: resolved_path.clone(),
+                base: dll_base,
+                export_dir: exp,
+            });
+            all.push((pid, list));
+        }
+    }
+    serial_println!(
+        "[BOOT] PE32+ DLL loaded (runtime): {} at {:#x}",
+        resolved_path,
+        dll_base
+    );
+    Ok(dll_base)
+}
+
 fn current_win_pid() -> u64 {
     task::current_process().map(|p| p.pid.0).unwrap_or(0)
 }
@@ -4703,42 +5056,24 @@ fn load_binary_image(
             let mut img_mem = Pml4ImageMemory { pml4: user_pml4 };
             let reloc_count = roket_windows::apply_relocations(&parsed, &mut img_mem)
                 .map_err(|_| "apply_relocations failed")?;
-            let mut loaded_dlls: Vec<(String, u64, (u32, u32))> = Vec::new();
+            let mut loaded_dlls: Vec<WinLoadedDll> = Vec::new();
             let iat_count = roket_windows::resolve_imports_with_dlls(
                 &parsed,
                 &mut img_mem,
                 ntdll_stub_vaddr,
                 |dll_name, mem| {
-                    if let Some(&(_, base, exp)) = loaded_dlls
+                    if let Some(d) = loaded_dlls
                         .iter()
-                        .find(|(n, _, _)| n.eq_ignore_ascii_case(dll_name))
+                        .find(|d| dll_name_matches(&d.name, dll_name))
                     {
-                        return Ok((base, exp));
+                        return Ok((d.base, d.export_dir));
                     }
                     let exe_dir = argv
                         .first()
                         .and_then(|a| a.rfind('/').filter(|&idx| idx > 0).map(|idx| &a[..idx]));
-                    let mut candidates: Vec<String> = Vec::with_capacity(4);
-                    if let Some(dir) = exe_dir {
-                        let mut p = String::from(dir);
-                        p.push('/');
-                        p.push_str(dll_name);
-                        candidates.push(p);
-                    }
-                    for prefix in ["/c/Windows/System32/", "/c/Windows/", "/boot/"] {
-                        let mut p = String::from(prefix);
-                        p.push_str(dll_name);
-                        candidates.push(p);
-                    }
-                    let mut found_dll = None;
-                    for cand in candidates {
-                        if let Ok(b) = fs::read_all(&cand) {
-                            found_dll = Some((b, cand));
-                            break;
-                        }
-                    }
-                    let (dll_bytes, resolved_dll_path) =
-                        found_dll.ok_or(roket_windows::HostError::NotSupported)?;
+                    let (dll_bytes, resolved_dll_path, base_name) =
+                        locate_win_dll_in_vfs(dll_name, exe_dir, Some("/c"))
+                            .ok_or(roket_windows::HostError::NotSupported)?;
                     let dll_base =
                         0x0000_0003_0000_0000u64 + (loaded_dlls.len() as u64) * 0x1000_0000;
                     let dll_parsed =
@@ -4762,11 +5097,17 @@ fn load_binary_image(
                         dll_base
                     );
                     let exp = dll_parsed.export_dir;
-                    loaded_dlls.push((String::from(dll_name), dll_base, exp));
+                    loaded_dlls.push(WinLoadedDll {
+                        name: base_name,
+                        vfs_path: resolved_dll_path,
+                        base: dll_base,
+                        export_dir: exp,
+                    });
                     Ok((dll_base, exp))
                 },
             )
             .map_err(|_| "resolve_imports failed")?;
+            win_set_process_modules(target_pid, loaded_dlls);
             serial_println!(
                 "[BOOT] PE32+ loaded at {:#x} (relocs={}, iat_imports={})",
                 parsed.image_base,

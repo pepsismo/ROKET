@@ -150,6 +150,32 @@ pub trait SyscallHost {
     fn get_process_exit_code(&self, _handle: u32) -> Result<Option<u32>, HostError> {
         Err(HostError::NotSupported)
     }
+    fn load_library(&self, _name: &str) -> Result<u64, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn find_loaded_module(&self, _name: &str) -> Option<u64> {
+        None
+    }
+    fn resolve_module_proc(
+        &self,
+        _hmodule: u64,
+        _name: Option<&str>,
+        _ordinal: u16,
+    ) -> Option<u64> {
+        None
+    }
+    fn get_module_path(&self, _hmodule: u64, _buf: &mut [u8]) -> Result<usize, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn console_get_mode(&self, _handle: u32) -> Result<(bool, bool), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn console_set_mode(&self, _handle: u32, _raw: bool, _echo: bool) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn console_get_size(&self, _handle: u32) -> Result<(u16, u16), HostError> {
+        Err(HostError::NotSupported)
+    }
     fn create_section(
         &self,
         file_handle: Option<u32>,
@@ -317,7 +343,10 @@ pub fn init_runtime_blocks(
     )
 }
 
-pub use pe32plus::{NTDLL_THREAD_START_OFFSET, lookup_builtin_export};
+pub use pe32plus::{
+    NTDLL_THREAD_START_OFFSET, lookup_builtin_export, resolve_dll_export_by_name,
+    resolve_dll_export_by_ordinal,
+};
 pub use teb::init_thread_teb;
 
 /// Dispatches an NT x64 syscall (`RAX` = SSN, `R10, RDX, R8, R9` + `user_rsp + 0x28..`).

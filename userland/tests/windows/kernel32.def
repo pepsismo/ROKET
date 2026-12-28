@@ -56,4 +56,25 @@ EXPORTS
     FreeLibrary
     SetUnhandledExceptionFilter
     GetExitCodeProcess
+    MultiByteToWideChar
+    WideCharToMultiByte
+    CreateFileW
+    DeleteFileW
+    CreateDirectoryW
+    RemoveDirectoryW
+    GetFileAttributesW
+    GetCurrentDirectoryW
+    SetCurrentDirectoryW
+    GetEnvironmentVariableW
+    GetModuleHandleW
+    LoadLibraryW
+    GetModuleFileNameA
+    GetModuleFileNameW
+    GetConsoleMode
+    SetConsoleMode
+    WriteConsoleA
+    WriteConsoleW
+    ReadConsoleA
+    ReadConsoleW
+    GetConsoleScreenBufferInfo
     ExitProcess

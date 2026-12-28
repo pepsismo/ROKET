@@ -6,3 +6,8 @@ EXPORTS
     RegQueryValueExA
     RegDeleteValueA
     RegCloseKey
+    RegCreateKeyExW
+    RegOpenKeyExW
+    RegSetValueExW
+    RegQueryValueExW
+    RegDeleteValueW

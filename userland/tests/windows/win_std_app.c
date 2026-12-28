@@ -3,9 +3,11 @@
  * `<stdio.h>`, `<stdlib.h>`, `<string.h>` (backed by `/c/Windows/System32/msvcrt.dll`)
  * and `<winreg.h>` (backed by `advapi32.dll` -> `/c/Windows/System32/config/system.reg`). */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <windows.h>
 #include <winreg.h>
 
@@ -106,7 +108,123 @@ int main(int argc, char **argv) {
     if (RegQueryValueExA(hCheck, "Build", NULL, NULL, NULL, NULL) != ERROR_FILE_NOT_FOUND) return 27;
     RegCloseKey(hCheck);
 
-    printf("[TEST:win32-std-crt] PASS (mingw-crt-main+msvcrt+stdio+advapi32-reg)\n");
+    /* 4. Fase 3: NLS UTF-8 <-> UTF-16LE (`MultiByteToWideChar` + `WideCharToMultiByte` with surrogate pairs!) */
+    const char *utf8_src = "Roket-Unicode-\xC3\xB1-\xF0\x9F\x9A\x80"; /* "Roket-Unicode-ñ-🚀" */
+    WCHAR wconv[64];
+    int wneeded = MultiByteToWideChar(CP_UTF8, 0, utf8_src, -1, NULL, 0);
+    if (wneeded != 19) return 28; /* 16 BMP + 2 surrogate units for 🚀 + 1 NUL */
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8_src, -1, wconv, 64) != wneeded) return 29;
+    char roundtrip[64];
+    int mb_needed = WideCharToMultiByte(CP_UTF8, 0, wconv, -1, NULL, 0, NULL, NULL);
+    if (mb_needed != (int)strlen(utf8_src) + 1) return 30;
+    if (WideCharToMultiByte(CP_UTF8, 0, wconv, -1, roundtrip, sizeof(roundtrip), NULL, NULL) != mb_needed
+        || strcmp(roundtrip, utf8_src) != 0) {
+        return 31;
+    }
+
+    /* 5. Unicode File, Directory, Environment & Registry (`*W`) APIs */
+    CreateDirectoryW(L"C:\\Temp\\WideDir", NULL);
+    if (GetFileAttributesW(L"C:\\Temp\\WideDir") != FILE_ATTRIBUTE_DIRECTORY) return 32;
+    HANDLE hw = CreateFileW(
+        L"C:\\Temp\\WideDir\\unicode_ok.txt",
+        GENERIC_WRITE | GENERIC_READ,
+        0,
+        NULL,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (hw == INVALID_HANDLE_VALUE) return 33;
+    DWORD wbytes = 0;
+    if (!WriteFile(hw, utf8_src, (DWORD)strlen(utf8_src), &wbytes, NULL) || wbytes != (DWORD)strlen(utf8_src)) {
+        return 34;
+    }
+    CloseHandle(hw);
+    if (GetFileAttributesW(L"C:\\Temp\\WideDir\\unicode_ok.txt") != FILE_ATTRIBUTE_ARCHIVE) return 35;
+
+    WCHAR prev_cwd[128];
+    DWORD prev_cwd_len = GetCurrentDirectoryW(128, prev_cwd);
+    if (prev_cwd_len == 0) return 36;
+    if (!SetCurrentDirectoryW(L"C:\\Temp\\WideDir")) return 37;
+    WCHAR cur_cwd[128];
+    if (GetCurrentDirectoryW(128, cur_cwd) == 0 || wcsstr(cur_cwd, L"WideDir") == NULL) return 38;
+    SetCurrentDirectoryW(prev_cwd);
+    if (!DeleteFileW(L"C:\\Temp\\WideDir\\unicode_ok.txt")) return 39;
+
+    WCHAR sysroot_w[128];
+    DWORD sr_len = GetEnvironmentVariableW(L"SystemRoot", sysroot_w, 128);
+    if (sr_len == 0 || wcsstr(sysroot_w, L"Windows") == NULL) return 40;
+
+    HKEY hWideKey = NULL;
+    if (RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            L"Software\\Roket\\UnicodeW",
+            0,
+            NULL,
+            0,
+            KEY_ALL_ACCESS,
+            NULL,
+            &hWideKey,
+            NULL
+        ) != ERROR_SUCCESS || hWideKey == NULL) {
+        return 41;
+    }
+    const WCHAR *wide_greeting = L"Hola-Win32-UTF16";
+    DWORD wide_cb = (DWORD)((wcslen(wide_greeting) + 1) * sizeof(WCHAR));
+    if (RegSetValueExW(hWideKey, L"Greeting", 0, REG_SZ, (const BYTE *)wide_greeting, wide_cb) != ERROR_SUCCESS) {
+        return 42;
+    }
+    WCHAR wide_readback[64];
+    DWORD wide_rb_cb = sizeof(wide_readback);
+    DWORD wide_type = 0;
+    if (RegQueryValueExW(hWideKey, L"Greeting", NULL, &wide_type, (LPBYTE)wide_readback, &wide_rb_cb) != ERROR_SUCCESS
+        || wide_type != REG_SZ || wcscmp(wide_readback, wide_greeting) != 0) {
+        return 43;
+    }
+    /* Verify cross-compatibility: value written via `RegSetValueExW` is readable via `RegQueryValueExA`! */
+    char ansi_rb[64];
+    DWORD ansi_cb = sizeof(ansi_rb);
+    if (RegQueryValueExA(hWideKey, "Greeting", NULL, &wide_type, (LPBYTE)ansi_rb, &ansi_cb) != ERROR_SUCCESS
+        || strcmp(ansi_rb, "Hola-Win32-UTF16") != 0) {
+        return 44;
+    }
+    if (RegDeleteValueW(hWideKey, L"Greeting") != ERROR_SUCCESS) return 45;
+    RegCloseKey(hWideKey);
+
+    /* 6. Win32 Console APIs (`GetConsoleMode`, `GetConsoleScreenBufferInfo`, `WriteConsoleW`) */
+    HANDLE hConOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD con_mode = 0;
+    if (!GetConsoleMode(hConOut, &con_mode) || (con_mode & ENABLE_PROCESSED_OUTPUT) == 0) return 46;
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (!GetConsoleScreenBufferInfo(hConOut, &csbi) || csbi.dwSize.X < 80 || csbi.dwSize.Y < 24) {
+        return 47;
+    }
+
+    /* 7. Runtime Dynamic DLL loading (`LoadLibraryW(L"roket_ext.dll")` + `GetProcAddress` + `GetModuleFileNameW`) */
+    if (GetModuleHandleW(L"roket_ext.dll") != NULL) return 48; /* NOT loaded at startup! */
+    HMODULE hExt = LoadLibraryW(L"roket_ext.dll");
+    if (hExt == NULL) return 49;
+    if (GetModuleHandleW(L"ROKET_EXT") != hExt) return 50;
+    WCHAR ext_path[260];
+    DWORD ext_plen = GetModuleFileNameW(hExt, ext_path, 260);
+    if (ext_plen == 0 || wcsstr(ext_path, L"roket_ext.dll") == NULL) return 51;
+    WCHAR self_path[260];
+    if (GetModuleFileNameW(NULL, self_path, 260) == 0 || wcsstr(self_path, L"win_std_app.exe") == NULL) {
+        return 52;
+    }
+    typedef uint64_t (*roket_mix_fn)(uint64_t, uint64_t);
+    roket_mix_fn fn_by_name = (roket_mix_fn)(void *)GetProcAddress(hExt, "roket_dll_mix");
+    roket_mix_fn fn_by_ord = (roket_mix_fn)(void *)GetProcAddress(hExt, (LPCSTR)(uintptr_t)1);
+    if (fn_by_name == NULL || fn_by_ord != fn_by_name) return 53;
+    if (fn_by_name(4ULL, 13ULL) != 420ULL) return 54;
+    FreeLibrary(hExt);
+
+    const WCHAR *pass_w = L"[TEST:win32-std-crt] PASS (mingw-crt-main+msvcrt+unicode-W+console+LoadLibraryW+advapi32-reg)\n";
+    DWORD wc_written = 0;
+    if (!WriteConsoleW(hConOut, pass_w, (DWORD)wcslen(pass_w), &wc_written, NULL)
+        || wc_written != (DWORD)wcslen(pass_w)) {
+        return 55;
+    }
     free(buf);
     return 0;
 }

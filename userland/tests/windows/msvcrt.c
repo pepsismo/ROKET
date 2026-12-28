@@ -177,6 +177,90 @@ __declspec(dllexport) int atoi(const char *s) {
     return val * sign;
 }
 
+/* ---------- Wide-Character String Routines (<wchar.h>) ---------- */
+
+typedef uint16_t roket_wchar_t;
+
+__declspec(dllexport) size_t wcslen(const roket_wchar_t *s) {
+    size_t n = 0;
+    while (s[n] != 0) n++;
+    return n;
+}
+
+__declspec(dllexport) roket_wchar_t *wcscpy(roket_wchar_t *dst, const roket_wchar_t *src) {
+    size_t i = 0;
+    while ((dst[i] = src[i]) != 0) i++;
+    return dst;
+}
+
+__declspec(dllexport) roket_wchar_t *wcsncpy(roket_wchar_t *dst, const roket_wchar_t *src, size_t n) {
+    size_t i = 0;
+    while (i < n && src[i] != 0) {
+        dst[i] = src[i];
+        i++;
+    }
+    while (i < n) dst[i++] = 0;
+    return dst;
+}
+
+__declspec(dllexport) roket_wchar_t *wcscat(roket_wchar_t *dst, const roket_wchar_t *src) {
+    size_t dlen = wcslen(dst);
+    wcscpy(dst + dlen, src);
+    return dst;
+}
+
+__declspec(dllexport) int wcscmp(const roket_wchar_t *a, const roket_wchar_t *b) {
+    size_t i = 0;
+    while (a[i] != 0 && a[i] == b[i]) i++;
+    return (int)a[i] - (int)b[i];
+}
+
+__declspec(dllexport) int wcsncmp(const roket_wchar_t *a, const roket_wchar_t *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i] || a[i] == 0) {
+            return (int)a[i] - (int)b[i];
+        }
+    }
+    return 0;
+}
+
+__declspec(dllexport) int _wcsicmp(const roket_wchar_t *a, const roket_wchar_t *b) {
+    size_t i = 0;
+    for (;; i++) {
+        roket_wchar_t ca = a[i];
+        roket_wchar_t cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (roket_wchar_t)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (roket_wchar_t)(cb + 32);
+        if (ca != cb || ca == 0) return (int)ca - (int)cb;
+    }
+}
+
+__declspec(dllexport) roket_wchar_t *wcschr(const roket_wchar_t *s, roket_wchar_t c) {
+    while (*s != 0) {
+        if (*s == c) return (roket_wchar_t *)s;
+        s++;
+    }
+    return (c == 0) ? (roket_wchar_t *)s : NULL;
+}
+
+__declspec(dllexport) roket_wchar_t *wcsrchr(const roket_wchar_t *s, roket_wchar_t c) {
+    const roket_wchar_t *last = NULL;
+    while (*s != 0) {
+        if (*s == c) last = s;
+        s++;
+    }
+    return (c == 0) ? (roket_wchar_t *)s : (roket_wchar_t *)last;
+}
+
+__declspec(dllexport) roket_wchar_t *wcsstr(const roket_wchar_t *hay, const roket_wchar_t *needle) {
+    size_t nlen = wcslen(needle);
+    if (nlen == 0) return (roket_wchar_t *)hay;
+    for (size_t i = 0; hay[i] != 0; i++) {
+        if (wcsncmp(hay + i, needle, nlen) == 0) return (roket_wchar_t *)(hay + i);
+    }
+    return NULL;
+}
+
 /* ---------- 16-Byte-Aligned Heap (malloc / calloc / realloc / free) ---------- */
 
 #define MALLOC_HDR_MAGIC 0x524B544D414C4C43ULL

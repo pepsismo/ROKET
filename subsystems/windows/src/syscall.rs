@@ -79,6 +79,32 @@ const SSN_K32_GET_MODULE_HANDLE_A: u64 = 0x1058;
 const SSN_K32_LOAD_LIBRARY_A: u64 = 0x1059;
 const SSN_K32_GET_PROC_ADDRESS: u64 = 0x105A;
 const SSN_K32_GET_EXIT_CODE_PROCESS: u64 = 0x105B;
+const SSN_K32_MULTI_BYTE_TO_WIDE_CHAR: u64 = 0x105C;
+const SSN_K32_WIDE_CHAR_TO_MULTI_BYTE: u64 = 0x105D;
+const SSN_K32_CREATE_FILE_W: u64 = 0x105E;
+const SSN_K32_DELETE_FILE_W: u64 = 0x105F;
+const SSN_K32_CREATE_DIRECTORY_W: u64 = 0x1060;
+const SSN_K32_REMOVE_DIR_W: u64 = 0x1061;
+const SSN_K32_GET_FILE_ATTR_W: u64 = 0x1062;
+const SSN_K32_GET_CURRENT_DIRECTORY_W: u64 = 0x1063;
+const SSN_K32_SET_CURRENT_DIRECTORY_W: u64 = 0x1064;
+const SSN_K32_GET_ENV_VAR_W: u64 = 0x1065;
+const SSN_K32_GET_MODULE_HANDLE_W: u64 = 0x1066;
+const SSN_K32_LOAD_LIBRARY_W: u64 = 0x1067;
+const SSN_K32_GET_MODULE_FILE_NAME_A: u64 = 0x1068;
+const SSN_K32_GET_MODULE_FILE_NAME_W: u64 = 0x1069;
+const SSN_K32_GET_CONSOLE_MODE: u64 = 0x106A;
+const SSN_K32_SET_CONSOLE_MODE: u64 = 0x106B;
+const SSN_K32_WRITE_CONSOLE_A: u64 = 0x106C;
+const SSN_K32_WRITE_CONSOLE_W: u64 = 0x106D;
+const SSN_K32_READ_CONSOLE_A: u64 = 0x106E;
+const SSN_K32_READ_CONSOLE_W: u64 = 0x106F;
+const SSN_K32_GET_CONSOLE_SCREEN_BUFFER_INFO: u64 = 0x1070;
+const SSN_ADV_REG_CREATE_KEY_EX_W: u64 = 0x1071;
+const SSN_ADV_REG_OPEN_KEY_EX_W: u64 = 0x1072;
+const SSN_ADV_REG_SET_VALUE_EX_W: u64 = 0x1073;
+const SSN_ADV_REG_QUERY_VALUE_EX_W: u64 = 0x1074;
+const SSN_ADV_REG_DELETE_VALUE_W: u64 = 0x1075;
 
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
@@ -92,7 +118,17 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_BROKEN_PIPE: u32 = 109;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+
+const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+const ENABLE_LINE_INPUT: u32 = 0x0002;
+const ENABLE_ECHO_INPUT: u32 = 0x0004;
+const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
+const ENABLE_WRAP_AT_EOL_OUTPUT: u32 = 0x0002;
 const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
 
 const PAGE_WRITECOPY: u32 = 0x08;
@@ -147,6 +183,39 @@ struct MemoryBasicInformation64 {
 const _: () = assert!(size_of::<MemoryBasicInformation64>() == 48);
 const _: () = assert!(offset_of!(MemoryBasicInformation64, region_size) == 0x18);
 const _: () = assert!(offset_of!(MemoryBasicInformation64, protect) == 0x24);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinCoord {
+    x: i16,
+    y: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinSmallRect {
+    left: i16,
+    top: i16,
+    right: i16,
+    bottom: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ConsoleScreenBufferInfo {
+    dw_size: WinCoord,
+    dw_cursor_position: WinCoord,
+    w_attributes: u16,
+    sr_window: WinSmallRect,
+    dw_maximum_window_size: WinCoord,
+}
+
+const _: () = assert!(size_of::<WinCoord>() == 4);
+const _: () = assert!(size_of::<WinSmallRect>() == 8);
+const _: () = assert!(size_of::<ConsoleScreenBufferInfo>() == 22);
+const _: () = assert!(offset_of!(ConsoleScreenBufferInfo, w_attributes) == 8);
+const _: () = assert!(offset_of!(ConsoleScreenBufferInfo, sr_window) == 10);
+const _: () = assert!(offset_of!(ConsoleScreenBufferInfo, dw_maximum_window_size) == 18);
 
 const _: () = assert!(size_of::<Win32FindDataA>() == 320);
 const _: () = assert!(offset_of!(Win32FindDataA, n_file_size_low) == 32);
@@ -2256,8 +2325,54 @@ fn k32_virtual_query(ops: &dyn SyscallHost, addr: u64, buf_ptr: u64, len_raw: u6
     size_of::<MemoryBasicInformation64>() as u64
 }
 
-fn k32_get_module_handle_a(ops: &dyn SyscallHost, name_ptr: u64) -> u64 {
+fn is_builtin_system_dll(name: &str) -> bool {
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    base.eq_ignore_ascii_case("kernel32.dll")
+        || base.eq_ignore_ascii_case("kernel32")
+        || base.eq_ignore_ascii_case("kernelbase.dll")
+        || base.eq_ignore_ascii_case("kernelbase")
+        || base.eq_ignore_ascii_case("ntdll.dll")
+        || base.eq_ignore_ascii_case("ntdll")
+        || base.eq_ignore_ascii_case("advapi32.dll")
+        || base.eq_ignore_ascii_case("advapi32")
+        || base.eq_ignore_ascii_case("user32.dll")
+        || base.eq_ignore_ascii_case("user32")
+        || base.eq_ignore_ascii_case("gdi32.dll")
+        || base.eq_ignore_ascii_case("gdi32")
+        || base.eq_ignore_ascii_case("ws2_32.dll")
+        || base.eq_ignore_ascii_case("ws2_32")
+}
+
+fn k32_get_module_handle_by_str(ops: &dyn SyscallHost, name: &str) -> u64 {
     const STUB_BASE: u64 = 0x0000_7FFF_D000_0000;
+    if is_builtin_system_dll(name) {
+        return STUB_BASE;
+    }
+    if let Some(base) = ops.find_loaded_module(name) {
+        return base;
+    }
+    set_teb_last_error(ops, ERROR_MOD_NOT_FOUND);
+    0
+}
+
+fn k32_load_library_by_str(ops: &dyn SyscallHost, name: &str) -> u64 {
+    const STUB_BASE: u64 = 0x0000_7FFF_D000_0000;
+    if is_builtin_system_dll(name) {
+        return STUB_BASE;
+    }
+    if let Some(base) = ops.find_loaded_module(name) {
+        return base;
+    }
+    match ops.load_library(name) {
+        Ok(base) => base,
+        Err(_) => {
+            set_teb_last_error(ops, ERROR_MOD_NOT_FOUND);
+            0
+        }
+    }
+}
+
+fn k32_get_module_handle_a(ops: &dyn SyscallHost, name_ptr: u64) -> u64 {
     if name_ptr == 0 {
         return read_user_u64(ops, PEB_USER_VADDR + 0x10).unwrap_or(0x0000_0002_0000_0000);
     }
@@ -2269,36 +2384,1215 @@ fn k32_get_module_handle_a(ops: &dyn SyscallHost, name_ptr: u64) -> u64 {
     let Ok(name) = core::str::from_utf8(&nbuf[..nlen]) else {
         return 0;
     };
-    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
-    if base.eq_ignore_ascii_case("kernel32.dll")
-        || base.eq_ignore_ascii_case("kernel32")
-        || base.eq_ignore_ascii_case("kernelbase.dll")
-        || base.eq_ignore_ascii_case("ntdll.dll")
-        || base.eq_ignore_ascii_case("ntdll")
-        || base.eq_ignore_ascii_case("advapi32.dll")
-        || base.eq_ignore_ascii_case("user32.dll")
-        || base.eq_ignore_ascii_case("gdi32.dll")
-        || base.eq_ignore_ascii_case("ws2_32.dll")
-    {
-        return STUB_BASE;
-    }
-    set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
-    0
+    k32_get_module_handle_by_str(ops, name)
 }
 
-fn k32_get_proc_address(ops: &dyn SyscallHost, _hmod: u64, proc_name_ptr: u64) -> u64 {
+fn k32_load_library_a(ops: &dyn SyscallHost, name_ptr: u64) -> u64 {
+    if name_ptr == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut nbuf = [0u8; 256];
+    let Some(nlen) = read_user_cstr_256(ops, name_ptr, &mut nbuf) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(name) = core::str::from_utf8(&nbuf[..nlen]) else {
+        return 0;
+    };
+    k32_load_library_by_str(ops, name)
+}
+
+fn k32_get_proc_address(ops: &dyn SyscallHost, hmod: u64, proc_name_ptr: u64) -> u64 {
     const STUB_BASE: u64 = 0x0000_7FFF_D000_0000;
-    if proc_name_ptr < 0x10000 {
+    if proc_name_ptr == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // Ordinal lookup: HIWORD(lpProcName) == 0 (`proc_name_ptr < 0x10000`).
+    if proc_name_ptr < 0x1_0000 {
+        let ord = proc_name_ptr as u16;
+        if let Some(addr) = ops.resolve_module_proc(hmod, None, ord) {
+            return addr;
+        }
+        set_teb_last_error(ops, ERROR_PROC_NOT_FOUND);
         return 0;
     }
     let mut nbuf = [0u8; 256];
     let Some(nlen) = read_user_cstr_256(ops, proc_name_ptr, &mut nbuf) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
         return 0;
     };
     let Ok(fn_name) = core::str::from_utf8(&nbuf[..nlen]) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
         return 0;
     };
-    crate::lookup_builtin_export(fn_name, STUB_BASE).unwrap_or(0)
+    if hmod == 0 || hmod == STUB_BASE {
+        if let Some(addr) = crate::lookup_builtin_export(fn_name, STUB_BASE) {
+            return addr;
+        }
+    }
+    if let Some(addr) = ops.resolve_module_proc(hmod, Some(fn_name), 0) {
+        return addr;
+    }
+    if let Some(addr) = crate::lookup_builtin_export(fn_name, STUB_BASE) {
+        return addr;
+    }
+    set_teb_last_error(ops, ERROR_PROC_NOT_FOUND);
+    0
+}
+
+/// Encodes UTF-8 (or Latin-1 when `code_page != 65001` and invalid UTF-8) bytes into UTF-16LE.
+/// When `dst` is `None`, computes and returns only the required UTF-16 code-unit count.
+pub(crate) fn encode_mb_to_utf16(
+    code_page: u32,
+    src: &[u8],
+    mut dst: Option<&mut [u16]>,
+) -> Result<usize, u32> {
+    let mut out_idx = 0usize;
+    if code_page == 65001 || core::str::from_utf8(src).is_ok() {
+        let Ok(s) = core::str::from_utf8(src) else {
+            return Err(ERROR_NO_UNICODE_TRANSLATION);
+        };
+        for ch in s.chars() {
+            let mut tmp = [0u16; 2];
+            let units = ch.encode_utf16(&mut tmp);
+            if let Some(ref mut out) = dst {
+                if out_idx + units.len() > out.len() {
+                    return Err(ERROR_INSUFFICIENT_BUFFER);
+                }
+                for &u in units.iter() {
+                    out[out_idx] = u;
+                    out_idx += 1;
+                }
+            } else {
+                out_idx += units.len();
+            }
+        }
+    } else {
+        for &b in src {
+            if let Some(ref mut out) = dst {
+                if out_idx >= out.len() {
+                    return Err(ERROR_INSUFFICIENT_BUFFER);
+                }
+                out[out_idx] = u16::from(b);
+            }
+            out_idx += 1;
+        }
+    }
+    Ok(out_idx)
+}
+
+/// Decodes UTF-16 code units (including UTF-16 surrogate pairs) into UTF-8 bytes.
+/// When `dst` is `None`, computes and returns only the required byte count.
+pub(crate) fn encode_utf16_to_utf8(
+    src: &[u16],
+    mut dst: Option<&mut [u8]>,
+) -> Result<usize, u32> {
+    let mut out_idx = 0usize;
+    for decoded in char::decode_utf16(src.iter().copied()) {
+        let ch = decoded.unwrap_or('\u{FFFD}');
+        let mut tmp = [0u8; 4];
+        let enc = ch.encode_utf8(&mut tmp).as_bytes();
+        if let Some(ref mut out) = dst {
+            if out_idx + enc.len() > out.len() {
+                return Err(ERROR_INSUFFICIENT_BUFFER);
+            }
+            out[out_idx..out_idx + enc.len()].copy_from_slice(enc);
+        }
+        out_idx += enc.len();
+    }
+    Ok(out_idx)
+}
+
+/// Reads a NUL-terminated UTF-16LE user string (`LPCWSTR`) and converts it to UTF-8 in `out`.
+/// Set `allow_empty = true` for optional empty strings (`L""`, e.g. registry default value).
+fn read_user_wstr_utf8(
+    ops: &dyn SyscallHost,
+    ptr: u64,
+    out: &mut [u8],
+    allow_empty: bool,
+) -> Option<usize> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut wbuf = [0u16; 260];
+    let mut wlen = 0usize;
+    while wlen < wbuf.len() {
+        let mut raw = [0u8; 2];
+        ops.copy_from_user(&mut raw, ptr.checked_add((wlen * 2) as u64)?)
+            .ok()?;
+        let u = u16::from_le_bytes(raw);
+        if u == 0 {
+            break;
+        }
+        wbuf[wlen] = u;
+        wlen += 1;
+    }
+    if wlen == wbuf.len() || (!allow_empty && wlen == 0) {
+        return None;
+    }
+    encode_utf16_to_utf8(&wbuf[..wlen], Some(out)).ok()
+}
+
+fn write_user_utf16_slice(ops: &dyn SyscallHost, dst_ptr: u64, units: &[u16]) -> Result<(), ()> {
+    let mut chunk = [0u8; 128];
+    let mut idx = 0usize;
+    while idx < units.len() {
+        let take = (units.len() - idx).min(64);
+        for k in 0..take {
+            let le = units[idx + k].to_le_bytes();
+            chunk[k * 2] = le[0];
+            chunk[k * 2 + 1] = le[1];
+        }
+        let addr = dst_ptr.checked_add((idx * 2) as u64).ok_or(())?;
+        ops.copy_to_user(addr, &chunk[..take * 2]).map_err(|_| ())?;
+        idx += take;
+    }
+    Ok(())
+}
+
+fn k32_multi_byte_to_wide_char(
+    ops: &dyn SyscallHost,
+    code_page_raw: u64,
+    _flags_raw: u64,
+    mb_ptr: u64,
+    cb_mb_raw: u64,
+    user_rsp: u64,
+) -> u64 {
+    let Ok(wc_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(cch_wc_u64) = read_user_u64(ops, user_rsp.wrapping_add(0x30)) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let cb_mb = cb_mb_raw as i32;
+    let cch_wc = cch_wc_u64 as i32;
+    if mb_ptr == 0 || cb_mb == 0 || cch_wc < 0 || (cch_wc > 0 && wc_ptr == 0) {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    let mut src_buf = [0u8; 512];
+    let src_len = if cb_mb < 0 {
+        let mut n = 0usize;
+        loop {
+            if n >= src_buf.len() {
+                set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let mut b = [0u8; 1];
+            if ops.copy_from_user(&mut b, mb_ptr.wrapping_add(n as u64)).is_err() {
+                set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            src_buf[n] = b[0];
+            n += 1;
+            if b[0] == 0 {
+                break;
+            }
+        }
+        n
+    } else {
+        let n = (cb_mb as usize).min(src_buf.len());
+        if ops.copy_from_user(&mut src_buf[..n], mb_ptr).is_err() {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        n
+    };
+
+    let code_page = code_page_raw as u32;
+    if cch_wc == 0 {
+        return match encode_mb_to_utf16(code_page, &src_buf[..src_len], None) {
+            Ok(needed) => needed as u64,
+            Err(err) => {
+                set_teb_last_error(ops, err);
+                0
+            }
+        };
+    }
+
+    let mut wout = [0u16; 512];
+    let cap = (cch_wc as usize).min(wout.len());
+    match encode_mb_to_utf16(code_page, &src_buf[..src_len], Some(&mut wout[..cap])) {
+        Ok(written) => {
+            if write_user_utf16_slice(ops, wc_ptr, &wout[..written]).is_err() {
+                set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            written as u64
+        }
+        Err(err) => {
+            set_teb_last_error(ops, err);
+            0
+        }
+    }
+}
+
+fn k32_wide_char_to_multi_byte(
+    ops: &dyn SyscallHost,
+    _code_page_raw: u64,
+    _flags_raw: u64,
+    wc_ptr: u64,
+    cch_wc_raw: u64,
+    user_rsp: u64,
+) -> u64 {
+    let Ok(mb_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(cb_mb_u64) = read_user_u64(ops, user_rsp.wrapping_add(0x30)) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let used_def_ptr = read_user_u64(ops, user_rsp.wrapping_add(0x40)).unwrap_or(0);
+    let cch_wc = cch_wc_raw as i32;
+    let cb_mb = cb_mb_u64 as i32;
+    if wc_ptr == 0 || cch_wc == 0 || cb_mb < 0 || (cb_mb > 0 && mb_ptr == 0) {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    let mut wsrc = [0u16; 512];
+    let wlen = if cch_wc < 0 {
+        let mut n = 0usize;
+        loop {
+            if n >= wsrc.len() {
+                set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let mut raw = [0u8; 2];
+            if ops
+                .copy_from_user(&mut raw, wc_ptr.wrapping_add((n * 2) as u64))
+                .is_err()
+            {
+                set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let u = u16::from_le_bytes(raw);
+            wsrc[n] = u;
+            n += 1;
+            if u == 0 {
+                break;
+            }
+        }
+        n
+    } else {
+        let n = (cch_wc as usize).min(wsrc.len());
+        for i in 0..n {
+            let mut raw = [0u8; 2];
+            if ops
+                .copy_from_user(&mut raw, wc_ptr.wrapping_add((i * 2) as u64))
+                .is_err()
+            {
+                set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            wsrc[i] = u16::from_le_bytes(raw);
+        }
+        n
+    };
+
+    if used_def_ptr != 0 {
+        let _ = ops.copy_to_user(used_def_ptr, &0u32.to_le_bytes());
+    }
+
+    if cb_mb == 0 {
+        return match encode_utf16_to_utf8(&wsrc[..wlen], None) {
+            Ok(needed) => needed as u64,
+            Err(err) => {
+                set_teb_last_error(ops, err);
+                0
+            }
+        };
+    }
+
+    let mut mb_out = [0u8; 1024];
+    let cap = (cb_mb as usize).min(mb_out.len());
+    match encode_utf16_to_utf8(&wsrc[..wlen], Some(&mut mb_out[..cap])) {
+        Ok(written) => {
+            if ops.copy_to_user(mb_ptr, &mb_out[..written]).is_err() {
+                set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            written as u64
+        }
+        Err(err) => {
+            set_teb_last_error(ops, err);
+            0
+        }
+    }
+}
+
+fn translate_wpath<'a>(
+    ops: &dyn SyscallHost,
+    wpath_ptr: u64,
+    cwd_buf: &mut [u8; 256],
+    vfs_buf: &'a mut [u8; 264],
+) -> Option<&'a str> {
+    let mut utf8_raw = [0u8; 260];
+    let len = read_user_wstr_utf8(ops, wpath_ptr, &mut utf8_raw, false)?;
+    let raw_str = core::str::from_utf8(&utf8_raw[..len]).ok()?;
+    let cwd_opt = ops
+        .get_cwd(cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    translate_win_path(raw_str, cwd_opt, vfs_buf).ok()
+}
+
+fn k32_create_file_w(
+    ops: &dyn SyscallHost,
+    path_ptr: u64,
+    desired_access: u64,
+    user_rsp: u64,
+) -> u64 {
+    if path_ptr == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    let Ok(disp_raw) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        return INVALID_HANDLE_VALUE;
+    };
+    let (create, truncate) = match disp_raw as u32 {
+        1 => (true, false),
+        2 => (true, true),
+        3 => (false, false),
+        4 => (true, false),
+        5 => (false, true),
+        _ => return INVALID_HANDLE_VALUE,
+    };
+    let mut cwd_buf = [0u8; 256];
+    let mut vfs_buf = [0u8; 264];
+    let Some(vfs_path) = translate_wpath(ops, path_ptr, &mut cwd_buf, &mut vfs_buf) else {
+        set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    };
+    let access = desired_access as u32;
+    let writable = (access & 0x4000_0000) != 0 || (access & 0x1000_0000) != 0 || create || truncate;
+    match ops.open_file(vfs_path, create, truncate, writable) {
+        Ok(kh) => {
+            set_teb_last_error(ops, 0);
+            u64::from(kh) << 2
+        }
+        Err(_) => {
+            set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+fn k32_delete_file_w(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
+    let mut cwd_buf = [0u8; 256];
+    let mut vfs_buf = [0u8; 264];
+    let Some(vfs_path) = translate_wpath(ops, path_ptr, &mut cwd_buf, &mut vfs_buf) else {
+        set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    if ops.remove_path(vfs_path).is_ok() {
+        1
+    } else {
+        set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
+        0
+    }
+}
+
+fn k32_create_directory_w(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
+    let mut cwd_buf = [0u8; 256];
+    let mut vfs_buf = [0u8; 264];
+    let Some(vfs_path) = translate_wpath(ops, path_ptr, &mut cwd_buf, &mut vfs_buf) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    match ops.create_dir(vfs_path) {
+        Ok(()) => 1,
+        Err(HostError::AlreadyExists) => {
+            set_teb_last_error(ops, ERROR_ALREADY_EXISTS);
+            0
+        }
+        Err(_) => {
+            set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
+            0
+        }
+    }
+}
+
+fn k32_remove_directory_w(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
+    let mut cwd_buf = [0u8; 256];
+    let mut vfs_buf = [0u8; 264];
+    let Some(vfs_path) = translate_wpath(ops, path_ptr, &mut cwd_buf, &mut vfs_buf) else {
+        set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    if ops.remove_dir(vfs_path).is_ok() { 1 } else { 0 }
+}
+
+fn k32_get_file_attributes_w(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
+    let mut cwd_buf = [0u8; 256];
+    let mut vfs_buf = [0u8; 264];
+    let Some(vfs_path) = translate_wpath(ops, path_ptr, &mut cwd_buf, &mut vfs_buf) else {
+        set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    };
+    match ops.stat_path(vfs_path) {
+        Some((true, _)) => u64::from(FILE_ATTRIBUTE_DIRECTORY),
+        Some((false, _)) => u64::from(FILE_ATTRIBUTE_ARCHIVE),
+        None => {
+            set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
+            INVALID_FILE_ATTRIBUTES
+        }
+    }
+}
+
+fn k32_get_current_directory_w(ops: &dyn SyscallHost, buf_len_raw: u64, buf_ptr: u64) -> u64 {
+    let cap = buf_len_raw as u32 as usize;
+    let mut neutral = [0u8; 256];
+    let Ok(nlen) = ops.get_cwd(&mut neutral) else {
+        return 0;
+    };
+    let Ok(nstr) = core::str::from_utf8(&neutral[..nlen]) else {
+        return 0;
+    };
+    let mut dos = [0u8; 260];
+    let Ok(dlen) = neutral_to_dos_path(nstr, &mut dos) else {
+        return 0;
+    };
+    let mut wdos = [0u16; 264];
+    let Ok(wlen) = encode_mb_to_utf16(65001, &dos[..dlen], Some(&mut wdos[..262])) else {
+        return 0;
+    };
+    if cap <= wlen {
+        return (wlen + 1) as u64;
+    }
+    if buf_ptr == 0 {
+        return 0;
+    }
+    wdos[wlen] = 0;
+    if write_user_utf16_slice(ops, buf_ptr, &wdos[..wlen + 1]).is_err() {
+        return 0;
+    }
+    wlen as u64
+}
+
+fn k32_set_current_directory_w(ops: &dyn SyscallHost, path_ptr: u64) -> u64 {
+    let mut cwd_buf = [0u8; 256];
+    let mut vfs_buf = [0u8; 264];
+    let Some(vfs_path) = translate_wpath(ops, path_ptr, &mut cwd_buf, &mut vfs_buf) else {
+        set_teb_last_error(ops, crate::registry::ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    if ops.set_cwd(vfs_path).is_ok() { 1 } else { 0 }
+}
+
+fn k32_get_environment_variable_w(
+    ops: &dyn SyscallHost,
+    name_ptr: u64,
+    buf_ptr: u64,
+    size_raw: u64,
+) -> u64 {
+    let mut name_utf8 = [0u8; 256];
+    let Some(name_len) = read_user_wstr_utf8(ops, name_ptr, &mut name_utf8, false) else {
+        return 0;
+    };
+    let Ok(target_name) = core::str::from_utf8(&name_utf8[..name_len]) else {
+        return 0;
+    };
+    let buf_cap = size_raw as u32 as usize;
+
+    let Some(peb) = current_peb_vaddr(ops) else {
+        return 0;
+    };
+    let Ok(params_ptr) = read_user_u64(ops, peb.wrapping_add(0x20)) else {
+        return 0;
+    };
+    if params_ptr == 0 {
+        return 0;
+    }
+    let Ok(env_ptr) = read_user_u64(ops, params_ptr.wrapping_add(0x80)) else {
+        return 0;
+    };
+    if env_ptr == 0 {
+        return 0;
+    }
+
+    let mut cur = env_ptr;
+    let mut wentry = [0u16; 260];
+    for _ in 0..64 {
+        let mut elen = 0usize;
+        while elen < wentry.len() {
+            let mut w = [0u8; 2];
+            if ops.copy_from_user(&mut w, cur).is_err() {
+                return 0;
+            }
+            cur = cur.wrapping_add(2);
+            let ch = u16::from_le_bytes(w);
+            if ch == 0 {
+                break;
+            }
+            wentry[elen] = ch;
+            elen += 1;
+        }
+        if elen == 0 {
+            break;
+        }
+        let Some(eq_idx) = wentry[..elen].iter().position(|&c| c == b'=' as u16) else {
+            continue;
+        };
+        let mut key_utf8 = [0u8; 128];
+        let Ok(klen) = encode_utf16_to_utf8(&wentry[..eq_idx], Some(&mut key_utf8)) else {
+            continue;
+        };
+        let Ok(kstr) = core::str::from_utf8(&key_utf8[..klen]) else {
+            continue;
+        };
+        if kstr.eq_ignore_ascii_case(target_name) {
+            let val_units = &wentry[eq_idx + 1..elen];
+            if buf_cap <= val_units.len() {
+                return (val_units.len() + 1) as u64;
+            }
+            if buf_ptr == 0 {
+                return 0;
+            }
+            let mut wout = [0u16; 261];
+            wout[..val_units.len()].copy_from_slice(val_units);
+            wout[val_units.len()] = 0;
+            if write_user_utf16_slice(ops, buf_ptr, &wout[..val_units.len() + 1]).is_err() {
+                return 0;
+            }
+            return val_units.len() as u64;
+        }
+    }
+    set_teb_last_error(ops, 203); // ERROR_ENVVAR_NOT_FOUND
+    0
+}
+
+fn k32_get_module_handle_w(ops: &dyn SyscallHost, name_ptr: u64) -> u64 {
+    if name_ptr == 0 {
+        let peb = current_peb_vaddr(ops).unwrap_or(PEB_USER_VADDR);
+        return read_user_u64(ops, peb.wrapping_add(0x10)).unwrap_or(0x0000_0002_0000_0000);
+    }
+    let mut nbuf = [0u8; 256];
+    let Some(nlen) = read_user_wstr_utf8(ops, name_ptr, &mut nbuf, false) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(name) = core::str::from_utf8(&nbuf[..nlen]) else {
+        return 0;
+    };
+    k32_get_module_handle_by_str(ops, name)
+}
+
+fn k32_load_library_w(ops: &dyn SyscallHost, name_ptr: u64) -> u64 {
+    let mut nbuf = [0u8; 256];
+    let Some(nlen) = read_user_wstr_utf8(ops, name_ptr, &mut nbuf, false) else {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(name) = core::str::from_utf8(&nbuf[..nlen]) else {
+        return 0;
+    };
+    k32_load_library_by_str(ops, name)
+}
+
+fn resolve_module_dos_path(ops: &dyn SyscallHost, hmod: u64, dos_out: &mut [u8; 260]) -> Option<usize> {
+    const STUB_BASE: u64 = 0x0000_7FFF_D000_0000;
+    let peb = current_peb_vaddr(ops).unwrap_or(PEB_USER_VADDR);
+    let exe_base = read_user_u64(ops, peb.wrapping_add(0x10)).unwrap_or(0x0000_0002_0000_0000);
+    let query_mod = if hmod == exe_base { 0 } else { hmod };
+    if query_mod == STUB_BASE {
+        let s = b"C:\\Windows\\System32\\kernel32.dll";
+        dos_out[..s.len()].copy_from_slice(s);
+        return Some(s.len());
+    }
+    let mut vfs_buf = [0u8; 256];
+    let n = ops.get_module_path(query_mod, &mut vfs_buf).ok()?;
+    let vfs_str = core::str::from_utf8(&vfs_buf[..n]).ok()?;
+    neutral_to_dos_path(vfs_str, dos_out).ok()
+}
+
+fn k32_get_module_file_name_a(ops: &dyn SyscallHost, hmod: u64, buf_ptr: u64, size_raw: u64) -> u64 {
+    let cap = size_raw as u32 as usize;
+    if buf_ptr == 0 || cap == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut dos = [0u8; 260];
+    let Some(dlen) = resolve_module_dos_path(ops, hmod, &mut dos) else {
+        set_teb_last_error(ops, ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    let mut out = [0u8; 261];
+    if dlen < cap {
+        out[..dlen].copy_from_slice(&dos[..dlen]);
+        out[dlen] = 0;
+        if ops.copy_to_user(buf_ptr, &out[..dlen + 1]).is_err() {
+            return 0;
+        }
+        set_teb_last_error(ops, 0);
+        dlen as u64
+    } else {
+        let copy_n = (cap - 1).min(260);
+        out[..copy_n].copy_from_slice(&dos[..copy_n]);
+        out[copy_n] = 0;
+        if ops.copy_to_user(buf_ptr, &out[..copy_n + 1]).is_err() {
+            return 0;
+        }
+        set_teb_last_error(ops, ERROR_INSUFFICIENT_BUFFER);
+        cap as u64
+    }
+}
+
+fn k32_get_module_file_name_w(ops: &dyn SyscallHost, hmod: u64, buf_ptr: u64, size_raw: u64) -> u64 {
+    let cap = size_raw as u32 as usize;
+    if buf_ptr == 0 || cap == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut dos = [0u8; 260];
+    let Some(dlen) = resolve_module_dos_path(ops, hmod, &mut dos) else {
+        set_teb_last_error(ops, ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    let mut wdos = [0u16; 262];
+    let Ok(wlen) = encode_mb_to_utf16(65001, &dos[..dlen], Some(&mut wdos[..260])) else {
+        return 0;
+    };
+    if wlen < cap {
+        wdos[wlen] = 0;
+        if write_user_utf16_slice(ops, buf_ptr, &wdos[..wlen + 1]).is_err() {
+            return 0;
+        }
+        set_teb_last_error(ops, 0);
+        wlen as u64
+    } else {
+        let copy_n = (cap - 1).min(260);
+        wdos[copy_n] = 0;
+        if write_user_utf16_slice(ops, buf_ptr, &wdos[..copy_n + 1]).is_err() {
+            return 0;
+        }
+        set_teb_last_error(ops, ERROR_INSUFFICIENT_BUFFER);
+        cap as u64
+    }
+}
+
+fn k32_get_console_mode(ops: &dyn SyscallHost, handle_raw: u64, mode_out_ptr: u64) -> u64 {
+    if mode_out_ptr == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let Ok((raw, echo)) = ops.console_get_mode(kh) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mode: u32 = if kh == 0 {
+        if raw {
+            0
+        } else {
+            ENABLE_PROCESSED_INPUT
+                | ENABLE_LINE_INPUT
+                | if echo { ENABLE_ECHO_INPUT } else { 0 }
+        }
+    } else {
+        ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT
+    };
+    if ops.copy_to_user(mode_out_ptr, &mode.to_le_bytes()).is_err() {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn k32_set_console_mode(ops: &dyn SyscallHost, handle_raw: u64, mode_raw: u64) -> u64 {
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mode = mode_raw as u32;
+    if kh == 0 {
+        let raw = (mode & ENABLE_LINE_INPUT) == 0;
+        let echo = (mode & ENABLE_ECHO_INPUT) != 0;
+        if ops.console_set_mode(kh, raw, echo).is_err() {
+            set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+            return 0;
+        }
+    } else if ops.console_get_mode(kh).is_err() {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    1
+}
+
+fn k32_write_console_a(
+    ops: &dyn SyscallHost,
+    handle_raw: u64,
+    buf_ptr: u64,
+    chars_raw: u64,
+    written_ptr: u64,
+) -> u64 {
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let count = chars_raw as u32 as usize;
+    if count > 0 && buf_ptr == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut done = 0usize;
+    let mut chunk = [0u8; IO_CHUNK_SIZE];
+    while done < count {
+        let step = (count - done).min(IO_CHUNK_SIZE);
+        if ops
+            .copy_from_user(&mut chunk[..step], buf_ptr.wrapping_add(done as u64))
+            .is_err()
+        {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        match ops.write_handle(kh, &chunk[..step]) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(_) => {
+                set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+                return 0;
+            }
+        }
+    }
+    if written_ptr != 0
+        && ops
+            .copy_to_user(written_ptr, &(done as u32).to_le_bytes())
+            .is_err()
+    {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn k32_write_console_w(
+    ops: &dyn SyscallHost,
+    handle_raw: u64,
+    buf_ptr: u64,
+    chars_raw: u64,
+    written_ptr: u64,
+) -> u64 {
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let count = chars_raw as u32 as usize;
+    if count > 0 && buf_ptr == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut done_wchars = 0usize;
+    let mut wchunk = [0u16; 128];
+    let mut u8chunk = [0u8; 512];
+    while done_wchars < count {
+        let mut step = (count - done_wchars).min(128);
+        for i in 0..step {
+            let mut raw = [0u8; 2];
+            if ops
+                .copy_from_user(
+                    &mut raw,
+                    buf_ptr.wrapping_add(((done_wchars + i) * 2) as u64),
+                )
+                .is_err()
+            {
+                set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            wchunk[i] = u16::from_le_bytes(raw);
+        }
+        // Avoid splitting a trailing UTF-16 high surrogate across chunk boundaries.
+        if step > 1 && done_wchars + step < count && (0xD800..=0xDBFF).contains(&wchunk[step - 1]) {
+            step -= 1;
+        }
+        let Ok(u8len) = encode_utf16_to_utf8(&wchunk[..step], Some(&mut u8chunk)) else {
+            set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if u8len > 0 && ops.write_handle(kh, &u8chunk[..u8len]).is_err() {
+            set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        done_wchars += step;
+    }
+    if written_ptr != 0
+        && ops
+            .copy_to_user(written_ptr, &(done_wchars as u32).to_le_bytes())
+            .is_err()
+    {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn k32_read_console_a(
+    ops: &dyn SyscallHost,
+    handle_raw: u64,
+    buf_ptr: u64,
+    chars_raw: u64,
+    read_ptr: u64,
+) -> u64 {
+    k32_read_file(ops, handle_raw, buf_ptr, chars_raw, read_ptr)
+}
+
+fn k32_read_console_w(
+    ops: &dyn SyscallHost,
+    handle_raw: u64,
+    buf_ptr: u64,
+    chars_raw: u64,
+    read_ptr: u64,
+) -> u64 {
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let max_chars = (chars_raw as u32 as usize).min(256);
+    if max_chars == 0 {
+        if read_ptr != 0 {
+            let _ = ops.copy_to_user(read_ptr, &0u32.to_le_bytes());
+        }
+        return 1;
+    }
+    if buf_ptr == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut raw = [0u8; 256];
+    let Ok(got) = ops.read_handle(kh, &mut raw[..max_chars]) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mut wout = [0u16; 256];
+    let wlen = encode_mb_to_utf16(65001, &raw[..got], Some(&mut wout[..max_chars])).unwrap_or(0);
+    if write_user_utf16_slice(ops, buf_ptr, &wout[..wlen]).is_err() {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if read_ptr != 0
+        && ops
+            .copy_to_user(read_ptr, &(wlen as u32).to_le_bytes())
+            .is_err()
+    {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn k32_get_console_screen_buffer_info(ops: &dyn SyscallHost, handle_raw: u64, info_ptr: u64) -> u64 {
+    if info_ptr == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let Ok((cols_u16, rows_u16)) = ops.console_get_size(kh) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let cols = (cols_u16 as i16).max(80);
+    let rows = (rows_u16 as i16).max(25);
+    let csbi = ConsoleScreenBufferInfo {
+        dw_size: WinCoord { x: cols, y: rows },
+        dw_cursor_position: WinCoord { x: 0, y: 0 },
+        w_attributes: 0x0007,
+        sr_window: WinSmallRect {
+            left: 0,
+            top: 0,
+            right: cols - 1,
+            bottom: rows - 1,
+        },
+        dw_maximum_window_size: WinCoord { x: cols, y: rows },
+    };
+    // SAFETY: `ConsoleScreenBufferInfo` is `#[repr(C)]` (22 bytes) with zero uninitialized padding.
+    let raw = unsafe {
+        core::slice::from_raw_parts(
+            (&csbi as *const ConsoleScreenBufferInfo) as *const u8,
+            size_of::<ConsoleScreenBufferInfo>(),
+        )
+    };
+    if ops.copy_to_user(info_ptr, raw).is_err() {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
+fn adv_reg_create_key_ex_w(
+    ops: &dyn SyscallHost,
+    hkey: u64,
+    subkey_ptr: u64,
+    user_rsp: u64,
+) -> u64 {
+    use crate::registry::{
+        ERROR_INVALID_PARAMETER as REG_EINVAL, ERROR_SUCCESS, REG_CREATED_NEW_KEY,
+        REG_OPENED_EXISTING_KEY,
+    };
+    let Ok(phk_result) = read_user_u64(ops, user_rsp.wrapping_add(0x40)) else {
+        return u64::from(REG_EINVAL);
+    };
+    let disp_ptr = read_user_u64(ops, user_rsp.wrapping_add(0x48)).unwrap_or(0);
+    if phk_result == 0 {
+        return u64::from(REG_EINVAL);
+    }
+    let mut sub_buf = [0u8; 256];
+    let subkey = if subkey_ptr != 0 {
+        let Some(slen) = read_user_wstr_utf8(ops, subkey_ptr, &mut sub_buf, true) else {
+            return u64::from(REG_EINVAL);
+        };
+        let Ok(s) = core::str::from_utf8(&sub_buf[..slen]) else {
+            return u64::from(REG_EINVAL);
+        };
+        s
+    } else {
+        ""
+    };
+    match ops.reg_create_or_open_key(hkey, subkey, true) {
+        Ok((new_hkey, created)) => {
+            if ops.copy_to_user(phk_result, &new_hkey.to_le_bytes()).is_err() {
+                let _ = ops.reg_close_key(new_hkey);
+                return u64::from(REG_EINVAL);
+            }
+            if disp_ptr != 0 {
+                let disp = if created {
+                    REG_CREATED_NEW_KEY
+                } else {
+                    REG_OPENED_EXISTING_KEY
+                };
+                let _ = ops.copy_to_user(disp_ptr, &disp.to_le_bytes());
+            }
+            u64::from(ERROR_SUCCESS)
+        }
+        Err(status) => u64::from(status),
+    }
+}
+
+fn adv_reg_open_key_ex_w(
+    ops: &dyn SyscallHost,
+    hkey: u64,
+    subkey_ptr: u64,
+    user_rsp: u64,
+) -> u64 {
+    use crate::registry::{ERROR_INVALID_PARAMETER as REG_EINVAL, ERROR_SUCCESS};
+    let Ok(phk_result) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        return u64::from(REG_EINVAL);
+    };
+    if phk_result == 0 {
+        return u64::from(REG_EINVAL);
+    }
+    let mut sub_buf = [0u8; 256];
+    let subkey = if subkey_ptr != 0 {
+        let Some(slen) = read_user_wstr_utf8(ops, subkey_ptr, &mut sub_buf, true) else {
+            return u64::from(REG_EINVAL);
+        };
+        let Ok(s) = core::str::from_utf8(&sub_buf[..slen]) else {
+            return u64::from(REG_EINVAL);
+        };
+        s
+    } else {
+        ""
+    };
+    match ops.reg_create_or_open_key(hkey, subkey, false) {
+        Ok((new_hkey, _)) => {
+            if ops.copy_to_user(phk_result, &new_hkey.to_le_bytes()).is_err() {
+                let _ = ops.reg_close_key(new_hkey);
+                return u64::from(REG_EINVAL);
+            }
+            u64::from(ERROR_SUCCESS)
+        }
+        Err(status) => u64::from(status),
+    }
+}
+
+fn adv_reg_set_value_ex_w(
+    ops: &dyn SyscallHost,
+    hkey: u64,
+    val_name_ptr: u64,
+    val_type_raw: u64,
+    user_rsp: u64,
+) -> u64 {
+    use crate::registry::{ERROR_INVALID_PARAMETER as REG_EINVAL, ERROR_SUCCESS};
+    let Ok(data_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        return u64::from(REG_EINVAL);
+    };
+    let Ok(cb_data_u64) = read_user_u64(ops, user_rsp.wrapping_add(0x30)) else {
+        return u64::from(REG_EINVAL);
+    };
+    let cb_data = cb_data_u64 as u32 as usize;
+    if cb_data > 512 || (cb_data > 0 && data_ptr == 0) {
+        return u64::from(REG_EINVAL);
+    }
+    let mut name_buf = [0u8; 256];
+    let val_name = if val_name_ptr != 0 {
+        let Some(nlen) = read_user_wstr_utf8(ops, val_name_ptr, &mut name_buf, true) else {
+            return u64::from(REG_EINVAL);
+        };
+        let Ok(s) = core::str::from_utf8(&name_buf[..nlen]) else {
+            return u64::from(REG_EINVAL);
+        };
+        s
+    } else {
+        ""
+    };
+    let mut data_buf = [0u8; 512];
+    if cb_data > 0 && ops.copy_from_user(&mut data_buf[..cb_data], data_ptr).is_err() {
+        return u64::from(REG_EINVAL);
+    }
+    let val_type = val_type_raw as u32;
+    // REG_SZ (1) and REG_EXPAND_SZ (2): convert UTF-16LE bytes to NUL-terminated UTF-8 in hive.
+    if val_type == 1 || val_type == 2 {
+        let wcount = cb_data / 2;
+        let mut wunits = [0u16; 256];
+        let mut actual_w = 0usize;
+        for i in 0..wcount {
+            let u = u16::from_le_bytes([data_buf[i * 2], data_buf[i * 2 + 1]]);
+            if u == 0 {
+                break;
+            }
+            wunits[actual_w] = u;
+            actual_w += 1;
+        }
+        let mut utf8_val = [0u8; 512];
+        let Ok(ulen) = encode_utf16_to_utf8(&wunits[..actual_w], Some(&mut utf8_val[..511])) else {
+            return u64::from(REG_EINVAL);
+        };
+        utf8_val[ulen] = 0;
+        return match ops.reg_set_value(hkey, None, val_name, val_type, &utf8_val[..ulen + 1]) {
+            Ok(()) => u64::from(ERROR_SUCCESS),
+            Err(status) => u64::from(status),
+        };
+    }
+    match ops.reg_set_value(hkey, None, val_name, val_type, &data_buf[..cb_data]) {
+        Ok(()) => u64::from(ERROR_SUCCESS),
+        Err(status) => u64::from(status),
+    }
+}
+
+fn adv_reg_query_value_ex_w(
+    ops: &dyn SyscallHost,
+    hkey: u64,
+    val_name_ptr: u64,
+    type_ptr: u64,
+    user_rsp: u64,
+) -> u64 {
+    use crate::registry::{
+        ERROR_INVALID_PARAMETER as REG_EINVAL, ERROR_MORE_DATA, ERROR_SUCCESS,
+    };
+    let Ok(data_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        return u64::from(REG_EINVAL);
+    };
+    let Ok(cb_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x30)) else {
+        return u64::from(REG_EINVAL);
+    };
+    if data_ptr != 0 && cb_ptr == 0 {
+        return u64::from(REG_EINVAL);
+    }
+    let mut name_buf = [0u8; 256];
+    let val_name = if val_name_ptr != 0 {
+        let Some(nlen) = read_user_wstr_utf8(ops, val_name_ptr, &mut name_buf, true) else {
+            return u64::from(REG_EINVAL);
+        };
+        let Ok(s) = core::str::from_utf8(&name_buf[..nlen]) else {
+            return u64::from(REG_EINVAL);
+        };
+        s
+    } else {
+        ""
+    };
+
+    let mut caller_cap = 0usize;
+    if cb_ptr != 0 {
+        let mut raw_cb = [0u8; 4];
+        if ops.copy_from_user(&mut raw_cb, cb_ptr).is_err() {
+            return u64::from(REG_EINVAL);
+        }
+        caller_cap = u32::from_le_bytes(raw_cb) as usize;
+    }
+
+    let mut val_buf = [0u8; 512];
+    let (vtype, vlen) = match ops.reg_query_value(hkey, None, val_name, Some(&mut val_buf)) {
+        Ok(pair) => pair,
+        Err(status) => return u64::from(status),
+    };
+
+    if vtype == 1 || vtype == 2 {
+        let trimmed = val_buf[..vlen]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(vlen);
+        let mut wout = [0u16; 260];
+        let Ok(wchars) = encode_mb_to_utf16(65001, &val_buf[..trimmed], Some(&mut wout[..259]))
+        else {
+            return u64::from(REG_EINVAL);
+        };
+        wout[wchars] = 0;
+        let byte_len = (wchars + 1) * 2;
+        if type_ptr != 0 && ops.copy_to_user(type_ptr, &vtype.to_le_bytes()).is_err() {
+            return u64::from(REG_EINVAL);
+        }
+        if cb_ptr != 0 && ops.copy_to_user(cb_ptr, &(byte_len as u32).to_le_bytes()).is_err() {
+            return u64::from(REG_EINVAL);
+        }
+        if data_ptr == 0 {
+            return u64::from(ERROR_SUCCESS);
+        }
+        if caller_cap < byte_len {
+            return u64::from(ERROR_MORE_DATA);
+        }
+        if write_user_utf16_slice(ops, data_ptr, &wout[..wchars + 1]).is_err() {
+            return u64::from(REG_EINVAL);
+        }
+        return u64::from(ERROR_SUCCESS);
+    }
+
+    if type_ptr != 0 && ops.copy_to_user(type_ptr, &vtype.to_le_bytes()).is_err() {
+        return u64::from(REG_EINVAL);
+    }
+    if cb_ptr != 0 && ops.copy_to_user(cb_ptr, &(vlen as u32).to_le_bytes()).is_err() {
+        return u64::from(REG_EINVAL);
+    }
+    if data_ptr == 0 {
+        return u64::from(ERROR_SUCCESS);
+    }
+    if caller_cap < vlen {
+        return u64::from(ERROR_MORE_DATA);
+    }
+    if vlen > 0 && ops.copy_to_user(data_ptr, &val_buf[..vlen]).is_err() {
+        return u64::from(REG_EINVAL);
+    }
+    u64::from(ERROR_SUCCESS)
+}
+
+fn adv_reg_delete_value_w(ops: &dyn SyscallHost, hkey: u64, val_name_ptr: u64) -> u64 {
+    use crate::registry::{ERROR_INVALID_PARAMETER as REG_EINVAL, ERROR_SUCCESS};
+    let mut name_buf = [0u8; 256];
+    let val_name = if val_name_ptr != 0 {
+        let Some(nlen) = read_user_wstr_utf8(ops, val_name_ptr, &mut name_buf, true) else {
+            return u64::from(REG_EINVAL);
+        };
+        let Ok(s) = core::str::from_utf8(&name_buf[..nlen]) else {
+            return u64::from(REG_EINVAL);
+        };
+        s
+    } else {
+        ""
+    };
+    match ops.reg_delete_value(hkey, None, val_name) {
+        Ok(()) => u64::from(ERROR_SUCCESS),
+        Err(status) => u64::from(status),
+    }
 }
 
 fn k32_create_process_a(
@@ -2648,9 +3942,42 @@ pub fn dispatch64(
         SSN_ADV_REG_CLOSE_KEY => adv_reg_close_key(ops, r10),
         SSN_K32_VIRTUAL_PROTECT => k32_virtual_protect(ops, r10, rdx, r8, r9),
         SSN_K32_VIRTUAL_QUERY => k32_virtual_query(ops, r10, rdx, r8),
-        SSN_K32_GET_MODULE_HANDLE_A | SSN_K32_LOAD_LIBRARY_A => k32_get_module_handle_a(ops, r10),
+        SSN_K32_GET_MODULE_HANDLE_A => k32_get_module_handle_a(ops, r10),
+        SSN_K32_LOAD_LIBRARY_A => k32_load_library_a(ops, r10),
         SSN_K32_GET_PROC_ADDRESS => k32_get_proc_address(ops, r10, rdx),
         SSN_K32_GET_EXIT_CODE_PROCESS => k32_get_exit_code_process(ops, r10, rdx),
+        SSN_K32_MULTI_BYTE_TO_WIDE_CHAR => {
+            k32_multi_byte_to_wide_char(ops, r10, rdx, r8, r9, user_rsp)
+        }
+        SSN_K32_WIDE_CHAR_TO_MULTI_BYTE => {
+            k32_wide_char_to_multi_byte(ops, r10, rdx, r8, r9, user_rsp)
+        }
+        SSN_K32_CREATE_FILE_W => k32_create_file_w(ops, r10, rdx, user_rsp),
+        SSN_K32_DELETE_FILE_W => k32_delete_file_w(ops, r10),
+        SSN_K32_CREATE_DIRECTORY_W => k32_create_directory_w(ops, r10),
+        SSN_K32_REMOVE_DIR_W => k32_remove_directory_w(ops, r10),
+        SSN_K32_GET_FILE_ATTR_W => k32_get_file_attributes_w(ops, r10),
+        SSN_K32_GET_CURRENT_DIRECTORY_W => k32_get_current_directory_w(ops, r10, rdx),
+        SSN_K32_SET_CURRENT_DIRECTORY_W => k32_set_current_directory_w(ops, r10),
+        SSN_K32_GET_ENV_VAR_W => k32_get_environment_variable_w(ops, r10, rdx, r8),
+        SSN_K32_GET_MODULE_HANDLE_W => k32_get_module_handle_w(ops, r10),
+        SSN_K32_LOAD_LIBRARY_W => k32_load_library_w(ops, r10),
+        SSN_K32_GET_MODULE_FILE_NAME_A => k32_get_module_file_name_a(ops, r10, rdx, r8),
+        SSN_K32_GET_MODULE_FILE_NAME_W => k32_get_module_file_name_w(ops, r10, rdx, r8),
+        SSN_K32_GET_CONSOLE_MODE => k32_get_console_mode(ops, r10, rdx),
+        SSN_K32_SET_CONSOLE_MODE => k32_set_console_mode(ops, r10, rdx),
+        SSN_K32_WRITE_CONSOLE_A => k32_write_console_a(ops, r10, rdx, r8, r9),
+        SSN_K32_WRITE_CONSOLE_W => k32_write_console_w(ops, r10, rdx, r8, r9),
+        SSN_K32_READ_CONSOLE_A => k32_read_console_a(ops, r10, rdx, r8, r9),
+        SSN_K32_READ_CONSOLE_W => k32_read_console_w(ops, r10, rdx, r8, r9),
+        SSN_K32_GET_CONSOLE_SCREEN_BUFFER_INFO => {
+            k32_get_console_screen_buffer_info(ops, r10, rdx)
+        }
+        SSN_ADV_REG_CREATE_KEY_EX_W => adv_reg_create_key_ex_w(ops, r10, rdx, user_rsp),
+        SSN_ADV_REG_OPEN_KEY_EX_W => adv_reg_open_key_ex_w(ops, r10, rdx, user_rsp),
+        SSN_ADV_REG_SET_VALUE_EX_W => adv_reg_set_value_ex_w(ops, r10, rdx, r9, user_rsp),
+        SSN_ADV_REG_QUERY_VALUE_EX_W => adv_reg_query_value_ex_w(ops, r10, rdx, r9, user_rsp),
+        SSN_ADV_REG_DELETE_VALUE_W => adv_reg_delete_value_w(ops, r10, rdx),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }
@@ -2746,5 +4073,20 @@ mod tests {
         // `/config` must map to `Z:\config`, NEVER `C:\onfig`.
         let n = neutral_to_dos_path("/config", &mut dos).unwrap();
         assert_eq!(&dos[..n], b"Z:\\config");
+    }
+
+    #[test]
+    fn roundtrips_utf8_and_utf16_including_surrogate_pairs() {
+        let sample = "Roket-ñ-🚀!\0";
+        let mut wbuf = [0u16; 32];
+        let wlen = encode_mb_to_utf16(65001, sample.as_bytes(), Some(&mut wbuf)).unwrap();
+        // '🚀' (U+1F680) encodes as 2 UTF-16 code units (0xD83D, 0xDE80).
+        assert_eq!(encode_mb_to_utf16(65001, sample.as_bytes(), None).unwrap(), wlen);
+        assert!(wbuf[..wlen].contains(&0xD83D));
+        assert!(wbuf[..wlen].contains(&0xDE80));
+
+        let mut u8buf = [0u8; 64];
+        let u8len = encode_utf16_to_utf8(&wbuf[..wlen], Some(&mut u8buf)).unwrap();
+        assert_eq!(&u8buf[..u8len], sample.as_bytes());
     }
 }
