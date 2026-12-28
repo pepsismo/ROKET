@@ -40,6 +40,7 @@ fn resolve_user_phys_key(user_addr: u64, width_bytes: usize) -> Result<u64, Kern
         .unwrap_or_else(paging::active_pml4);
     let page_base = user_addr & !mm::PAGE_MASK;
     let page_off = user_addr & mm::PAGE_MASK;
+    let _ = paging::resolve_cow_fault_in(pml4, VirtAddr(page_base));
     let frame_phys =
         paging::translate_in(pml4, VirtAddr(page_base)).ok_or(KernelError::BadAddress)?;
     Ok(frame_phys.as_u64() | page_off)

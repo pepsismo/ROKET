@@ -457,6 +457,15 @@ extern "C" fn exception_dispatch(
         }
     }
 
+    // Recoverable Ring 3 Copy-on-Write (`PageFlags::COW`) `#PF` (vector 14):
+    //   P=1 (present), W=1 (write), U=1 (user), R=0, I=0 (`0b00111`).
+    if vector == 14 && (frame.cs & 3) == 3 && (error_code & 0b11111) == 0b00111 {
+        let cr2 = read_cr2();
+        if crate::mm::paging::resolve_cow_fault(crate::mm::VirtAddr(cr2)).is_ok() {
+            return;
+        }
+    }
+
     // Ring 3 Fault Isolation (`CPL3`): never crash the kernel when a user process faults!
     // Dispatch to the active personality's `UserFaultHook` (which either pushes a Ring 3
     // signal/exception frame and returns, or terminates only the faulting user process).

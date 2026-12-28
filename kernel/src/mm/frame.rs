@@ -16,6 +16,7 @@ pub struct FrameStats {
 
 struct BitmapFrameAllocator {
     bitmap_ptr: *mut u64,
+    refcount_ptr: *mut u16,
     word_count: usize,
     total_frames: usize,
     total_usable_frames: usize,
@@ -24,13 +25,14 @@ struct BitmapFrameAllocator {
 }
 
 // SAFETY: `BitmapFrameAllocator` is only accessed while holding `FRAME_ALLOCATOR`
-// spinlock, and `bitmap_ptr` points to a permanent HHDM-mapped physical buffer.
+// spinlock, and `bitmap_ptr` / `refcount_ptr` point to permanent HHDM-mapped buffers.
 unsafe impl Send for BitmapFrameAllocator {}
 
 impl BitmapFrameAllocator {
     const fn empty() -> Self {
         Self {
             bitmap_ptr: ptr::null_mut(),
+            refcount_ptr: ptr::null_mut(),
             word_count: 0,
             total_frames: 0,
             total_usable_frames: 0,
@@ -40,7 +42,7 @@ impl BitmapFrameAllocator {
     }
 
     fn is_initialized(&self) -> bool {
-        !self.bitmap_ptr.is_null() && self.word_count > 0
+        !self.bitmap_ptr.is_null() && !self.refcount_ptr.is_null() && self.word_count > 0
     }
 
     #[inline]
@@ -55,6 +57,20 @@ impl BitmapFrameAllocator {
         // SAFETY: Exclusive mutable access is guaranteed by `&mut self` under
         // the `FRAME_ALLOCATOR` lock; `bitmap_ptr` is valid for `word_count` words.
         unsafe { core::slice::from_raw_parts_mut(self.bitmap_ptr, self.word_count) }
+    }
+
+    #[inline]
+    fn refcount_slice(&self) -> &[u16] {
+        // SAFETY: `refcount_ptr` is 2-byte aligned (page-aligned) and valid for
+        // `total_frames` `u16` entries inside the HHDM-mapped metadata region.
+        unsafe { core::slice::from_raw_parts(self.refcount_ptr, self.total_frames) }
+    }
+
+    #[inline]
+    fn refcount_slice_mut(&mut self) -> &mut [u16] {
+        // SAFETY: Exclusive mutable access is guaranteed by `&mut self` under
+        // `FRAME_ALLOCATOR`; `refcount_ptr` is valid for `total_frames` entries.
+        unsafe { core::slice::from_raw_parts_mut(self.refcount_ptr, self.total_frames) }
     }
 
     fn set_used(&mut self, frame: usize) {
@@ -109,9 +125,16 @@ impl BitmapFrameAllocator {
             .checked_mul(core::mem::size_of::<u64>())
             .ok_or(MmError::OutOfMemory)?;
         let bitmap_pages = bitmap_bytes.div_ceil(PAGE_SIZE);
-        let bitmap_alloc_bytes = (bitmap_pages * PAGE_SIZE) as u64;
+        let refcount_bytes = total_frames
+            .checked_mul(core::mem::size_of::<u16>())
+            .ok_or(MmError::OutOfMemory)?;
+        let refcount_pages = refcount_bytes.div_ceil(PAGE_SIZE);
+        let meta_pages = bitmap_pages
+            .checked_add(refcount_pages)
+            .ok_or(MmError::OutOfMemory)?;
+        let meta_alloc_bytes = (meta_pages * PAGE_SIZE) as u64;
 
-        // Locate a usable region above frame 0 large enough for the bitmap.
+        // Locate a usable region above frame 0 large enough for bitmap + refcounts.
         let mut bitmap_phys: Option<PhysAddr> = None;
         for entry in entries {
             if entry.type_ != memmap::MEMMAP_USABLE {
@@ -126,9 +149,7 @@ impl BitmapFrameAllocator {
                 .base
                 .checked_add(entry.length)
                 .ok_or(MmError::InvalidAddress)?;
-            if aligned_start < region_end
-                && (region_end - aligned_start) >= bitmap_alloc_bytes
-            {
+            if aligned_start < region_end && (region_end - aligned_start) >= meta_alloc_bytes {
                 bitmap_phys = Some(PhysAddr(aligned_start));
                 break;
             }
@@ -136,17 +157,23 @@ impl BitmapFrameAllocator {
 
         let bitmap_phys = bitmap_phys.ok_or(MmError::OutOfMemory)?;
         let bitmap_virt = phys_to_virt(bitmap_phys)?;
+        let refcount_phys = PhysAddr(bitmap_phys.as_u64() + (bitmap_pages * PAGE_SIZE) as u64);
+        let refcount_virt = phys_to_virt(refcount_phys)?;
 
         self.bitmap_ptr = bitmap_virt.as_mut_ptr::<u64>();
+        self.refcount_ptr = refcount_virt.as_mut_ptr::<u16>();
         self.word_count = word_count;
         self.total_frames = total_frames;
         self.total_usable_frames = 0;
         self.free_frames = 0;
         self.next_word_hint = 0;
 
-        // Mark all frames as used by default (1 = used, 0 = free).
+        // Mark all frames as used by default (1 = used, 0 = free) and zero refcounts.
         for word in self.word_slice_mut() {
             *word = u64::MAX;
+        }
+        for rc in self.refcount_slice_mut() {
+            *rc = 0;
         }
 
         // Release only full 4 KiB frames strictly inside MEMMAP_USABLE regions (skip frame 0).
@@ -180,9 +207,9 @@ impl BitmapFrameAllocator {
 
         self.total_usable_frames = self.free_frames;
 
-        // Reserve the frames occupied by the bitmap itself.
-        let bitmap_first_frame = (bitmap_phys.as_u64() >> PAGE_SHIFT) as usize;
-        for frame in bitmap_first_frame..(bitmap_first_frame + bitmap_pages) {
+        // Reserve the frames occupied by the bitmap and refcount arrays.
+        let meta_first_frame = (bitmap_phys.as_u64() >> PAGE_SHIFT) as usize;
+        for frame in meta_first_frame..(meta_first_frame + meta_pages) {
             self.set_used(frame);
         }
 
@@ -214,6 +241,7 @@ impl BitmapFrameAllocator {
             }
 
             self.word_slice_mut()[word_idx] |= 1u64 << free_bit;
+            self.refcount_slice_mut()[frame_idx] = 1;
             self.free_frames = self.free_frames.saturating_sub(1);
             self.next_word_hint = word_idx;
 
@@ -221,6 +249,43 @@ impl BitmapFrameAllocator {
         }
 
         Err(MmError::OutOfMemory)
+    }
+
+    fn inc_ref(&mut self, frame: PhysAddr) -> Result<u16, MmError> {
+        if !self.is_initialized() {
+            return Err(MmError::NotInitialized);
+        }
+        if !frame.is_page_aligned() {
+            return Err(MmError::UnalignedAddress);
+        }
+        let frame_idx = (frame.as_u64() >> PAGE_SHIFT) as usize;
+        if frame_idx == 0 || frame_idx >= self.total_frames {
+            return Err(MmError::InvalidAddress);
+        }
+        let word_idx = frame_idx / 64;
+        let bit = frame_idx % 64;
+        if (self.word_slice()[word_idx] & (1u64 << bit)) == 0 {
+            return Err(MmError::InvalidAddress);
+        }
+        let rcs = self.refcount_slice_mut();
+        let cur = rcs[frame_idx];
+        if cur == 0 {
+            return Err(MmError::InvalidAddress);
+        }
+        let next = cur.checked_add(1).ok_or(MmError::OutOfMemory)?;
+        rcs[frame_idx] = next;
+        Ok(next)
+    }
+
+    fn refcount(&self, frame: PhysAddr) -> u16 {
+        if !self.is_initialized() || !frame.is_page_aligned() {
+            return 0;
+        }
+        let frame_idx = (frame.as_u64() >> PAGE_SHIFT) as usize;
+        if frame_idx == 0 || frame_idx >= self.total_frames {
+            return 0;
+        }
+        self.refcount_slice()[frame_idx]
     }
 
     fn dealloc_frame(&mut self, frame: PhysAddr) -> Result<(), MmError> {
@@ -238,11 +303,16 @@ impl BitmapFrameAllocator {
         let word_idx = frame_idx / 64;
         let bit = frame_idx % 64;
         let mask = 1u64 << bit;
-        let words = self.word_slice_mut();
-        if (words[word_idx] & mask) == 0 {
+        if (self.word_slice()[word_idx] & mask) == 0 {
             return Err(MmError::DoubleFree);
         }
-        words[word_idx] &= !mask;
+        let cur_rc = self.refcount_slice()[frame_idx];
+        if cur_rc > 1 {
+            self.refcount_slice_mut()[frame_idx] = cur_rc - 1;
+            return Ok(());
+        }
+        self.refcount_slice_mut()[frame_idx] = 0;
+        self.word_slice_mut()[word_idx] &= !mask;
         self.free_frames = self.free_frames.saturating_add(1);
         if word_idx < self.next_word_hint {
             self.next_word_hint = word_idx;
@@ -285,9 +355,19 @@ pub fn alloc_zeroed_frame() -> Result<PhysAddr, MmError> {
     Ok(phys)
 }
 
-/// Releases a previously allocated 4 KiB physical frame.
+/// Releases a previously allocated 4 KiB physical frame (or decrements its CoW refcount).
 pub fn dealloc_frame(frame: PhysAddr) -> Result<(), MmError> {
     FRAME_ALLOCATOR.lock_irqsave().dealloc_frame(frame)
+}
+
+/// Increments the reference count of an allocated physical frame (used by CoW `fork()`).
+pub fn inc_frame_ref(frame: PhysAddr) -> Result<u16, MmError> {
+    FRAME_ALLOCATOR.lock_irqsave().inc_ref(frame)
+}
+
+/// Queries the current reference count of `frame` (`0` if unallocated or out of range).
+pub fn frame_refcount(frame: PhysAddr) -> u16 {
+    FRAME_ALLOCATOR.lock_irqsave().refcount(frame)
 }
 
 /// Returns current physical frame allocator statistics.

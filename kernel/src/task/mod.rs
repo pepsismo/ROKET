@@ -672,11 +672,11 @@ where
     };
 
     let parent_pml4 = parent_proc.pml4();
-    let child_pml4 = paging::clone_user_pml4(parent_pml4)?;
-    let child_space = parent_proc
-        .address_space
-        .lock_irqsave()
-        .clone_with_pml4(child_pml4);
+    let (child_pml4, child_space) = {
+        let parent_space = parent_proc.address_space.lock_irqsave();
+        let cpml4 = paging::clone_user_pml4(parent_pml4)?;
+        (cpml4, parent_space.clone_with_pml4(cpml4))
+    };
     let child_objects = parent_proc.objects.lock_irqsave().clone();
     let brk_start = parent_proc.brk_start.load(Ordering::Acquire);
     let brk_current = parent_proc.brk_current.load(Ordering::Acquire);

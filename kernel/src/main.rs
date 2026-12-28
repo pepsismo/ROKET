@@ -186,9 +186,10 @@ pub extern "C" fn _start() -> ! {
     match mm::heap::init() {
         Ok(stats) => {
             serial_println!(
-                "[BOOT] kernel heap: {:#018x} ({} KiB mapped, W^X)",
+                "[BOOT] kernel heap: {:#018x} ({} KiB initial / {} MiB max, dynamic W^X)",
                 mm::heap::HEAP_START,
-                stats.total_bytes / 1024
+                stats.total_bytes / 1024,
+                mm::heap::HEAP_MAX_SIZE / (1024 * 1024)
             );
         }
         Err(err) => {
@@ -599,7 +600,11 @@ pub extern "C" fn _start() -> ! {
         qemu::exit(qemu::QemuExitCode::Failure);
         arch::halt_loop();
     }
-    serial_println!("[TEST:reclaim] PASS (reaped_frames={})", total_reaped_frames);
+    serial_println!(
+        "[TEST:reclaim] PASS (reaped_frames={}, cow_faults={})",
+        total_reaped_frames,
+        mm::paging::cow_fault_count()
+    );
 
     // Run hybrid shell (`/bin/roket-sh.elf --test`) from VirtIO-blk FAT32 disk.
     match fs::read_all("/bin/roket-sh.elf") {
@@ -842,6 +847,19 @@ fn test_kernel_heap() -> Result<(), &'static str> {
         s.push_str("heap-ok");
         if s.as_str() != "roket-heap-ok" {
             return Err("String contents mismatch");
+        }
+
+        // Exercise dynamic heap growth beyond initial 4 MiB (allocate 6 MiB contiguous Vec).
+        let big_len = 6 * 1024 * 1024;
+        let mut big: Vec<u8> = alloc::vec![0x5Au8; big_len];
+        big[0] = 0x11;
+        big[big_len / 2] = 0x22;
+        big[big_len - 1] = 0x33;
+        if big[0] != 0x11 || big[big_len / 2] != 0x22 || big[big_len - 1] != 0x33 {
+            return Err("dynamic 6 MiB heap buffer mismatch");
+        }
+        if mm::heap::stats().total_bytes <= mm::heap::HEAP_SIZE {
+            return Err("kernel heap did not expand beyond initial 4 MiB");
         }
     }
 
@@ -2097,6 +2115,10 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
                         let va = ctid_ptr
                             .checked_add(i as u64)
                             .ok_or(error::KernelError::BadAddress)?;
+                        let _ = mm::paging::resolve_cow_fault_in(
+                            child_pml4,
+                            mm::VirtAddr(va & !mm::PAGE_MASK),
+                        );
                         let pa = mm::paging::translate_in(child_pml4, mm::VirtAddr(va))
                             .ok_or(error::KernelError::BadAddress)?;
                         let hhdm = mm::phys_to_virt(pa)
@@ -4121,6 +4143,10 @@ impl roket_windows::ImageMemory for Pml4ImageMemory {
             let va = vaddr
                 .checked_add(i as u64)
                 .ok_or(roket_windows::HostError::BadAddress)?;
+            let _ = mm::paging::resolve_cow_fault_in(
+                self.pml4,
+                mm::VirtAddr(va & !mm::PAGE_MASK),
+            );
             let pa = mm::paging::translate_in(self.pml4, mm::VirtAddr(va))
                 .ok_or(roket_windows::HostError::BadAddress)?;
             let hhdm = mm::phys_to_virt(pa).map_err(|_| roket_windows::HostError::BadAddress)?;

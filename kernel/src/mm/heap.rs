@@ -10,6 +10,10 @@ use crate::sync::spinlock::SpinLock;
 pub const HEAP_START: u64 = 0xFFFF_B000_0000_0000;
 /// Initial kernel heap size: 4 MiB (1024 x 4 KiB pages).
 pub const HEAP_SIZE: usize = 4 * 1024 * 1024;
+/// Maximum dynamic kernel heap size: 64 MiB (shared via PML4[352] across all CR3s).
+pub const HEAP_MAX_SIZE: usize = 64 * 1024 * 1024;
+/// Minimum dynamic growth increment: 256 KiB (64 x 4 KiB pages).
+const HEAP_GROW_MIN: usize = 256 * 1024;
 
 const MIN_ALIGN: usize = 16;
 const MIN_BLOCK_SIZE: usize = 16;
@@ -33,6 +37,7 @@ const fn align_up(value: usize, align: usize) -> Option<usize> {
 
 struct LinkedListHeap {
     head: Option<NonNull<FreeBlock>>,
+    mapped_end: usize,
     total_bytes: usize,
     used_bytes: usize,
 }
@@ -44,6 +49,7 @@ impl LinkedListHeap {
     const fn empty() -> Self {
         Self {
             head: None,
+            mapped_end: 0,
             total_bytes: 0,
             used_bytes: 0,
         }
@@ -71,12 +77,98 @@ impl LinkedListHeap {
             );
         }
         self.head = NonNull::new(block_ptr);
+        self.mapped_end = start + size;
         self.total_bytes = size;
         self.used_bytes = 0;
         Ok(())
     }
 
+    /// Expands the mapped kernel heap by at least `min_extra` bytes (up to `HEAP_MAX_SIZE`),
+    /// mapping fresh `PRESENT | WRITABLE | NO_EXECUTE` 4 KiB frames under the shared
+    /// higher-half `PML4[352]` PDPT and coalescing the new span into the free list.
+    fn grow(&mut self, min_extra: usize) -> bool {
+        if self.mapped_end == 0 || self.total_bytes >= HEAP_MAX_SIZE {
+            return false;
+        }
+        let remaining_cap = HEAP_MAX_SIZE - self.total_bytes;
+        let Some(raw_grow) = align_up(min_extra.max(HEAP_GROW_MIN), PAGE_SIZE) else {
+            return false;
+        };
+        let grow_bytes = if raw_grow > remaining_cap {
+            if remaining_cap >= min_extra && (remaining_cap % PAGE_SIZE) == 0 {
+                remaining_cap
+            } else {
+                return false;
+            }
+        } else {
+            raw_grow
+        };
+        if grow_bytes == 0 {
+            return false;
+        }
+
+        let region_start = self.mapped_end;
+        let page_count = grow_bytes / PAGE_SIZE;
+        let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+
+        for i in 0..page_count {
+            let virt = VirtAddr((region_start + i * PAGE_SIZE) as u64);
+            let Ok(phys) = frame::alloc_zeroed_frame() else {
+                for j in 0..i {
+                    let rv = VirtAddr((region_start + j * PAGE_SIZE) as u64);
+                    if let Ok(rp) = paging::unmap_page(rv) {
+                        let _ = frame::dealloc_frame(rp);
+                    }
+                }
+                return false;
+            };
+            if paging::map_page(virt, phys, flags).is_err() {
+                let _ = frame::dealloc_frame(phys);
+                for j in 0..i {
+                    let rv = VirtAddr((region_start + j * PAGE_SIZE) as u64);
+                    if let Ok(rp) = paging::unmap_page(rv) {
+                        let _ = frame::dealloc_frame(rp);
+                    }
+                }
+                return false;
+            }
+        }
+
+        let Ok(region_layout) = Layout::from_size_align(grow_bytes, MIN_ALIGN) else {
+            return false;
+        };
+        self.mapped_end = region_start + grow_bytes;
+        self.total_bytes += grow_bytes;
+        // Temporarily credit `grow_bytes` to `used_bytes` so `self.dealloc` subtracts
+        // it back to the exact active `used_bytes` while coalescing with the tail block.
+        self.used_bytes = self.used_bytes.saturating_add(grow_bytes);
+        // SAFETY: `[region_start, region_start + grow_bytes)` was just mapped writable,
+        // is 16-byte aligned, and is exclusively owned by `LinkedListHeap`.
+        unsafe {
+            self.dealloc(region_start as *mut u8, region_layout);
+        }
+        true
+    }
+
     fn alloc(&mut self, layout: Layout) -> *mut u8 {
+        let p = self.try_alloc_from_freelist(layout);
+        if !p.is_null() {
+            return p;
+        }
+        let alloc_align = layout.align().max(MIN_ALIGN);
+        let Some(alloc_size) = align_up(layout.size().max(MIN_BLOCK_SIZE), MIN_ALIGN) else {
+            return ptr::null_mut();
+        };
+        let Some(needed) = alloc_size.checked_add(alloc_align) else {
+            return ptr::null_mut();
+        };
+        if self.grow(needed) {
+            return self.try_alloc_from_freelist(layout);
+        }
+        ptr::null_mut()
+    }
+
+    fn try_alloc_from_freelist(&mut self, layout: Layout) -> *mut u8 {
         let alloc_align = layout.align().max(MIN_ALIGN);
         let Some(alloc_size) = align_up(layout.size().max(MIN_BLOCK_SIZE), MIN_ALIGN) else {
             return ptr::null_mut();
@@ -251,16 +343,16 @@ impl LockedKernelHeap {
 }
 
 // SAFETY: `LockedKernelHeap` serializes all allocations and deallocations via
-// `SpinLock`, obeys layout alignment/size invariants, and returns null on OOM.
+// IRQ-safe `SpinLock`, obeys layout alignment/size invariants, and returns null on OOM.
 unsafe impl GlobalAlloc for LockedKernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.0.lock().alloc(layout)
+        self.0.lock_irqsave().alloc(layout)
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: Caller upholds `GlobalAlloc::dealloc` contract.
         unsafe {
-            self.0.lock().dealloc(ptr, layout);
+            self.0.lock_irqsave().dealloc(ptr, layout);
         }
     }
 }
@@ -288,7 +380,7 @@ pub fn init() -> Result<HeapStats, MmError> {
         paging::map_page(virt, phys, flags)?;
     }
 
-    let mut heap = KERNEL_HEAP.0.lock();
+    let mut heap = KERNEL_HEAP.0.lock_irqsave();
     // SAFETY: `[HEAP_START, HEAP_START + HEAP_SIZE)` was just mapped writable
     // and exclusively belongs to `KERNEL_HEAP`.
     unsafe {
@@ -303,7 +395,7 @@ pub fn init() -> Result<HeapStats, MmError> {
 }
 
 pub fn stats() -> HeapStats {
-    let heap = KERNEL_HEAP.0.lock();
+    let heap = KERNEL_HEAP.0.lock_irqsave();
     HeapStats {
         total_bytes: heap.total_bytes,
         used_bytes: heap.used_bytes,

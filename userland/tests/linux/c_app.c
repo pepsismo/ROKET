@@ -737,10 +737,54 @@ static int run_c_tests(void) {
     if (syscall3(61, crash_pid, (long)(uintptr_t)&crash_wst, 0) != crash_pid) return 138;
     if ((crash_wst & 0x7F) != 11) return 139; /* WTERMSIG == SIGSEGV(11) */
 
+    /* 3j. Fase 2: Copy-on-Write fork() isolation across 128 KiB (32 pages) + PROT_READ->mprotect(PROT_WRITE) post-fork unsharing! */
+    uint8_t *cow_buf = (uint8_t *)(uintptr_t)syscall6(9, 0, 32 * 4096, 3 /* RW */, 0x22 /* ANON|PRIV */, -1, 0);
+    uint8_t *ro_page = (uint8_t *)(uintptr_t)syscall6(9, 0, 4096, 3 /* RW */, 0x22, -1, 0);
+    if ((intptr_t)cow_buf <= 0 || (intptr_t)ro_page <= 0) return 140;
+    for (int p = 0; p < 32; p++) {
+        cow_buf[p * 4096] = (uint8_t)(0x40 + p);
+    }
+    ro_page[0] = 0x77;
+    if (syscall3(10 /* mprotect */, (long)(uintptr_t)ro_page, 4096, 1 /* PROT_READ */) != 0) return 141;
+
+    long cow_pid = syscall3(57, 0, 0, 0);
+    if (cow_pid < 0) return 142;
+    if (cow_pid == 0) {
+        /* Mutate even CoW pages in child; verify odd untouched pages match parent */
+        for (int p = 0; p < 32; p++) {
+            if (cow_buf[p * 4096] != (uint8_t)(0x40 + p)) syscall3(231, 143, 0, 0);
+            if ((p & 1) == 0) {
+                cow_buf[p * 4096] = (uint8_t)(0xA0 + p);
+            }
+        }
+        /* Upgrade shared read-only page to RW in child via mprotect and write: must NOT corrupt parent! */
+        if (syscall3(10, (long)(uintptr_t)ro_page, 4096, 3 /* PROT_READ|PROT_WRITE */) != 0) {
+            syscall3(231, 144, 0, 0);
+        }
+        ro_page[0] = 0x99;
+        for (int p = 0; p < 32; p += 2) {
+            if (cow_buf[p * 4096] != (uint8_t)(0xA0 + p)) syscall3(231, 145, 0, 0);
+        }
+        syscall3(231, 0, 0, 0);
+    }
+    int cow_wst = 0;
+    if (syscall3(61, cow_pid, (long)(uintptr_t)&cow_wst, 0) != cow_pid || cow_wst != 0) return 146;
+    /* Parent must still observe all 32 original page values AND untouched read-only 0x77! */
+    for (int p = 0; p < 32; p++) {
+        if (cow_buf[p * 4096] != (uint8_t)(0x40 + p)) return 147;
+    }
+    /* Now parent writes to its remaining CoW pages (exercising refcount==1 in-place upgrade!) */
+    for (int p = 0; p < 32; p++) {
+        cow_buf[p * 4096] = (uint8_t)(0x10 + p);
+    }
+    if (ro_page[0] != 0x77) return 148;
+    syscall3(11, (long)(uintptr_t)cow_buf, 32 * 4096, 0);
+    syscall3(11, (long)(uintptr_t)ro_page, 4096, 0);
+
     /* 4. Emit PASS marker using sys_writev (syscall 20) */
     const char *p0 = "[TEST:linux-c] ";
     const char *p1 = "PASS";
-    const char *p2 = " (gcc+sse2+pf-stack96k+signals+fault-isolation+clone-threads+file-mmap+mremap+fork-exec-win)\n";
+    const char *p2 = " (gcc+sse2+pf-stack96k+cow-fork+signals+fault-isolation+clone-threads+file-mmap+mremap+fork-exec-win)\n";
     struct iovec iov[3] = {
         { p0, c_strlen(p0) },
         { p1, c_strlen(p1) },

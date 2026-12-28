@@ -1,13 +1,16 @@
 use core::arch::asm;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mm::frame;
-use crate::mm::{MmError, PhysAddr, VirtAddr, phys_to_virt};
+use crate::mm::{MmError, PAGE_MASK, PAGE_SIZE, PhysAddr, VirtAddr, phys_to_virt};
 use crate::sync::spinlock::SpinLock;
 
 const PHYS_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const IA32_EFER_MSR: u32 = 0xC000_0080;
 const EFER_NXE_BIT: u64 = 1 << 11;
+
+static COW_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// x86_64 4-level page table flags.
 #[repr(transparent)]
@@ -26,6 +29,12 @@ impl PageFlags {
     /// Software PTE bit (architecturally ignored bit 9) marking a shared device/MMIO
     /// frame that is NOT owned by the process and must NOT be returned to `FRAME_ALLOCATOR`.
     pub const BORROWED_FRAME: Self = Self(1 << 9);
+    /// Software PTE bit (architecturally ignored bit 10) marking a private Copy-on-Write
+    /// user page shared across `fork()` (mapped read-only until first write fault).
+    pub const COW: Self = Self(1 << 10);
+    /// Software PTE bit (architecturally ignored bit 11) marking a `MAP_SHARED`
+    /// refcounted frame that must remain shared writable across `fork()`.
+    pub const SHARED_FRAME: Self = Self(1 << 11);
     pub const NO_EXECUTE: Self = Self(1 << 63);
 
     #[inline]
@@ -395,19 +404,185 @@ pub fn protect_page(virt: VirtAddr, mut flags: PageFlags) -> Result<(), MmError>
     }
 
     let phys = pte.addr();
-    let preserved = PageFlags(pte.raw() & PageFlags::BORROWED_FRAME.bits());
+    let keep_mask = PageFlags::BORROWED_FRAME.bits() | PageFlags::SHARED_FRAME.bits();
+    let preserved = PageFlags(pte.raw() & keep_mask);
+    if preserved.bits() == 0
+        && flags.contains(PageFlags::WRITABLE)
+        && frame::frame_refcount(phys) > 1
+    {
+        flags = flags.without(PageFlags::WRITABLE) | PageFlags::COW;
+    }
     pte.set(phys, flags | preserved | PageFlags::PRESENT);
     invlpg(virt);
     Ok(())
 }
 
-/// Deep-clones all lower-half (`0..256`) `PRESENT | USER` 4 KiB mappings from
-/// `src_pml4` into a brand-new PML4 with fresh physical frames, while sharing
-/// higher-half (`256..512`) kernel mappings.
+/// Marks an existing 4 KiB PTE at `virt` in the active PML4 with `PageFlags::SHARED_FRAME`
+/// so `MAP_SHARED` file/section pages remain shared across `fork()` instead of CoW.
+pub fn mark_page_shared(virt: VirtAddr) -> Result<(), MmError> {
+    if !virt.is_canonical() || !virt.is_page_aligned() {
+        return Err(MmError::UnalignedAddress);
+    }
+    let _guard = PAGING_LOCK.lock_irqsave();
+    let l4_phys = active_pml4();
+    // SAFETY: `PAGING_LOCK` is held and `l4_phys` is the active PML4.
+    let l4 = unsafe { table_ref(l4_phys)? };
+    let e4 = l4.entries[virt.l4_index()];
+    if !e4.is_present() {
+        return Err(MmError::NotMapped);
+    }
+    // SAFETY: `e4` points to a valid PDPT.
+    let l3 = unsafe { table_ref(e4.addr())? };
+    let e3 = l3.entries[virt.l3_index()];
+    if !e3.is_present() || e3.is_huge() {
+        return Err(MmError::NotMapped);
+    }
+    // SAFETY: `e3` points to a valid PD.
+    let l2 = unsafe { table_ref(e3.addr())? };
+    let e2 = l2.entries[virt.l2_index()];
+    if !e2.is_present() || e2.is_huge() {
+        return Err(MmError::NotMapped);
+    }
+    // SAFETY: `e2` points to a valid PT.
+    let l1 = unsafe { table_mut(e2.addr())? };
+    let pte = &mut l1.entries[virt.l1_index()];
+    if !pte.is_present() {
+        return Err(MmError::NotMapped);
+    }
+    let phys = pte.addr();
+    let cur_flags = PageFlags(pte.raw() & !PHYS_ADDR_MASK);
+    pte.set(
+        phys,
+        (cur_flags | PageFlags::SHARED_FRAME).without(PageFlags::COW),
+    );
+    Ok(())
+}
+
+/// Resolves a Copy-on-Write (`PageFlags::COW`) page at `virt` inside `pml4_phys`.
+///
+/// - Returns `Ok(true)` if a `COW` PTE was upgraded to private `WRITABLE` (either
+///   in-place when `refcount == 1` or by allocating + copying a fresh 4 KiB frame).
+/// - Returns `Ok(false)` if the PTE is already `PRESENT | USER | WRITABLE` (e.g.
+///   concurrently resolved by a sibling thread).
+/// - Returns `Err(...)` if the address is unmapped or genuinely read-only (`!COW`).
+pub fn resolve_cow_fault_in(pml4_phys: PhysAddr, virt: VirtAddr) -> Result<bool, MmError> {
+    if !virt.is_canonical() {
+        return Err(MmError::InvalidAddress);
+    }
+    let page_virt = VirtAddr(virt.as_u64() & !PAGE_MASK);
+
+    let _guard = PAGING_LOCK.lock_irqsave();
+    // SAFETY: `PAGING_LOCK` is held and `pml4_phys` is a valid PML4.
+    let l4 = unsafe { table_ref(pml4_phys)? };
+    let e4 = l4.entries[page_virt.l4_index()];
+    if !e4.is_present() || (e4.raw() & PageFlags::USER.bits()) == 0 {
+        return Err(MmError::NotMapped);
+    }
+    // SAFETY: `e4` points to a valid PDPT.
+    let l3 = unsafe { table_ref(e4.addr())? };
+    let e3 = l3.entries[page_virt.l3_index()];
+    if !e3.is_present() || e3.is_huge() || (e3.raw() & PageFlags::USER.bits()) == 0 {
+        return Err(MmError::NotMapped);
+    }
+    // SAFETY: `e3` points to a valid PD.
+    let l2 = unsafe { table_ref(e3.addr())? };
+    let e2 = l2.entries[page_virt.l2_index()];
+    if !e2.is_present() || e2.is_huge() || (e2.raw() & PageFlags::USER.bits()) == 0 {
+        return Err(MmError::NotMapped);
+    }
+    // SAFETY: `e2` points to a valid PT.
+    let l1 = unsafe { table_mut(e2.addr())? };
+    let pte = &mut l1.entries[page_virt.l1_index()];
+    if !pte.is_present() || (pte.raw() & PageFlags::USER.bits()) == 0 {
+        return Err(MmError::NotMapped);
+    }
+
+    let cur_flags = PageFlags(pte.raw() & !PHYS_ADDR_MASK);
+    if !cur_flags.contains(PageFlags::COW) {
+        if cur_flags.contains(PageFlags::WRITABLE) {
+            return Ok(false);
+        }
+        return Err(MmError::WxViolation);
+    }
+
+    let old_phys = pte.addr();
+    let mut new_flags = (cur_flags | PageFlags::WRITABLE).without(PageFlags::COW);
+    if is_nxe_enabled() {
+        new_flags = new_flags | PageFlags::NO_EXECUTE;
+    } else {
+        new_flags = new_flags.without(PageFlags::NO_EXECUTE);
+    }
+
+    if frame::frame_refcount(old_phys) <= 1 {
+        pte.set(old_phys, new_flags);
+        if pml4_phys == active_pml4() {
+            invlpg(page_virt);
+        }
+        COW_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+        return Ok(true);
+    }
+
+    let new_phys = frame::alloc_frame()?;
+    let src_hhdm = match phys_to_virt(old_phys) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = frame::dealloc_frame(new_phys);
+            return Err(e);
+        }
+    };
+    let dst_hhdm = match phys_to_virt(new_phys) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = frame::dealloc_frame(new_phys);
+            return Err(e);
+        }
+    };
+    // SAFETY: `old_phys` is a valid mapped 4 KiB frame and `new_phys` is a freshly
+    // allocated, exclusively owned 4 KiB frame; both are accessed via HHDM.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            src_hhdm.as_ptr::<u8>(),
+            dst_hhdm.as_mut_ptr::<u8>(),
+            PAGE_SIZE,
+        );
+    }
+    pte.set(new_phys, new_flags);
+    if pml4_phys == active_pml4() {
+        invlpg(page_virt);
+    }
+    let _ = frame::dealloc_frame(old_phys);
+    COW_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+    Ok(true)
+}
+
+/// Resolves a Copy-on-Write (`PageFlags::COW`) page at `virt` in the active PML4.
+#[inline]
+pub fn resolve_cow_fault(virt: VirtAddr) -> Result<bool, MmError> {
+    resolve_cow_fault_in(active_pml4(), virt)
+}
+
+/// Total number of Copy-on-Write faults resolved since boot.
+#[allow(dead_code)]
+pub fn cow_fault_count() -> u64 {
+    COW_FAULT_COUNT.load(Ordering::Relaxed)
+}
+
+/// Clones all lower-half (`0..256`) `PRESENT | USER` 4 KiB mappings from
+/// `src_pml4` into a brand-new PML4 using Copy-on-Write (`PageFlags::COW`) and
+/// physical frame reference counting, while sharing higher-half (`256..512`)
+/// kernel mappings.
 pub fn clone_user_pml4(src_pml4: PhysAddr) -> Result<PhysAddr, MmError> {
     let dst_pml4 = create_user_pml4()?;
+    if let Err(err) = clone_user_pml4_inner(src_pml4, dst_pml4) {
+        let _ = destroy_user_pml4(dst_pml4);
+        return Err(err);
+    }
+    Ok(dst_pml4)
+}
 
-    // Walk `src_pml4` lower-half entries (0..256) and copy each 4 KiB user leaf page.
+fn clone_user_pml4_inner(src_pml4: PhysAddr, dst_pml4: PhysAddr) -> Result<(), MmError> {
+    let is_active_src = src_pml4 == active_pml4();
+
     for i4 in 0..256usize {
         let e4 = {
             let _guard = PAGING_LOCK.lock_irqsave();
@@ -442,48 +617,59 @@ pub fn clone_user_pml4(src_pml4: PhysAddr) -> Result<PhysAddr, MmError> {
                 let l1_phys = e2.addr();
 
                 for i1 in 0..512usize {
-                    let e1 = {
-                        let _guard = PAGING_LOCK.lock_irqsave();
-                        // SAFETY: `l1_phys` is a valid PT.
-                        unsafe { table_ref(l1_phys)?.entries[i1] }
-                    };
-                    if !e1.is_present() || (e1.raw() & PageFlags::USER.bits()) == 0 {
-                        continue;
-                    }
-
                     let vaddr = VirtAddr(
                         ((i4 as u64) << 39)
                             | ((i3 as u64) << 30)
                             | ((i2 as u64) << 21)
                             | ((i1 as u64) << 12),
                     );
-                    let src_frame = e1.addr();
-                    let flags = PageFlags(e1.raw() & !PHYS_ADDR_MASK);
-                    if flags.contains(PageFlags::BORROWED_FRAME) {
-                        map_page_in(dst_pml4, vaddr, src_frame, flags)?;
-                        continue;
-                    }
-                    let dst_frame = frame::alloc_zeroed_frame()?;
+                    let child_map_opt = {
+                        let _guard = PAGING_LOCK.lock_irqsave();
+                        // SAFETY: `l1_phys` is a valid PT under `PAGING_LOCK`.
+                        let pt = unsafe { table_mut(l1_phys)? };
+                        let pte = &mut pt.entries[i1];
+                        if !pte.is_present() || (pte.raw() & PageFlags::USER.bits()) == 0 {
+                            None
+                        } else {
+                            let src_frame = pte.addr();
+                            let flags = PageFlags(pte.raw() & !PHYS_ADDR_MASK);
+                            if flags.contains(PageFlags::BORROWED_FRAME) {
+                                Some((src_frame, flags, false))
+                            } else if flags.contains(PageFlags::SHARED_FRAME) {
+                                frame::inc_frame_ref(src_frame)?;
+                                Some((src_frame, flags, true))
+                            } else if flags.contains(PageFlags::WRITABLE)
+                                || flags.contains(PageFlags::COW)
+                            {
+                                let cow_flags =
+                                    flags.without(PageFlags::WRITABLE) | PageFlags::COW;
+                                pte.set(src_frame, cow_flags);
+                                if is_active_src {
+                                    invlpg(vaddr);
+                                }
+                                frame::inc_frame_ref(src_frame)?;
+                                Some((src_frame, cow_flags, true))
+                            } else {
+                                frame::inc_frame_ref(src_frame)?;
+                                Some((src_frame, flags, true))
+                            }
+                        }
+                    };
 
-                    let src_hhdm = phys_to_virt(src_frame)?;
-                    let dst_hhdm = phys_to_virt(dst_frame)?;
-                    // SAFETY: `src_frame` is a valid mapped 4 KiB page and `dst_frame`
-                    // is a freshly allocated, exclusively owned 4 KiB frame.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            src_hhdm.as_ptr::<u8>(),
-                            dst_hhdm.as_mut_ptr::<u8>(),
-                            crate::mm::PAGE_SIZE,
-                        );
+                    if let Some((frame_phys, map_flags, incremented)) = child_map_opt {
+                        if let Err(err) = map_page_in(dst_pml4, vaddr, frame_phys, map_flags) {
+                            if incremented {
+                                let _ = frame::dealloc_frame(frame_phys);
+                            }
+                            return Err(err);
+                        }
                     }
-
-                    map_page_in(dst_pml4, vaddr, dst_frame, flags)?;
                 }
             }
         }
     }
 
-    Ok(dst_pml4)
+    Ok(())
 }
 
 /// Frees all lower-half (`0..256`) `USER` leaf frames, intermediate page tables

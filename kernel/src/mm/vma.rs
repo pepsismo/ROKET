@@ -791,6 +791,13 @@ impl AddressSpace {
             let _ = self.unmap(base, mapping_len);
             return Err(e);
         }
+        if shared {
+            let pages = mapping_len / PAGE_SIZE;
+            for i in 0..pages {
+                let page_va = VirtAddr(base.as_u64() + (i * PAGE_SIZE) as u64);
+                let _ = paging::mark_page_shared(page_va);
+            }
+        }
 
         // Populate initial file/section contents page-by-page via HHDM so read-only
         // (`PROT_READ` / `FILE_MAP_READ`) mappings are filled without user write perms.
