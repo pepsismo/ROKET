@@ -1832,6 +1832,153 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
             .map_err(map_kernel_err)
     }
 
+    fn create_eventfd(
+        &self,
+        initval: u32,
+        cloexec: bool,
+        nonblock: bool,
+        semaphore: bool,
+    ) -> Result<u32, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::OutOfMemory)?;
+        let obj: Arc<dyn object::KernelObject> =
+            object::EventCounterObject::new(u64::from(initval), semaphore);
+        let status_bits = if nonblock {
+            object::HandleStatus::NONBLOCK
+        } else {
+            0
+        };
+        let rights =
+            object::Rights::READ | object::Rights::WRITE | object::Rights::DUP | object::Rights::CLOSE;
+        let mut table = proc.objects.lock_irqsave();
+        let hid = table
+            .insert_from(3, obj, rights)
+            .map_err(map_kernel_err)?;
+        if cloexec {
+            let _ = table.set_cloexec(hid, true);
+        }
+        if status_bits != 0 {
+            let _ = table.set_status_bits(hid, status_bits);
+        }
+        Ok(hid.0)
+    }
+
+    fn epoll_create(&self, cloexec: bool) -> Result<u32, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::OutOfMemory)?;
+        let obj: Arc<dyn object::KernelObject> = object::IoMuxObject::new();
+        let rights =
+            object::Rights::READ | object::Rights::WRITE | object::Rights::DUP | object::Rights::CLOSE;
+        let mut table = proc.objects.lock_irqsave();
+        let hid = table
+            .insert_from(3, obj, rights)
+            .map_err(map_kernel_err)?;
+        if cloexec {
+            let _ = table.set_cloexec(hid, true);
+        }
+        Ok(hid.0)
+    }
+
+    fn epoll_ctl(
+        &self,
+        epfd: u32,
+        op: u32,
+        fd: u32,
+        events: u32,
+        user_data: u64,
+    ) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let (ep_obj, target_obj) = {
+            let table = proc.objects.lock_irqsave();
+            let ep = table
+                .get(object::HandleId(epfd), object::Rights::READ)
+                .map_err(map_kernel_err)?;
+            let tgt = table
+                .get_with_status(object::HandleId(fd), object::Rights::CLOSE)
+                .or_else(|_| table.get_with_status(object::HandleId(fd), object::Rights::READ))
+                .or_else(|_| table.get_with_status(object::HandleId(fd), object::Rights::WRITE))
+                .map(|(o, _)| o)
+                .map_err(map_kernel_err)?;
+            (ep, tgt)
+        };
+        if Arc::ptr_eq(&ep_obj, &target_obj) {
+            return Err(roket_linux::HostError::InvalidArgument);
+        }
+        let Some(mux) = ep_obj.as_io_mux() else {
+            return Err(roket_linux::HostError::InvalidArgument);
+        };
+        let watch_r = (events & 0x1) != 0;
+        let watch_w = (events & 0x4) != 0;
+        let oneshot = (events & 0x4000_0000) != 0;
+        let edge = (events & 0x8000_0000) != 0;
+        match op {
+            1 => mux
+                .add_or_update(
+                    u64::from(fd),
+                    0,
+                    Some(target_obj),
+                    watch_r,
+                    watch_w,
+                    user_data,
+                    oneshot,
+                    false,
+                    edge,
+                    false,
+                    true,
+                    false,
+                )
+                .map_err(map_kernel_err),
+            2 => mux.remove(u64::from(fd), 0).map_err(map_kernel_err),
+            3 => mux
+                .modify(
+                    u64::from(fd),
+                    0,
+                    Some(target_obj),
+                    watch_r,
+                    watch_w,
+                    user_data,
+                    oneshot,
+                    edge,
+                )
+                .map_err(map_kernel_err),
+            _ => Err(roket_linux::HostError::InvalidArgument),
+        }
+    }
+
+    fn epoll_collect(
+        &self,
+        epfd: u32,
+        out: &mut [(u32, u64)],
+    ) -> Result<usize, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let ep_obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(epfd), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        let Some(mux) = ep_obj.as_io_mux() else {
+            return Err(roket_linux::HostError::InvalidArgument);
+        };
+        let cap = out.len().min(64);
+        let mut items = [object::MuxReadyItem {
+            key: 0,
+            filter_tag: 0,
+            readable: false,
+            writable: false,
+            user_data: 0,
+        }; 64];
+        let n = mux.collect_ready(&mut items[..cap]);
+        for i in 0..n {
+            let mut ev = 0u32;
+            if items[i].readable {
+                ev |= 0x1;
+            }
+            if items[i].writable {
+                ev |= 0x4;
+            }
+            out[i] = (ev, items[i].user_data);
+        }
+        Ok(n)
+    }
+
     fn map_anonymous(
         &self,
         hint: Option<u64>,
@@ -2508,6 +2655,10 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
 
     fn copy_to_user(&self, user_dst: u64, src: &[u8]) -> Result<(), roket_windows::HostError> {
         mm::uaccess::copy_to_user(user_dst, src).map_err(map_kernel_err_win)
+    }
+
+    fn poll_handle(&self, handle: u32) -> Result<(bool, bool), roket_windows::HostError> {
+        <Self as roket_linux::SyscallHost>::poll_handle(self, handle).map_err(map_linux_err_to_win)
     }
 
     fn open_file(
@@ -3937,6 +4088,128 @@ impl roket_macos::SyscallHost for NeutralSyscallHost {
     fn close_handle(&self, handle: u32) -> Result<(), roket_macos::HostError> {
         <Self as roket_linux::SyscallHost>::close_handle(self, handle)
             .map_err(map_linux_err_to_mac)
+    }
+
+    fn poll_handle(&self, handle: u32) -> Result<(bool, bool), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::poll_handle(self, handle)
+            .map_err(map_linux_err_to_mac)
+    }
+
+    fn monotonic_ns(&self) -> u64 {
+        <Self as roket_linux::SyscallHost>::monotonic_ns(self)
+    }
+
+    fn sleep_ns(&self, ns: u64) {
+        <Self as roket_linux::SyscallHost>::sleep_ns(self, ns);
+    }
+
+    fn kqueue_create(&self) -> Result<u32, roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::epoll_create(self, true).map_err(map_linux_err_to_mac)
+    }
+
+    fn kqueue_change(
+        &self,
+        kq: u32,
+        ident: u64,
+        filter: i16,
+        flags: u16,
+        fflags: u32,
+        udata: u64,
+    ) -> Result<(), roket_macos::HostError> {
+        const EV_ADD: u16 = 0x0001;
+        const EV_DELETE: u16 = 0x0002;
+        const EV_ENABLE: u16 = 0x0004;
+        const EV_DISABLE: u16 = 0x0008;
+        const EV_ONESHOT: u16 = 0x0010;
+        const EV_CLEAR: u16 = 0x0020;
+        const EV_DISPATCH: u16 = 0x0080;
+        const NOTE_TRIGGER: u32 = 0x0100_0000;
+
+        let proc = task::current_process().ok_or(roket_macos::HostError::BadHandle)?;
+        let kq_obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(kq), object::Rights::READ)
+            .map_err(|e| map_linux_err_to_mac(map_kernel_err(e)))?;
+        let Some(mux) = kq_obj.as_io_mux() else {
+            return Err(roket_macos::HostError::InvalidArgument);
+        };
+
+        if (flags & EV_DELETE) != 0 {
+            return mux
+                .remove(ident, filter)
+                .map_err(|e| map_linux_err_to_mac(map_kernel_err(e)));
+        }
+        if (flags & EV_ADD) != 0 {
+            let target = match filter {
+                -1 | -2 => {
+                    let fd = u32::try_from(ident)
+                        .map_err(|_| roket_macos::HostError::BadHandle)?;
+                    let table = proc.objects.lock_irqsave();
+                    let obj = table
+                        .get_with_status(object::HandleId(fd), object::Rights::CLOSE)
+                        .or_else(|_| table.get_with_status(object::HandleId(fd), object::Rights::READ))
+                        .or_else(|_| table.get_with_status(object::HandleId(fd), object::Rights::WRITE))
+                        .map(|(o, _)| o)
+                        .map_err(|e| map_linux_err_to_mac(map_kernel_err(e)))?;
+                    Some(obj)
+                }
+                -10 => None,
+                _ => return Err(roket_macos::HostError::InvalidArgument),
+            };
+            mux.add_or_update(
+                ident,
+                filter,
+                target,
+                filter == -1,
+                filter == -2,
+                udata,
+                (flags & EV_ONESHOT) != 0,
+                true,
+                (flags & EV_CLEAR) != 0,
+                (flags & EV_DISPATCH) != 0,
+                (flags & EV_DISABLE) == 0,
+                true,
+            )
+            .map_err(|e| map_linux_err_to_mac(map_kernel_err(e)))?;
+        } else if (flags & (EV_ENABLE | EV_DISABLE)) != 0 {
+            mux.set_enabled(ident, filter, (flags & EV_DISABLE) == 0)
+                .map_err(|e| map_linux_err_to_mac(map_kernel_err(e)))?;
+        }
+        if filter == -10 && (fflags & NOTE_TRIGGER) != 0 {
+            mux.trigger_user(ident, filter, if udata != 0 { Some(udata) } else { None })
+                .map_err(|e| map_linux_err_to_mac(map_kernel_err(e)))?;
+        }
+        Ok(())
+    }
+
+    fn kqueue_collect(
+        &self,
+        kq: u32,
+        out: &mut [(u64, i16, u64)],
+    ) -> Result<usize, roket_macos::HostError> {
+        let proc = task::current_process().ok_or(roket_macos::HostError::BadHandle)?;
+        let kq_obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(kq), object::Rights::READ)
+            .map_err(|e| map_linux_err_to_mac(map_kernel_err(e)))?;
+        let Some(mux) = kq_obj.as_io_mux() else {
+            return Err(roket_macos::HostError::InvalidArgument);
+        };
+        let cap = out.len().min(64);
+        let mut items = [object::MuxReadyItem {
+            key: 0,
+            filter_tag: 0,
+            readable: false,
+            writable: false,
+            user_data: 0,
+        }; 64];
+        let n = mux.collect_ready(&mut items[..cap]);
+        for i in 0..n {
+            out[i] = (items[i].key, items[i].filter_tag, items[i].user_data);
+        }
+        Ok(n)
     }
 
     fn dup_handle(&self, old: u32) -> Result<u32, roket_macos::HostError> {

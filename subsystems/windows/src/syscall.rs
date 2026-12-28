@@ -30,6 +30,7 @@ const SSN_WS_SEND: u64 = 0x1016;
 const SSN_WS_RECV: u64 = 0x1017;
 const SSN_WS_LISTEN: u64 = 0x1018;
 const SSN_WS_ACCEPT: u64 = 0x1019;
+const SSN_WS_SELECT: u64 = 0x101A;
 const SSN_WS_STARTUP: u64 = 0x1020;
 const SSN_WS_CLEANUP: u64 = 0x1021;
 
@@ -915,6 +916,153 @@ fn ws_accept(ops: &dyn SyscallHost, s: u64, addr_ptr: u64, addrlen_ptr: u64) -> 
         }
     }
     u64::from(new_kh) << 2
+}
+
+fn read_ws_fdset(ops: &dyn SyscallHost, ptr: u64, out: &mut [u64; 64]) -> Option<usize> {
+    if ptr == 0 {
+        return Some(0);
+    }
+    let mut cnt_raw = [0u8; 4];
+    ops.copy_from_user(&mut cnt_raw, ptr).ok()?;
+    let cnt = (u32::from_le_bytes(cnt_raw) as usize).min(64);
+    for (i, slot) in out.iter_mut().take(cnt).enumerate() {
+        *slot = read_user_u64(ops, ptr.checked_add(8 + (i * 8) as u64)?).ok()?;
+    }
+    Some(cnt)
+}
+
+fn write_ws_fdset(ops: &dyn SyscallHost, ptr: u64, socks: &[u64]) -> bool {
+    if ptr == 0 {
+        return true;
+    }
+    if ops
+        .copy_to_user(ptr, &(socks.len() as u32).to_le_bytes())
+        .is_err()
+    {
+        return false;
+    }
+    for (i, &s) in socks.iter().enumerate() {
+        let Some(off) = ptr.checked_add(8 + (i * 8) as u64) else {
+            return false;
+        };
+        if write_user_u64(ops, off, s).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn ws_select(
+    ops: &dyn SyscallHost,
+    read_ptr: u64,
+    write_ptr: u64,
+    except_ptr: u64,
+    user_rsp: u64,
+) -> u64 {
+    let Ok(timeout_ptr) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
+        return SOCKET_ERROR;
+    };
+    if read_ptr == 0 && write_ptr == 0 && except_ptr == 0 {
+        return SOCKET_ERROR;
+    }
+    let timeout_ms: Option<u64> = if timeout_ptr == 0 {
+        None
+    } else {
+        let mut tv_raw = [0u8; 8];
+        if ops.copy_from_user(&mut tv_raw, timeout_ptr).is_err() {
+            return SOCKET_ERROR;
+        }
+        let sec = i32::from_le_bytes([tv_raw[0], tv_raw[1], tv_raw[2], tv_raw[3]]);
+        let usec = i32::from_le_bytes([tv_raw[4], tv_raw[5], tv_raw[6], tv_raw[7]]);
+        if sec < 0 || usec < 0 {
+            return SOCKET_ERROR;
+        }
+        Some(
+            (sec as u64)
+                .saturating_mul(1000)
+                .saturating_add(((usec as u64) + 999) / 1000),
+        )
+    };
+
+    let mut r_in = [0u64; 64];
+    let mut w_in = [0u64; 64];
+    let mut e_in = [0u64; 64];
+    let (Some(r_cnt), Some(w_cnt), Some(e_cnt)) = (
+        read_ws_fdset(ops, read_ptr, &mut r_in),
+        read_ws_fdset(ops, write_ptr, &mut w_in),
+        read_ws_fdset(ops, except_ptr, &mut e_in),
+    ) else {
+        return SOCKET_ERROR;
+    };
+    if r_cnt == 0 && w_cnt == 0 && e_cnt == 0 {
+        return SOCKET_ERROR;
+    }
+
+    let deadline = timeout_ms.map(|ms| ops.monotonic_ms().saturating_add(ms));
+    loop {
+        let mut r_out = [0u64; 64];
+        let mut r_ready = 0usize;
+        for &sock in &r_in[..r_cnt] {
+            let Some(kh) = ws_handle(sock) else {
+                return SOCKET_ERROR;
+            };
+            let Ok((readable, _)) = ops.poll_handle(kh) else {
+                return SOCKET_ERROR;
+            };
+            if readable {
+                r_out[r_ready] = sock;
+                r_ready += 1;
+            }
+        }
+
+        let mut w_out = [0u64; 64];
+        let mut w_ready = 0usize;
+        for &sock in &w_in[..w_cnt] {
+            let Some(kh) = ws_handle(sock) else {
+                return SOCKET_ERROR;
+            };
+            let Ok((_, writable)) = ops.poll_handle(kh) else {
+                return SOCKET_ERROR;
+            };
+            if writable {
+                w_out[w_ready] = sock;
+                w_ready += 1;
+            }
+        }
+
+        for &sock in &e_in[..e_cnt] {
+            let Some(kh) = ws_handle(sock) else {
+                return SOCKET_ERROR;
+            };
+            if ops.poll_handle(kh).is_err() {
+                return SOCKET_ERROR;
+            }
+        }
+
+        let total = r_ready + w_ready;
+        if total > 0 {
+            if !write_ws_fdset(ops, read_ptr, &r_out[..r_ready])
+                || !write_ws_fdset(ops, write_ptr, &w_out[..w_ready])
+                || !write_ws_fdset(ops, except_ptr, &[])
+            {
+                return SOCKET_ERROR;
+            }
+            return total as u64;
+        }
+
+        if let Some(dl) = deadline
+            && ops.monotonic_ms() >= dl
+        {
+            if !write_ws_fdset(ops, read_ptr, &[])
+                || !write_ws_fdset(ops, write_ptr, &[])
+                || !write_ws_fdset(ops, except_ptr, &[])
+            {
+                return SOCKET_ERROR;
+            }
+            return 0;
+        }
+        ops.sleep_ns(2_000_000);
+    }
 }
 
 fn ws_sendto(ops: &dyn SyscallHost, s: u64, buf: u64, len: u64, user_rsp: u64) -> u64 {
@@ -3900,6 +4048,7 @@ pub fn dispatch64(
         SSN_WS_RECV => ws_recv(ops, r10, rdx, r8),
         SSN_WS_LISTEN => ws_listen(ops, r10, rdx),
         SSN_WS_ACCEPT => ws_accept(ops, r10, rdx, r8),
+        SSN_WS_SELECT => ws_select(ops, rdx, r8, r9, user_rsp),
         SSN_K32_HEAP_ALLOC => k32_heap_alloc(ops, r10, rdx, r8),
         SSN_K32_HEAP_FREE => k32_heap_free(ops, r10, rdx, r8),
         SSN_K32_SLEEP => {

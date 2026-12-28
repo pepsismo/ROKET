@@ -31,6 +31,7 @@ const SYS_PWRITE64: u64 = 18;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
 const SYS_PIPE: u64 = 22;
+const SYS_SELECT: u64 = 23;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_MREMAP: u64 = 25;
 const SYS_MSYNC: u64 = 26;
@@ -83,11 +84,14 @@ const SYS_TKILL: u64 = 200;
 const SYS_FUTEX: u64 = 202;
 const SYS_SCHED_SETAFFINITY: u64 = 203;
 const SYS_SCHED_GETAFFINITY: u64 = 204;
+const SYS_EPOLL_CREATE: u64 = 213;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_CTL: u64 = 233;
 const SYS_TGKILL: u64 = 234;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
@@ -96,9 +100,14 @@ const SYS_UNLINKAT: u64 = 263;
 const SYS_RENAMEAT: u64 = 264;
 const SYS_READLINKAT: u64 = 267;
 const SYS_FACCESSAT: u64 = 269;
+const SYS_PSELECT6: u64 = 270;
 const SYS_PPOLL: u64 = 271;
 const SYS_SET_ROBUST_LIST: u64 = 273;
+const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_EVENTFD: u64 = 284;
 const SYS_ACCEPT4: u64 = 288;
+const SYS_EVENTFD2: u64 = 290;
+const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_DUP3: u64 = 292;
 const SYS_PIPE2: u64 = 293;
 const SYS_PRLIMIT64: u64 = 302;
@@ -2608,6 +2617,318 @@ fn sys_ppoll(ops: &dyn SyscallHost, ufds: u64, nfds: u64, tmo_ptr: u64) -> i64 {
     do_poll(ops, ufds, nfds, tmo_ns)
 }
 
+fn read_timeval_ns(ops: &dyn SyscallHost, ptr: u64) -> Result<u64, i64> {
+    let mut raw = [0u8; 16];
+    ops.copy_from_user(&mut raw, ptr).map_err(to_neg_errno)?;
+    let sec = i64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let usec = i64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    if sec < 0 || !(0..1_000_000).contains(&usec) {
+        return Err(-EINVAL);
+    }
+    Ok((sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add((usec as u64).saturating_mul(1000)))
+}
+
+fn do_select(
+    ops: &dyn SyscallHost,
+    nfds_raw: u64,
+    read_ptr: u64,
+    write_ptr: u64,
+    except_ptr: u64,
+    timeout_ns: Option<u64>,
+) -> i64 {
+    let nfds_i32 = nfds_raw as i32;
+    if !(0..=1024).contains(&nfds_i32) {
+        return -EINVAL;
+    }
+    let nfds = nfds_i32 as usize;
+    let byte_len = nfds.div_ceil(64) * 8;
+
+    let mut r_in = [0u8; 128];
+    let mut w_in = [0u8; 128];
+    let mut e_in = [0u8; 128];
+    if byte_len > 0 {
+        if read_ptr != 0
+            && let Err(e) = ops.copy_from_user(&mut r_in[..byte_len], read_ptr)
+        {
+            return to_neg_errno(e);
+        }
+        if write_ptr != 0
+            && let Err(e) = ops.copy_from_user(&mut w_in[..byte_len], write_ptr)
+        {
+            return to_neg_errno(e);
+        }
+        if except_ptr != 0
+            && let Err(e) = ops.copy_from_user(&mut e_in[..byte_len], except_ptr)
+        {
+            return to_neg_errno(e);
+        }
+    }
+
+    let deadline = timeout_ns.map(|d| ops.monotonic_ns().saturating_add(d));
+    loop {
+        let mut r_out = [0u8; 128];
+        let mut w_out = [0u8; 128];
+        let e_out = [0u8; 128];
+        let mut ready_bits = 0i64;
+
+        for fd in 0..nfds {
+            let b_idx = fd / 8;
+            let bit = 1u8 << (fd % 8);
+            let want_r = read_ptr != 0 && (r_in[b_idx] & bit) != 0;
+            let want_w = write_ptr != 0 && (w_in[b_idx] & bit) != 0;
+            let want_e = except_ptr != 0 && (e_in[b_idx] & bit) != 0;
+            if !want_r && !want_w && !want_e {
+                continue;
+            }
+            let Ok((r, w)) = ops.poll_handle(fd as u32) else {
+                return -EBADF;
+            };
+            if want_r && r {
+                r_out[b_idx] |= bit;
+                ready_bits += 1;
+            }
+            if want_w && w {
+                w_out[b_idx] |= bit;
+                ready_bits += 1;
+            }
+        }
+
+        if ready_bits > 0 {
+            if byte_len > 0 {
+                if read_ptr != 0
+                    && let Err(e) = ops.copy_to_user(read_ptr, &r_out[..byte_len])
+                {
+                    return to_neg_errno(e);
+                }
+                if write_ptr != 0
+                    && let Err(e) = ops.copy_to_user(write_ptr, &w_out[..byte_len])
+                {
+                    return to_neg_errno(e);
+                }
+                if except_ptr != 0
+                    && let Err(e) = ops.copy_to_user(except_ptr, &e_out[..byte_len])
+                {
+                    return to_neg_errno(e);
+                }
+            }
+            return ready_bits;
+        }
+
+        if let Some(dl) = deadline
+            && ops.monotonic_ns() >= dl
+        {
+            if byte_len > 0 {
+                let zeros = [0u8; 128];
+                if read_ptr != 0
+                    && let Err(e) = ops.copy_to_user(read_ptr, &zeros[..byte_len])
+                {
+                    return to_neg_errno(e);
+                }
+                if write_ptr != 0
+                    && let Err(e) = ops.copy_to_user(write_ptr, &zeros[..byte_len])
+                {
+                    return to_neg_errno(e);
+                }
+                if except_ptr != 0
+                    && let Err(e) = ops.copy_to_user(except_ptr, &zeros[..byte_len])
+                {
+                    return to_neg_errno(e);
+                }
+            }
+            return 0;
+        }
+        ops.sleep_ns(2_000_000);
+    }
+}
+
+fn sys_select(
+    ops: &dyn SyscallHost,
+    nfds: u64,
+    read_ptr: u64,
+    write_ptr: u64,
+    except_ptr: u64,
+    tv_ptr: u64,
+) -> i64 {
+    let tmo_ns = if tv_ptr == 0 {
+        None
+    } else {
+        match read_timeval_ns(ops, tv_ptr) {
+            Ok(ns) => Some(ns),
+            Err(e) => return e,
+        }
+    };
+    do_select(ops, nfds, read_ptr, write_ptr, except_ptr, tmo_ns)
+}
+
+fn sys_pselect6(
+    ops: &dyn SyscallHost,
+    nfds: u64,
+    read_ptr: u64,
+    write_ptr: u64,
+    except_ptr: u64,
+    ts_ptr: u64,
+) -> i64 {
+    let tmo_ns = if ts_ptr == 0 {
+        None
+    } else {
+        match read_timespec_ns(ops, ts_ptr) {
+            Ok(ns) => Some(ns),
+            Err(e) => return e,
+        }
+    };
+    do_select(ops, nfds, read_ptr, write_ptr, except_ptr, tmo_ns)
+}
+
+const EFD_SEMAPHORE: u64 = 0x1;
+const EFD_NONBLOCK: u64 = 0x800;
+const EFD_CLOEXEC: u64 = 0x80000;
+const EPOLL_CLOEXEC: u64 = 0x80000;
+
+fn sys_eventfd2(ops: &dyn SyscallHost, initval_raw: u64, flags: u64) -> i64 {
+    let allowed = EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC;
+    if (flags & !allowed) != 0 {
+        return -EINVAL;
+    }
+    match ops.create_eventfd(
+        initval_raw as u32,
+        (flags & EFD_CLOEXEC) != 0,
+        (flags & EFD_NONBLOCK) != 0,
+        (flags & EFD_SEMAPHORE) != 0,
+    ) {
+        Ok(fd) => i64::from(fd),
+        Err(e) => to_neg_errno(e),
+    }
+}
+
+fn sys_epoll_create(ops: &dyn SyscallHost, size_raw: u64) -> i64 {
+    if (size_raw as i32) <= 0 {
+        return -EINVAL;
+    }
+    match ops.epoll_create(false) {
+        Ok(fd) => i64::from(fd),
+        Err(e) => to_neg_errno(e),
+    }
+}
+
+fn sys_epoll_create1(ops: &dyn SyscallHost, flags: u64) -> i64 {
+    if (flags & !EPOLL_CLOEXEC) != 0 {
+        return -EINVAL;
+    }
+    match ops.epoll_create((flags & EPOLL_CLOEXEC) != 0) {
+        Ok(fd) => i64::from(fd),
+        Err(e) => to_neg_errno(e),
+    }
+}
+
+/// Linux `x86_64` `struct epoll_event` is 12 bytes (`__EPOLL_PACKED`: `u32 events @ 0`, `u64 data @ 4`).
+const EPOLL_EVENT_BYTES: usize = 12;
+
+fn sys_epoll_ctl(
+    ops: &dyn SyscallHost,
+    epfd_raw: u64,
+    op_raw: u64,
+    fd_raw: u64,
+    ev_ptr: u64,
+) -> i64 {
+    let epfd = epfd_raw as i32;
+    let fd = fd_raw as i32;
+    let op = op_raw as u32;
+    if epfd < 0 || fd < 0 {
+        return -EBADF;
+    }
+    if epfd == fd {
+        return -EINVAL;
+    }
+    let (events, user_data) = if op == 2 {
+        // EPOLL_CTL_DEL (2): event pointer may be NULL on Linux >= 2.6.9.
+        (0u32, 0u64)
+    } else if matches!(op, 1 | 3) {
+        if ev_ptr == 0 {
+            return -EFAULT;
+        }
+        let mut raw = [0u8; EPOLL_EVENT_BYTES];
+        if let Err(e) = ops.copy_from_user(&mut raw, ev_ptr) {
+            return to_neg_errno(e);
+        }
+        let ev = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let data = u64::from_le_bytes([
+            raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+        ]);
+        (ev, data)
+    } else {
+        return -EINVAL;
+    };
+
+    match ops.epoll_ctl(epfd as u32, op, fd as u32, events, user_data) {
+        Ok(()) => 0,
+        Err(e) => to_neg_errno(e),
+    }
+}
+
+fn sys_epoll_wait(
+    ops: &dyn SyscallHost,
+    epfd_raw: u64,
+    events_ptr: u64,
+    maxevents_raw: u64,
+    timeout_raw: u64,
+) -> i64 {
+    let epfd = epfd_raw as i32;
+    if epfd < 0 {
+        return -EBADF;
+    }
+    let max_ev = maxevents_raw as i32;
+    if max_ev <= 0 {
+        return -EINVAL;
+    }
+    if events_ptr == 0 {
+        return -EFAULT;
+    }
+    let cap = (max_ev as usize).min(64);
+    let tmo_i32 = timeout_raw as i32;
+    let deadline = if tmo_i32 < 0 {
+        None
+    } else {
+        Some(
+            ops.monotonic_ns()
+                .saturating_add((tmo_i32 as u64).saturating_mul(1_000_000)),
+        )
+    };
+
+    let mut ready = [(0u32, 0u64); 64];
+    loop {
+        let n = match ops.epoll_collect(epfd as u32, &mut ready[..cap]) {
+            Ok(c) => c,
+            Err(e) => return to_neg_errno(e),
+        };
+        if n > 0 {
+            for (i, &(ev, data)) in ready[..n].iter().enumerate() {
+                let mut raw = [0u8; EPOLL_EVENT_BYTES];
+                raw[0..4].copy_from_slice(&ev.to_le_bytes());
+                raw[4..12].copy_from_slice(&data.to_le_bytes());
+                let Some(dst) = events_ptr.checked_add((i * EPOLL_EVENT_BYTES) as u64) else {
+                    return -EFAULT;
+                };
+                if let Err(e) = ops.copy_to_user(dst, &raw) {
+                    return to_neg_errno(e);
+                }
+            }
+            return n as i64;
+        }
+        if let Some(dl) = deadline
+            && ops.monotonic_ns() >= dl
+        {
+            return 0;
+        }
+        ops.sleep_ns(2_000_000);
+    }
+}
+
 const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
@@ -3016,6 +3337,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_WRITEV => sys_writev(ops, args[0], args[1], args[2]),
         SYS_ACCESS => sys_faccessat(ops, AT_FDCWD as i64 as u64, args[0], args[1]),
         SYS_PIPE => sys_pipe2(ops, args[0], 0),
+        SYS_SELECT => sys_select(ops, args[0], args[1], args[2], args[3], args[4]),
         SYS_SCHED_YIELD => {
             ops.sleep_ns(0);
             0
@@ -3085,9 +3407,14 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_FUTEX => sys_futex(ops, args[0], args[1], args[2], args[3]),
         SYS_SCHED_SETAFFINITY => 0,
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(ops, args[0], args[1], args[2]),
+        SYS_EPOLL_CREATE => sys_epoll_create(ops, args[0]),
         SYS_GETDENTS64 => sys_getdents64(ops, args[0], args[1], args[2]),
         SYS_CLOCK_GETTIME => sys_clock_gettime(ops, args[0], args[1]),
         SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(ops, args[0], args[1], args[2], args[3]),
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
+            sys_epoll_wait(ops, args[0], args[1], args[2], args[3])
+        }
+        SYS_EPOLL_CTL => sys_epoll_ctl(ops, args[0], args[1], args[2], args[3]),
         SYS_OPENAT => sys_openat(ops, args[0], args[1], args[2]),
         SYS_MKDIRAT => sys_mkdirat(ops, args[0], args[1]),
         SYS_NEWFSTATAT => sys_newfstatat(ops, args[0], args[1], args[2], args[3]),
@@ -3095,9 +3422,13 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_RENAMEAT => sys_renameat2(ops, args[0], args[1], args[2], args[3], 0),
         SYS_READLINKAT => sys_readlinkat(ops, args[0], args[1], args[2], args[3]),
         SYS_FACCESSAT => sys_faccessat(ops, args[0], args[1], args[2]),
+        SYS_PSELECT6 => sys_pselect6(ops, args[0], args[1], args[2], args[3], args[4]),
         SYS_PPOLL => sys_ppoll(ops, args[0], args[1], args[2]),
         SYS_SET_ROBUST_LIST => sys_set_robust_list(args[1]),
+        SYS_EVENTFD => sys_eventfd2(ops, args[0], 0),
         SYS_ACCEPT4 => sys_accept4(ops, args[0], args[1], args[2], args[3]),
+        SYS_EVENTFD2 => sys_eventfd2(ops, args[0], args[1]),
+        SYS_EPOLL_CREATE1 => sys_epoll_create1(ops, args[0]),
         SYS_DUP3 => sys_dup3(ops, args[0], args[1], args[2]),
         SYS_PIPE2 => sys_pipe2(ops, args[0], args[1]),
         SYS_PRLIMIT64 => sys_prlimit64(ops, args[1], args[3]),

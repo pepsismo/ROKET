@@ -7,6 +7,7 @@ EXPORTS
     listen @13
     recv @16
     recvfrom @17
+    select @18
     send @19
     sendto @20
     socket @23

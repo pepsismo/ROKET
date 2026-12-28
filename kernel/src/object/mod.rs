@@ -68,6 +68,8 @@ pub enum ObjectKind {
     Process,
     Thread,
     Socket,
+    EventCounter,
+    IoMux,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +217,10 @@ pub trait KernelObject: Send + Sync {
     }
 
     fn as_section(&self) -> Option<&SectionObject> {
+        None
+    }
+
+    fn as_io_mux(&self) -> Option<&IoMuxObject> {
         None
     }
 
@@ -699,6 +705,352 @@ impl KernelObject for PipeObject {
     fn poll_status(&self) -> (bool, bool) {
         let q = self.buffer.lock_irqsave();
         (!q.is_empty(), q.len() < self.capacity)
+    }
+}
+
+/// ABI-agnostic 64-bit counter object (`eventfd` / semaphore notification primitive).
+pub struct EventCounterObject {
+    count: SpinLock<u64>,
+    semaphore_mode: bool,
+}
+
+impl EventCounterObject {
+    pub fn new(initval: u64, semaphore_mode: bool) -> Arc<Self> {
+        Arc::new(Self {
+            count: SpinLock::new(initval),
+            semaphore_mode,
+        })
+    }
+}
+
+impl KernelObject for EventCounterObject {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::EventCounter
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
+        self.read_with_mode(buf, false)
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, KernelError> {
+        self.write_with_mode(buf, false)
+    }
+
+    fn read_with_mode(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, KernelError> {
+        if buf.len() < 8 {
+            return Err(KernelError::InvalidArgument);
+        }
+        loop {
+            {
+                let mut c = self.count.lock_irqsave();
+                if *c > 0 {
+                    let val = if self.semaphore_mode {
+                        *c -= 1;
+                        1u64
+                    } else {
+                        let v = *c;
+                        *c = 0;
+                        v
+                    };
+                    buf[..8].copy_from_slice(&val.to_le_bytes());
+                    return Ok(8);
+                }
+            }
+            if nonblock {
+                return Err(KernelError::WouldBlock);
+            }
+            crate::task::yield_now();
+        }
+    }
+
+    fn write_with_mode(&self, buf: &[u8], nonblock: bool) -> Result<usize, KernelError> {
+        if buf.len() < 8 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let add = u64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        if add == u64::MAX {
+            return Err(KernelError::InvalidArgument);
+        }
+        if add == 0 {
+            return Ok(8);
+        }
+        let max_count = u64::MAX - 1;
+        loop {
+            {
+                let mut c = self.count.lock_irqsave();
+                if *c <= max_count - add {
+                    *c += add;
+                    return Ok(8);
+                }
+            }
+            if nonblock {
+                return Err(KernelError::WouldBlock);
+            }
+            crate::task::yield_now();
+        }
+    }
+
+    fn is_signaled(&self) -> bool {
+        *self.count.lock_irqsave() > 0
+    }
+
+    fn poll_status(&self) -> (bool, bool) {
+        let c = *self.count.lock_irqsave();
+        (c > 0, c < u64::MAX - 1)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct MuxReadyItem {
+    pub key: u64,
+    pub filter_tag: i16,
+    pub readable: bool,
+    pub writable: bool,
+    pub user_data: u64,
+}
+
+struct MuxWatchEntry {
+    key: u64,
+    filter_tag: i16,
+    target: Option<Arc<dyn KernelObject>>,
+    watch_read: bool,
+    watch_write: bool,
+    user_data: u64,
+    oneshot: bool,
+    remove_on_oneshot: bool,
+    edge_triggered: bool,
+    dispatch_disable: bool,
+    enabled: bool,
+    user_triggered: bool,
+    last_ready_mask: u8,
+}
+
+/// ABI-agnostic I/O readiness multiplexer backing both Linux `epoll` and macOS `kqueue`.
+pub struct IoMuxObject {
+    watches: SpinLock<Vec<MuxWatchEntry>>,
+}
+
+impl IoMuxObject {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            watches: SpinLock::new(Vec::new()),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_or_update(
+        &self,
+        key: u64,
+        filter_tag: i16,
+        target: Option<Arc<dyn KernelObject>>,
+        watch_read: bool,
+        watch_write: bool,
+        user_data: u64,
+        oneshot: bool,
+        remove_on_oneshot: bool,
+        edge_triggered: bool,
+        dispatch_disable: bool,
+        enabled: bool,
+        allow_replace: bool,
+    ) -> Result<(), KernelError> {
+        let mut list = self.watches.lock_irqsave();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|w| w.key == key && w.filter_tag == filter_tag)
+        {
+            if !allow_replace {
+                return Err(KernelError::AlreadyExists);
+            }
+            existing.target = target;
+            existing.watch_read = watch_read;
+            existing.watch_write = watch_write;
+            existing.user_data = user_data;
+            existing.oneshot = oneshot;
+            existing.remove_on_oneshot = remove_on_oneshot;
+            existing.edge_triggered = edge_triggered;
+            existing.dispatch_disable = dispatch_disable;
+            existing.enabled = enabled;
+            existing.last_ready_mask = 0;
+            return Ok(());
+        }
+        list.push(MuxWatchEntry {
+            key,
+            filter_tag,
+            target,
+            watch_read,
+            watch_write,
+            user_data,
+            oneshot,
+            remove_on_oneshot,
+            edge_triggered,
+            dispatch_disable,
+            enabled,
+            user_triggered: false,
+            last_ready_mask: 0,
+        });
+        Ok(())
+    }
+
+    pub fn modify(
+        &self,
+        key: u64,
+        filter_tag: i16,
+        target: Option<Arc<dyn KernelObject>>,
+        watch_read: bool,
+        watch_write: bool,
+        user_data: u64,
+        oneshot: bool,
+        edge_triggered: bool,
+    ) -> Result<(), KernelError> {
+        let mut list = self.watches.lock_irqsave();
+        let Some(existing) = list
+            .iter_mut()
+            .find(|w| w.key == key && w.filter_tag == filter_tag)
+        else {
+            return Err(KernelError::NotFound);
+        };
+        if target.is_some() {
+            existing.target = target;
+        }
+        existing.watch_read = watch_read;
+        existing.watch_write = watch_write;
+        existing.user_data = user_data;
+        existing.oneshot = oneshot;
+        existing.edge_triggered = edge_triggered;
+        existing.enabled = true;
+        existing.last_ready_mask = 0;
+        Ok(())
+    }
+
+    pub fn set_enabled(&self, key: u64, filter_tag: i16, enabled: bool) -> Result<(), KernelError> {
+        let mut list = self.watches.lock_irqsave();
+        let Some(w) = list
+            .iter_mut()
+            .find(|w| w.key == key && w.filter_tag == filter_tag)
+        else {
+            return Err(KernelError::NotFound);
+        };
+        w.enabled = enabled;
+        if enabled {
+            w.last_ready_mask = 0;
+        }
+        Ok(())
+    }
+
+    pub fn trigger_user(
+        &self,
+        key: u64,
+        filter_tag: i16,
+        new_udata: Option<u64>,
+    ) -> Result<(), KernelError> {
+        let mut list = self.watches.lock_irqsave();
+        let Some(w) = list
+            .iter_mut()
+            .find(|w| w.key == key && w.filter_tag == filter_tag)
+        else {
+            return Err(KernelError::NotFound);
+        };
+        w.user_triggered = true;
+        if let Some(ud) = new_udata {
+            w.user_data = ud;
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, key: u64, filter_tag: i16) -> Result<(), KernelError> {
+        let mut list = self.watches.lock_irqsave();
+        let Some(idx) = list
+            .iter()
+            .position(|w| w.key == key && w.filter_tag == filter_tag)
+        else {
+            return Err(KernelError::NotFound);
+        };
+        list.remove(idx);
+        Ok(())
+    }
+
+    pub fn collect_ready(&self, out: &mut [MuxReadyItem]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let mut list = self.watches.lock_irqsave();
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < list.len() && count < out.len() {
+            if !list[i].enabled {
+                i += 1;
+                continue;
+            }
+            let (r, w, usr) = if let Some(ref obj) = list[i].target {
+                let (pr, pw) = obj.poll_status();
+                (pr && list[i].watch_read, pw && list[i].watch_write, false)
+            } else {
+                (false, false, list[i].user_triggered)
+            };
+            let cur_mask = (if r { 1 } else { 0 })
+                | (if w { 2 } else { 0 })
+                | (if usr { 4 } else { 0 });
+            let fire = if list[i].edge_triggered {
+                let new_bits = cur_mask & !list[i].last_ready_mask;
+                list[i].last_ready_mask = cur_mask;
+                new_bits != 0
+            } else {
+                list[i].last_ready_mask = cur_mask;
+                cur_mask != 0
+            };
+
+            if fire {
+                out[count] = MuxReadyItem {
+                    key: list[i].key,
+                    filter_tag: list[i].filter_tag,
+                    readable: r,
+                    writable: w,
+                    user_data: list[i].user_data,
+                };
+                count += 1;
+                if usr && (list[i].edge_triggered || list[i].oneshot || list[i].dispatch_disable) {
+                    list[i].user_triggered = false;
+                    list[i].last_ready_mask &= !4;
+                }
+                if list[i].oneshot && list[i].remove_on_oneshot {
+                    list.remove(i);
+                    continue;
+                }
+                if list[i].oneshot || list[i].dispatch_disable {
+                    list[i].enabled = false;
+                }
+            }
+            i += 1;
+        }
+        count
+    }
+}
+
+impl KernelObject for IoMuxObject {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::IoMux
+    }
+
+    fn as_io_mux(&self) -> Option<&IoMuxObject> {
+        Some(self)
+    }
+
+    fn poll_status(&self) -> (bool, bool) {
+        let list = self.watches.lock_irqsave();
+        let any_ready = list.iter().any(|w| {
+            if !w.enabled {
+                return false;
+            }
+            if let Some(ref obj) = w.target {
+                let (pr, pw) = obj.poll_status();
+                (pr && w.watch_read) || (pw && w.watch_write)
+            } else {
+                w.user_triggered
+            }
+        });
+        (any_ready, false)
     }
 }
 

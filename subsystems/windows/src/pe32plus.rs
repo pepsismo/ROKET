@@ -360,7 +360,7 @@ const NTDLL_EXPORTS: [(&str, u32, u64); 7] = [
 ];
 
 /// `ws2_32.dll` exports: `(name, SSN, stub offset)`.
-const WS2_EXPORTS: [(&str, u32, u64); 12] = [
+const WS2_EXPORTS: [(&str, u32, u64); 13] = [
     ("WSAStartup", 0x1020, 0x400),
     ("WSACleanup", 0x1021, 0x410),
     ("socket", 0x1010, 0x420),
@@ -373,6 +373,7 @@ const WS2_EXPORTS: [(&str, u32, u64); 12] = [
     ("recv", 0x1017, 0x490),
     ("listen", 0x1018, 0x4A0),
     ("accept", 0x1019, 0x4B0),
+    ("select", 0x101A, 0x4C0),
 ];
 
 /// Offset inside the 4 KiB `ntdll.dll` Ring 3 stub page where `RtlUserThreadStart`
@@ -1148,6 +1149,7 @@ where
                             13 => Some(0x4A0),  // listen
                             16 => Some(0x490),  // recv
                             17 => Some(0x450),  // recvfrom
+                            18 => Some(0x4C0),  // select
                             19 => Some(0x480),  // send
                             20 => Some(0x440),  // sendto
                             23 => Some(0x420),  // socket

@@ -18,12 +18,24 @@ typedef struct {
     uint8_t  sin_zero[8];
 } sockaddr_in_t;
 
+typedef struct {
+    uint32_t fd_count;
+    uint32_t _pad;
+    SOCKET   fd_array[8];
+} ws_fd_set_t;
+
+typedef struct {
+    int32_t tv_sec;
+    int32_t tv_usec;
+} ws_timeval_t;
+
 __declspec(dllimport) int WSAStartup(uint16_t wVersionRequested, void *lpWSAData);
 __declspec(dllimport) int WSACleanup(void);
 __declspec(dllimport) SOCKET socket(int af, int type, int protocol);
 __declspec(dllimport) int bind(SOCKET s, const void *name, int namelen);
 __declspec(dllimport) int listen(SOCKET s, int backlog);
 __declspec(dllimport) SOCKET accept(SOCKET s, void *addr, int *addrlen);
+__declspec(dllimport) int select(int nfds, ws_fd_set_t *readfds, ws_fd_set_t *writefds, ws_fd_set_t *exceptfds, const ws_timeval_t *timeout);
 __declspec(dllimport) int connect(SOCKET s, const void *name, int namelen);
 __declspec(dllimport) int send(SOCKET s, const void *buf, int len, int flags);
 __declspec(dllimport) int recv(SOCKET s, void *buf, int len, int flags);
@@ -135,9 +147,22 @@ void win_net_main(void) {
     if (bind(ls, &srv_sa, (int)sizeof(srv_sa)) != 0) ExitProcess(15);
     if (listen(ls, 4) != 0) ExitProcess(16);
 
+    /* Fase 4: ws2_32!select (@18) before client connects must return 0 with zero timeout */
+    ws_fd_set_t rset = { 1, 0, { ls } };
+    ws_timeval_t ztv = { 0, 0 };
+    if (select(0, &rset, (void *)0, (void *)0, &ztv) != 0 || rset.fd_count != 0) ExitProcess(26);
+
     uint32_t cli_tid = 0;
     HANDLE th = CreateThread((void *)0, 0, ws2_loopback_client_thread, (void *)(uintptr_t)9191, 0, &cli_tid);
     if (!th) ExitProcess(17);
+
+    /* Wait up to 2s via ws2_32!select until incoming client connection makes `ls` readable! */
+    rset.fd_count = 1;
+    rset.fd_array[0] = ls;
+    ws_timeval_t wtv = { 2, 0 };
+    if (select(0, &rset, (void *)0, (void *)0, &wtv) != 1 || rset.fd_count != 1 || rset.fd_array[0] != ls) {
+        ExitProcess(27);
+    }
 
     sockaddr_in_t peer_sa = {0};
     int peer_len = (int)sizeof(peer_sa);
@@ -156,7 +181,7 @@ void win_net_main(void) {
     WSACleanup();
 
     HANDLE stdout_h = GetStdHandle((uint32_t)-11);
-    const char msg[] = "[TEST:win32-ws2] PASS (ws2_32.dll WSAStartup+UDP+ICMP+TCP-HTTP+listen+accept)\n";
+    const char msg[] = "[TEST:win32-ws2] PASS (ws2_32.dll WSAStartup+UDP+ICMP+TCP-HTTP+listen+accept+select)\n";
     uint32_t written = 0;
     WriteFile(stdout_h, msg, (uint32_t)(sizeof(msg) - 1), &written, (void *)0);
     ExitProcess(0);

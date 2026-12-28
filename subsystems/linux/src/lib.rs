@@ -229,6 +229,31 @@ pub trait SyscallHost {
     fn set_handle_flags(&self, handle: u32, nonblock: bool, append: bool) -> Result<(), HostError>;
     fn next_dir_entry(&self, handle: u32, name_buf: &mut [u8]) -> Result<Option<(usize, bool)>, HostError>;
     fn create_pipe(&self, cloexec: bool, nonblock: bool) -> Result<(u32, u32), HostError>;
+    fn create_eventfd(
+        &self,
+        _initval: u32,
+        _cloexec: bool,
+        _nonblock: bool,
+        _semaphore: bool,
+    ) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn epoll_create(&self, _cloexec: bool) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn epoll_ctl(
+        &self,
+        _epfd: u32,
+        _op: u32,
+        _fd: u32,
+        _events: u32,
+        _user_data: u64,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn epoll_collect(&self, _epfd: u32, _out: &mut [(u32, u64)]) -> Result<usize, HostError> {
+        Err(HostError::NotSupported)
+    }
     fn futex_wait(
         &self,
         uaddr: u64,

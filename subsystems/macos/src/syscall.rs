@@ -28,6 +28,7 @@ const BSD_MUNMAP: u64 = 73;
 const BSD_MPROTECT: u64 = 74;
 const BSD_DUP2: u64 = 90;
 const BSD_FCNTL: u64 = 92;
+const BSD_SELECT: u64 = 93;
 const BSD_SOCKET: u64 = 97;
 const BSD_CONNECT: u64 = 98;
 const BSD_BIND: u64 = 104;
@@ -42,9 +43,12 @@ const BSD_MMAP: u64 = 197;
 const BSD_LSEEK: u64 = 199;
 const BSD_TRUNCATE: u64 = 200;
 const BSD_FTRUNCATE: u64 = 201;
+const BSD_POLL: u64 = 230;
 const BSD_STAT64: u64 = 338;
 const BSD_FSTAT64: u64 = 339;
 const BSD_GETDIRENTRIES64: u64 = 344;
+const BSD_KQUEUE: u64 = 362;
+const BSD_KEVENT: u64 = 363;
 const BSD_FCNTL_NOCANCEL: u64 = 406;
 const BSD_ULOCK_WAIT: u64 = 515;
 const BSD_ULOCK_WAKE: u64 = 516;
@@ -1267,6 +1271,373 @@ fn sys_wait4(ops: &dyn SyscallHost, pid_raw: u64, status_ptr: u64) -> SyscallOut
     }
 }
 
+/// Darwin `struct kevent` (`xnu/bsd/sys/event.h` `#pragma pack(4)`: 32 bytes).
+const DARWIN_KEVENT_BYTES: usize = 32;
+const EV_RECEIPT: u16 = 0x0040;
+const EV_ERROR: u16 = 0x4000;
+
+#[inline]
+fn encode_darwin_kevent(
+    ident: u64,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: i64,
+    udata: u64,
+) -> [u8; DARWIN_KEVENT_BYTES] {
+    let mut raw = [0u8; DARWIN_KEVENT_BYTES];
+    raw[0..8].copy_from_slice(&ident.to_le_bytes());
+    raw[8..10].copy_from_slice(&filter.to_le_bytes());
+    raw[10..12].copy_from_slice(&flags.to_le_bytes());
+    raw[12..16].copy_from_slice(&fflags.to_le_bytes());
+    raw[16..24].copy_from_slice(&data.to_le_bytes());
+    raw[24..32].copy_from_slice(&udata.to_le_bytes());
+    raw
+}
+
+fn sys_select(
+    ops: &dyn SyscallHost,
+    nfds_raw: u64,
+    read_ptr: u64,
+    write_ptr: u64,
+    except_ptr: u64,
+    tv_ptr: u64,
+) -> SyscallOutcome {
+    let nfds_i32 = nfds_raw as i32;
+    if !(0..=1024).contains(&nfds_i32) {
+        return SyscallOutcome::err(EINVAL);
+    }
+    let nfds = nfds_i32 as usize;
+    let byte_len = nfds.div_ceil(32) * 4;
+
+    let timeout_ns: Option<u64> = if tv_ptr == 0 {
+        None
+    } else {
+        let mut tv = [0u8; 16];
+        if let Err(e) = ops.copy_from_user(&mut tv, tv_ptr) {
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+        let sec = i64::from_le_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
+        let usec = i64::from_le_bytes([
+            tv[8], tv[9], tv[10], tv[11], tv[12], tv[13], tv[14], tv[15],
+        ]);
+        if sec < 0 || !(0..1_000_000).contains(&usec) {
+            return SyscallOutcome::err(EINVAL);
+        }
+        Some(
+            (sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add((usec as u64).saturating_mul(1000)),
+        )
+    };
+
+    let mut r_in = [0u8; 128];
+    let mut w_in = [0u8; 128];
+    let mut e_in = [0u8; 128];
+    if byte_len > 0 {
+        if read_ptr != 0
+            && let Err(e) = ops.copy_from_user(&mut r_in[..byte_len], read_ptr)
+        {
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+        if write_ptr != 0
+            && let Err(e) = ops.copy_from_user(&mut w_in[..byte_len], write_ptr)
+        {
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+        if except_ptr != 0
+            && let Err(e) = ops.copy_from_user(&mut e_in[..byte_len], except_ptr)
+        {
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+    }
+
+    let deadline = timeout_ns.map(|d| ops.monotonic_ns().saturating_add(d));
+    loop {
+        let mut r_out = [0u8; 128];
+        let mut w_out = [0u8; 128];
+        let e_out = [0u8; 128];
+        let mut ready = 0u64;
+
+        for fd in 0..nfds {
+            let b_idx = fd / 8;
+            let bit = 1u8 << (fd % 8);
+            let want_r = read_ptr != 0 && (r_in[b_idx] & bit) != 0;
+            let want_w = write_ptr != 0 && (w_in[b_idx] & bit) != 0;
+            let want_e = except_ptr != 0 && (e_in[b_idx] & bit) != 0;
+            if !want_r && !want_w && !want_e {
+                continue;
+            }
+            let Ok((r, w)) = ops.poll_handle(fd as u32) else {
+                return SyscallOutcome::err(EBADF);
+            };
+            if want_r && r {
+                r_out[b_idx] |= bit;
+                ready += 1;
+            }
+            if want_w && w {
+                w_out[b_idx] |= bit;
+                ready += 1;
+            }
+        }
+
+        if ready > 0 {
+            if byte_len > 0 {
+                if read_ptr != 0
+                    && let Err(e) = ops.copy_to_user(read_ptr, &r_out[..byte_len])
+                {
+                    return SyscallOutcome::err(to_darwin_errno(e));
+                }
+                if write_ptr != 0
+                    && let Err(e) = ops.copy_to_user(write_ptr, &w_out[..byte_len])
+                {
+                    return SyscallOutcome::err(to_darwin_errno(e));
+                }
+                if except_ptr != 0
+                    && let Err(e) = ops.copy_to_user(except_ptr, &e_out[..byte_len])
+                {
+                    return SyscallOutcome::err(to_darwin_errno(e));
+                }
+            }
+            return SyscallOutcome::ok(ready);
+        }
+
+        if let Some(dl) = deadline
+            && ops.monotonic_ns() >= dl
+        {
+            if byte_len > 0 {
+                let zeros = [0u8; 128];
+                if read_ptr != 0
+                    && let Err(e) = ops.copy_to_user(read_ptr, &zeros[..byte_len])
+                {
+                    return SyscallOutcome::err(to_darwin_errno(e));
+                }
+                if write_ptr != 0
+                    && let Err(e) = ops.copy_to_user(write_ptr, &zeros[..byte_len])
+                {
+                    return SyscallOutcome::err(to_darwin_errno(e));
+                }
+                if except_ptr != 0
+                    && let Err(e) = ops.copy_to_user(except_ptr, &zeros[..byte_len])
+                {
+                    return SyscallOutcome::err(to_darwin_errno(e));
+                }
+            }
+            return SyscallOutcome::ok(0);
+        }
+        ops.sleep_ns(2_000_000);
+    }
+}
+
+fn sys_poll(ops: &dyn SyscallHost, ufds_ptr: u64, nfds_raw: u64, timeout_raw: u64) -> SyscallOutcome {
+    const POLLIN: i16 = 0x0001;
+    const POLLOUT: i16 = 0x0004;
+    const POLLNVAL: i16 = 0x0020;
+
+    let nfds = nfds_raw as u32 as usize;
+    if nfds > 64 {
+        return SyscallOutcome::err(EINVAL);
+    }
+    if nfds > 0 && ufds_ptr == 0 {
+        return SyscallOutcome::err(EFAULT);
+    }
+    let mut fds = [(0i32, 0i16, 0i16); 64];
+    for (i, slot) in fds.iter_mut().take(nfds).enumerate() {
+        let mut raw = [0u8; 8];
+        if let Err(e) = ops.copy_from_user(&mut raw, ufds_ptr + (i * 8) as u64) {
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+        *slot = (
+            i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            i16::from_le_bytes([raw[4], raw[5]]),
+            0,
+        );
+    }
+    let tmo_i32 = timeout_raw as i32;
+    let deadline = if tmo_i32 < 0 {
+        None
+    } else {
+        Some(
+            ops.monotonic_ns()
+                .saturating_add((tmo_i32 as u64).saturating_mul(1_000_000)),
+        )
+    };
+
+    loop {
+        let mut ready = 0u64;
+        for slot in fds.iter_mut().take(nfds) {
+            slot.2 = 0;
+            if slot.0 < 0 {
+                continue;
+            }
+            match ops.poll_handle(slot.0 as u32) {
+                Ok((r, w)) => {
+                    if r && (slot.1 & POLLIN) != 0 {
+                        slot.2 |= POLLIN;
+                    }
+                    if w && (slot.1 & POLLOUT) != 0 {
+                        slot.2 |= POLLOUT;
+                    }
+                }
+                Err(_) => slot.2 = POLLNVAL,
+            }
+            if slot.2 != 0 {
+                ready += 1;
+            }
+        }
+        if ready > 0 || deadline.is_some_and(|dl| ops.monotonic_ns() >= dl) {
+            for (i, &(fd, ev, rev)) in fds.iter().take(nfds).enumerate() {
+                let mut raw = [0u8; 8];
+                raw[0..4].copy_from_slice(&fd.to_le_bytes());
+                raw[4..6].copy_from_slice(&ev.to_le_bytes());
+                raw[6..8].copy_from_slice(&rev.to_le_bytes());
+                if let Err(e) = ops.copy_to_user(ufds_ptr + (i * 8) as u64, &raw) {
+                    return SyscallOutcome::err(to_darwin_errno(e));
+                }
+            }
+            return SyscallOutcome::ok(ready);
+        }
+        ops.sleep_ns(2_000_000);
+    }
+}
+
+fn sys_kqueue(ops: &dyn SyscallHost) -> SyscallOutcome {
+    match ops.kqueue_create() {
+        Ok(fd) => SyscallOutcome::ok(u64::from(fd)),
+        Err(e) => SyscallOutcome::err(to_darwin_errno(e)),
+    }
+}
+
+fn sys_kevent(
+    ops: &dyn SyscallHost,
+    kq_raw: u64,
+    changelist_ptr: u64,
+    nchanges_raw: u64,
+    eventlist_ptr: u64,
+    nevents_raw: u64,
+    timeout_ptr: u64,
+) -> SyscallOutcome {
+    let kq = kq_raw as i32;
+    if kq < 0 {
+        return SyscallOutcome::err(EBADF);
+    }
+    let nchanges = nchanges_raw as i32;
+    let nevents = nevents_raw as i32;
+    if nchanges < 0 || nevents < 0 {
+        return SyscallOutcome::err(EINVAL);
+    }
+    if (nchanges > 0 && changelist_ptr == 0) || (nevents > 0 && eventlist_ptr == 0) {
+        return SyscallOutcome::err(EFAULT);
+    }
+
+    let timeout_ns: Option<u64> = if timeout_ptr == 0 {
+        None
+    } else {
+        let mut ts = [0u8; 16];
+        if let Err(e) = ops.copy_from_user(&mut ts, timeout_ptr) {
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+        let sec = i64::from_le_bytes([ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7]]);
+        let nsec = i64::from_le_bytes([
+            ts[8], ts[9], ts[10], ts[11], ts[12], ts[13], ts[14], ts[15],
+        ]);
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return SyscallOutcome::err(EINVAL);
+        }
+        Some(
+            (sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(nsec as u64),
+        )
+    };
+
+    let max_out = (nevents as usize).min(64);
+    let mut out_idx = 0usize;
+
+    for i in 0..(nchanges as usize).min(64) {
+        let mut raw = [0u8; DARWIN_KEVENT_BYTES];
+        let Some(src) = changelist_ptr.checked_add((i * DARWIN_KEVENT_BYTES) as u64) else {
+            return SyscallOutcome::err(EFAULT);
+        };
+        if let Err(e) = ops.copy_from_user(&mut raw, src) {
+            return SyscallOutcome::err(to_darwin_errno(e));
+        }
+        let ident = u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let filter = i16::from_le_bytes([raw[8], raw[9]]);
+        let flags = u16::from_le_bytes([raw[10], raw[11]]);
+        let fflags = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        let udata = u64::from_le_bytes([
+            raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+        ]);
+
+        match ops.kqueue_change(kq as u32, ident, filter, flags, fflags, udata) {
+            Ok(()) => {
+                if (flags & EV_RECEIPT) != 0 && out_idx < max_out {
+                    let rec = encode_darwin_kevent(ident, filter, EV_ERROR, 0, 0, udata);
+                    let Some(dst) = eventlist_ptr.checked_add((out_idx * DARWIN_KEVENT_BYTES) as u64)
+                    else {
+                        return SyscallOutcome::err(EFAULT);
+                    };
+                    if let Err(e) = ops.copy_to_user(dst, &rec) {
+                        return SyscallOutcome::err(to_darwin_errno(e));
+                    }
+                    out_idx += 1;
+                }
+            }
+            Err(err) => {
+                let err_no = to_darwin_errno(err);
+                if out_idx < max_out {
+                    let rec =
+                        encode_darwin_kevent(ident, filter, EV_ERROR, 0, err_no as i64, udata);
+                    let Some(dst) = eventlist_ptr.checked_add((out_idx * DARWIN_KEVENT_BYTES) as u64)
+                    else {
+                        return SyscallOutcome::err(EFAULT);
+                    };
+                    if let Err(e) = ops.copy_to_user(dst, &rec) {
+                        return SyscallOutcome::err(to_darwin_errno(e));
+                    }
+                    out_idx += 1;
+                } else {
+                    return SyscallOutcome::err(err_no);
+                }
+            }
+        }
+    }
+
+    if max_out == 0 || out_idx > 0 {
+        return SyscallOutcome::ok(out_idx as u64);
+    }
+
+    let deadline = timeout_ns.map(|d| ops.monotonic_ns().saturating_add(d));
+    let mut ready = [(0u64, 0i16, 0u64); 64];
+    loop {
+        let got = match ops.kqueue_collect(kq as u32, &mut ready[..max_out]) {
+            Ok(n) => n,
+            Err(e) => return SyscallOutcome::err(to_darwin_errno(e)),
+        };
+        if got > 0 {
+            for (i, &(ident, filter, udata)) in ready[..got].iter().enumerate() {
+                let ev = encode_darwin_kevent(ident, filter, 0, 0, 1, udata);
+                let Some(dst) = eventlist_ptr.checked_add((i * DARWIN_KEVENT_BYTES) as u64) else {
+                    return SyscallOutcome::err(EFAULT);
+                };
+                if let Err(e) = ops.copy_to_user(dst, &ev) {
+                    return SyscallOutcome::err(to_darwin_errno(e));
+                }
+            }
+            return SyscallOutcome::ok(got as u64);
+        }
+        if let Some(dl) = deadline
+            && ops.monotonic_ns() >= dl
+        {
+            return SyscallOutcome::ok(0);
+        }
+        ops.sleep_ns(2_000_000);
+    }
+}
+
 /// Dispatches a Darwin `x86_64` syscall (`RAX = (class << 24) | number`).
 pub fn dispatch(ops: &dyn SyscallHost, raw_nr: u64, args: [u64; 6]) -> SyscallOutcome {
     let class = (raw_nr >> SYSCALL_CLASS_SHIFT) & 0xFF;
@@ -1299,15 +1670,19 @@ pub fn dispatch(ops: &dyn SyscallHost, raw_nr: u64, args: [u64; 6]) -> SyscallOu
         BSD_MPROTECT => sys_mprotect(ops, args[0], args[1], args[2]),
         BSD_DUP2 => sys_dup2(ops, args[0], args[1]),
         BSD_FCNTL | BSD_FCNTL_NOCANCEL => sys_fcntl(ops, args[0], args[1], args[2]),
+        BSD_SELECT => sys_select(ops, args[0], args[1], args[2], args[3], args[4]),
         BSD_PREAD => sys_pread(ops, args[0], args[1], args[2], args[3]),
         BSD_PWRITE => sys_pwrite(ops, args[0], args[1], args[2], args[3]),
         BSD_MMAP => sys_mmap(ops, args[0], args[1], args[2], args[3], args[4], args[5]),
         BSD_LSEEK => sys_lseek(ops, args[0], args[1], args[2]),
         BSD_TRUNCATE => sys_truncate(ops, args[0], args[1]),
         BSD_FTRUNCATE => sys_ftruncate(ops, args[0], args[1]),
+        BSD_POLL => sys_poll(ops, args[0], args[1], args[2]),
         BSD_STAT64 => sys_stat64(ops, args[0], args[1]),
         BSD_FSTAT64 => sys_fstat64(ops, args[0], args[1]),
         BSD_GETDIRENTRIES64 => sys_getdirentries64(ops, args[0], args[1], args[2], args[3]),
+        BSD_KQUEUE => sys_kqueue(ops),
+        BSD_KEVENT => sys_kevent(ops, args[0], args[1], args[2], args[3], args[4], args[5]),
         BSD_ULOCK_WAIT => sys_ulock_wait(ops, args[0], args[1], args[2], args[3]),
         BSD_ULOCK_WAKE => sys_ulock_wake(ops, args[0], args[1]),
         BSD_SOCKET => sys_socket(ops, args[0], args[1], args[2]),

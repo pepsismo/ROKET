@@ -227,6 +227,30 @@ pub trait SyscallHost {
     fn get_handle_flags(&self, handle: u32) -> Result<HandleFlags, HostError>;
     fn set_handle_flags(&self, handle: u32, nonblock: bool, append: bool) -> Result<(), HostError>;
     fn create_pipe(&self) -> Result<(u32, u32), HostError>;
+    fn poll_handle(&self, _handle: u32) -> Result<(bool, bool), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn monotonic_ns(&self) -> u64 {
+        0
+    }
+    fn sleep_ns(&self, _ns: u64) {}
+    fn kqueue_create(&self) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn kqueue_change(
+        &self,
+        _kq: u32,
+        _ident: u64,
+        _filter: i16,
+        _flags: u16,
+        _fflags: u32,
+        _udata: u64,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn kqueue_collect(&self, _kq: u32, _out: &mut [(u64, i16, u64)]) -> Result<usize, HostError> {
+        Err(HostError::NotSupported)
+    }
     fn ulock_wait(
         &self,
         width_bytes: usize,

@@ -218,7 +218,48 @@ __attribute__((used)) static int run_net_opts_tests(void) {
     if (syscall3(61, cpid2, (long)(uintptr_t)&wst2, 0) != cpid2 || ((wst2 >> 8) & 0xFF) != 0) return 46;
 
     syscall2(3, srv, 0);
-    puts_raw("[TEST:linux-net-opts] PASS (listen+accept4+loopback+cross-abi-win32-tcp+getsockname+shutdown)\n");
+
+    /* 5. Fase 4: eventfd2(290) + epoll_create1(291) + epoll_ctl(233, EPOLLET) + epoll_wait(232) + select(23)! */
+    long efd = syscall2(290, 0, 0x80800 /* EFD_CLOEXEC | EFD_NONBLOCK */);
+    if (efd < 3) return 47;
+    uint64_t ev_val = 0;
+    if (syscall3(0, efd, (long)(uintptr_t)&ev_val, 8) != -11 /* -EAGAIN */) return 48;
+
+    long epfd = syscall2(291, 0x80000 /* EPOLL_CLOEXEC */, 0);
+    if (epfd < 3) return 49;
+    uint8_t ep_ev[12] = {0}; /* packed 12-byte epoll_event: u32 events@0, u64 data@4 */
+    uint32_t want_ev = 0x80000001U; /* EPOLLIN | EPOLLET */
+    uint64_t tag_data = 0xCAFEBABE12345678ULL;
+    for (int i = 0; i < 4; i++) ep_ev[i] = (uint8_t)((want_ev >> (i * 8)) & 0xFF);
+    for (int i = 0; i < 8; i++) ep_ev[4 + i] = (uint8_t)((tag_data >> (i * 8)) & 0xFF);
+    if (syscall4(233, epfd, 1 /* EPOLL_CTL_ADD */, efd, (long)(uintptr_t)ep_ev) != 0) return 50;
+
+    uint8_t out_ev[12] = {0};
+    if (syscall4(232, epfd, (long)(uintptr_t)out_ev, 1, 0) != 0) return 51; /* non-blocking -> 0 ready */
+
+    uint64_t add_v = 7;
+    if (syscall3(1, efd, (long)(uintptr_t)&add_v, 8) != 8) return 52;
+    if (syscall4(232, epfd, (long)(uintptr_t)out_ev, 1, 50) != 1) return 53;
+    uint32_t got_mask = (uint32_t)out_ev[0] | ((uint32_t)out_ev[1] << 8) | ((uint32_t)out_ev[2] << 16) | ((uint32_t)out_ev[3] << 24);
+    uint64_t got_data = 0;
+    for (int i = 0; i < 8; i++) got_data |= ((uint64_t)out_ev[4 + i] << (i * 8));
+    if ((got_mask & 1U) == 0 || got_data != tag_data) return 54;
+    /* EPOLLET edge-triggered: second epoll_wait without new write or drain must return 0! */
+    if (syscall4(232, epfd, (long)(uintptr_t)out_ev, 1, 0) != 0) return 55;
+
+    /* select(23) on efd: still readable (count == 7)! */
+    uint64_t rfds[2] = { 0, 0 };
+    rfds[efd / 64] |= (1ULL << (efd % 64));
+    int64_t tv[2] = { 0, 0 };
+    if (syscall6(23, efd + 1, (long)(uintptr_t)rfds, 0, 0, (long)(uintptr_t)tv, 0) != 1) return 56;
+    if ((rfds[efd / 64] & (1ULL << (efd % 64))) == 0) return 57;
+
+    if (syscall3(0, efd, (long)(uintptr_t)&ev_val, 8) != 8 || ev_val != 7) return 58;
+    if (syscall4(233, epfd, 2 /* EPOLL_CTL_DEL */, efd, 0) != 0) return 59;
+    syscall2(3, epfd, 0);
+    syscall2(3, efd, 0);
+
+    puts_raw("[TEST:linux-net-opts] PASS (listen+accept4+loopback+cross-abi-win32-tcp+epoll+eventfd+select+getsockname+shutdown)\n");
     return 0;
 }
 

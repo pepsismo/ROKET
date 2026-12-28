@@ -356,7 +356,51 @@ __attribute__((used)) static void mac_c_main(uint64_t *initial_sp) {
     r = bsd_call4(7, tfk.rax, (uint64_t)(uintptr_t)&tw_st, 0, 0);
     if (r.err || ((tw_st >> 8) & 0xFF) != 0) bsd_exit(69);
 
-    const char msg[] = "[TEST:macos-c] PASS (c-macho64+dylib+file-mmap+pread+pipe-eof+fcntl+ulock+tcp-listen-accept+fork-exec-linux)\n";
+    /* Fase 4: Darwin kqueue(362) + kevent(363: EVFILT_READ=-1 & EVFILT_USER=-10 NOTE_TRIGGER) + select(93)! */
+    darwin_ret_t kq = bsd_call4(362, 0, 0, 0, 0);
+    if (kq.err || kq.rax < 3) bsd_exit(70);
+    darwin_ret_t kpipe = bsd_call4(42, 0, 0, 0, 0);
+    if (kpipe.err) bsd_exit(71);
+
+    struct __attribute__((packed)) darwin_kevent {
+        uint64_t ident;
+        int16_t  filter;
+        uint16_t flags;
+        uint32_t fflags;
+        int64_t  data;
+        uint64_t udata;
+    };
+    struct darwin_kevent chg[2] = {
+        { kpipe.rax, -1 /* EVFILT_READ */, 0x0021 /* EV_ADD | EV_CLEAR */, 0, 0, 0xABCD1111ULL },
+        { 42ULL,    -10 /* EVFILT_USER */, 0x0021 /* EV_ADD | EV_CLEAR */, 0, 0, 0xABCD2222ULL },
+    };
+    int64_t zero_ts[2] = { 0, 0 };
+    struct darwin_kevent ev_out[2];
+    r = bsd_call6(363, kq.rax, (uint64_t)(uintptr_t)chg, 2, (uint64_t)(uintptr_t)ev_out, 2, (uint64_t)(uintptr_t)zero_ts);
+    if (r.err || r.rax != 0) bsd_exit(72);
+
+    /* Write to pipe + fire EVFILT_USER via NOTE_TRIGGER (0x01000000) */
+    bsd_call4(4, kpipe.rdx, (uint64_t)(uintptr_t)"kq!", 3, 0);
+    struct darwin_kevent trig = { 42ULL, -10, 0, 0x01000000U /* NOTE_TRIGGER */, 0, 0xABCD2222ULL };
+    r = bsd_call6(363, kq.rax, (uint64_t)(uintptr_t)&trig, 1, 0, 0, (uint64_t)(uintptr_t)zero_ts);
+    if (r.err) bsd_exit(73);
+
+    r = bsd_call6(363, kq.rax, 0, 0, (uint64_t)(uintptr_t)ev_out, 2, (uint64_t)(uintptr_t)zero_ts);
+    if (r.err || r.rax != 2) bsd_exit(74);
+    if (ev_out[0].udata != 0xABCD1111ULL || ev_out[1].udata != 0xABCD2222ULL) bsd_exit(75);
+
+    /* BSD select(93) on kpipe.rax */
+    uint64_t sel_rfds[2] = { 0, 0 };
+    sel_rfds[kpipe.rax / 64] |= (1ULL << (kpipe.rax % 64));
+    int64_t zero_tv[2] = { 0, 0 };
+    r = bsd_call6(93, kpipe.rax + 1, (uint64_t)(uintptr_t)sel_rfds, 0, 0, (uint64_t)(uintptr_t)zero_tv, 0);
+    if (r.err || r.rax != 1 || (sel_rfds[kpipe.rax / 64] & (1ULL << (kpipe.rax % 64))) == 0) bsd_exit(76);
+
+    bsd_call4(6, kpipe.rax, 0, 0, 0);
+    bsd_call4(6, kpipe.rdx, 0, 0, 0);
+    bsd_call4(6, kq.rax, 0, 0, 0);
+
+    const char msg[] = "[TEST:macos-c] PASS (c-macho64+dylib+kqueue+select+file-mmap+pread+pipe-eof+fcntl+ulock+tcp-listen-accept+fork-exec-linux)\n";
     bsd_call4(4, 1, (uint64_t)(uintptr_t)msg, sizeof(msg) - 1, 0);
     bsd_exit(0);
 }
