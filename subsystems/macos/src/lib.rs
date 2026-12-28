@@ -245,6 +245,9 @@ pub trait SyscallHost {
     fn fork_process(&self) -> Result<u64, HostError>;
     fn exec_path(&self, path: &str, argv: &[&str], envp: &[&str]) -> Result<(), HostError>;
     fn wait_process(&self, pid: u64) -> Result<(u64, i32), HostError>;
+    fn wait_process_ex(&self, pid: u64) -> Result<(u64, i32, u8), HostError> {
+        self.wait_process(pid).map(|(p, code)| (p, code, 0))
+    }
     fn map_anonymous(
         &self,
         hint: Option<u64>,

@@ -78,6 +78,7 @@ const SSN_K32_VIRTUAL_QUERY: u64 = 0x1057;
 const SSN_K32_GET_MODULE_HANDLE_A: u64 = 0x1058;
 const SSN_K32_LOAD_LIBRARY_A: u64 = 0x1059;
 const SSN_K32_GET_PROC_ADDRESS: u64 = 0x105A;
+const SSN_K32_GET_EXIT_CODE_PROCESS: u64 = 0x105B;
 
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
@@ -2553,6 +2554,31 @@ fn k32_set_end_of_file(ops: &dyn SyscallHost, handle: u64) -> u64 {
 
 /// 64-bit return dispatcher: Winsock calls return `SOCKET`/`int` values, every
 /// other service returns an `NTSTATUS` zero-extended.
+fn k32_get_exit_code_process(ops: &dyn SyscallHost, hproc_raw: u64, out_ptr: u64) -> u64 {
+    const STILL_ACTIVE: u32 = 259;
+    if out_ptr == 0 {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Ok(kh) = translate_win_handle(hproc_raw) else {
+        set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let code = match ops.get_process_exit_code(kh) {
+        Ok(Some(c)) => c,
+        Ok(None) => STILL_ACTIVE,
+        Err(_) => {
+            set_teb_last_error(ops, ERROR_INVALID_HANDLE);
+            return 0;
+        }
+    };
+    if ops.copy_to_user(out_ptr, &code.to_le_bytes()).is_err() {
+        set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+}
+
 pub fn dispatch64(
     ops: &dyn SyscallHost,
     ssn: u64,
@@ -2624,6 +2650,7 @@ pub fn dispatch64(
         SSN_K32_VIRTUAL_QUERY => k32_virtual_query(ops, r10, rdx, r8),
         SSN_K32_GET_MODULE_HANDLE_A | SSN_K32_LOAD_LIBRARY_A => k32_get_module_handle_a(ops, r10),
         SSN_K32_GET_PROC_ADDRESS => k32_get_proc_address(ops, r10, rdx),
+        SSN_K32_GET_EXIT_CODE_PROCESS => k32_get_exit_code_process(ops, r10, rdx),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }

@@ -55,4 +55,5 @@ EXPORTS
     TlsFree
     FreeLibrary
     SetUnhandledExceptionFilter
+    GetExitCodeProcess
     ExitProcess

@@ -1,10 +1,13 @@
 use core::mem::{offset_of, size_of};
 
 use crate::errno::{
-    EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ENOENT, ENOSYS, ENOTTY, ERANGE, ESPIPE, ESRCH,
+    EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ENOENT, ENOMEM, ENOSYS, ENOTTY, ERANGE, ESPIPE, ESRCH,
     to_neg_errno,
 };
-use crate::{HandleKind, HostError, MapPerms, OpenFlags, SeekWhence, SocketKind, SyscallHost};
+use crate::{
+    HandleKind, HostError, MapPerms, OpenFlags, SeekWhence, SignalContext, SignalDisposition,
+    SocketKind, SyscallHost,
+};
 
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
@@ -21,6 +24,7 @@ const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_RT_SIGRETURN: u64 = 15;
 const SYS_IOCTL: u64 = 16;
 const SYS_PREAD64: u64 = 17;
 const SYS_PWRITE64: u64 = 18;
@@ -1416,10 +1420,14 @@ fn sys_wait4(ops: &dyn SyscallHost, pid_raw: u64, wstatus_ptr: u64) -> i64 {
     if pid <= 0 {
         return -EINVAL;
     }
-    match ops.wait_process(pid as u64) {
-        Ok((waited_pid, exit_code)) => {
+    match ops.wait_process_ex(pid as u64) {
+        Ok((waited_pid, exit_code, term_sig)) => {
             if wstatus_ptr != 0 {
-                let wstatus: i32 = (exit_code & 0xFF) << 8;
+                let wstatus: i32 = if term_sig != 0 {
+                    i32::from(term_sig & 0x7F)
+                } else {
+                    (exit_code & 0xFF) << 8
+                };
                 if let Err(err) = ops.copy_to_user(wstatus_ptr, &wstatus.to_le_bytes()) {
                     return to_neg_errno(err);
                 }
@@ -2124,12 +2132,27 @@ fn sys_sysinfo(ops: &dyn SyscallHost, info_ptr: u64) -> i64 {
 }
 
 fn sys_sigaltstack(ops: &dyn SyscallHost, ss_ptr: u64, oss_ptr: u64) -> i64 {
+    const SS_ONSTACK: i32 = 1;
+    const SS_DISABLE: i32 = 2;
+    const SS_AUTODISARM: i32 = 1i32 << 31;
+    const MINSIGSTKSZ: u64 = 2048;
+
+    let (cur_sp, cur_flags, cur_size) = ops.get_alt_stack();
     if oss_ptr != 0 {
+        let mut report_flags = cur_flags;
+        if let Some(ctx) = ops.caller_signal_context()
+            && (cur_flags & SS_DISABLE) == 0
+            && cur_sp != 0
+            && ctx.rsp >= cur_sp
+            && ctx.rsp < cur_sp.saturating_add(cur_size)
+        {
+            report_flags |= SS_ONSTACK;
+        }
         let oss = StackT64 {
-            ss_sp: 0,
-            ss_flags: 2, // SS_DISABLE
+            ss_sp: cur_sp,
+            ss_flags: report_flags,
             _pad: 0,
-            ss_size: 0,
+            ss_size: cur_size,
         };
         // SAFETY: `StackT64` is `#[repr(C)]` (24 bytes) with all fields and padding initialized.
         let bytes = unsafe {
@@ -2147,9 +2170,23 @@ fn sys_sigaltstack(ops: &dyn SyscallHost, ss_ptr: u64, oss_ptr: u64) -> i64 {
         if let Err(err) = ops.copy_from_user(&mut raw, ss_ptr) {
             return to_neg_errno(err);
         }
+        let sp = u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
         let flags = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-        if flags != 2 {
-            return -ENOSYS;
+        let size = u64::from_le_bytes([
+            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        ]);
+        if (flags & !(SS_DISABLE | SS_AUTODISARM)) != 0 {
+            return -EINVAL;
+        }
+        if (flags & SS_DISABLE) != 0 {
+            ops.set_alt_stack(0, SS_DISABLE, 0);
+        } else {
+            if size < MINSIGSTKSZ || sp == 0 {
+                return -ENOMEM;
+            }
+            ops.set_alt_stack(sp, flags & SS_AUTODISARM, size);
         }
     }
     0
@@ -2571,23 +2608,262 @@ fn sys_ppoll(ops: &dyn SyscallHost, ufds: u64, nfds: u64, tmo_ptr: u64) -> i64 {
     do_poll(ops, ufds, nfds, tmo_ns)
 }
 
+const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_NODEFER: u64 = 0x4000_0000;
+const SA_RESETHAND: u64 = 0x8000_0000;
+const RT_SIGFRAME_BYTES: usize = 1104;
+const USER_ADDR_MAX: u64 = 0x0000_7FFF_FFFF_FFFF;
+
+/// Linux `x86_64` kernel `struct sigaction` (`arch/x86/include/uapi/asm/signal.h`, 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KernelSigAction64 {
+    sa_handler: u64,
+    sa_flags: u64,
+    sa_restorer: u64,
+    sa_mask: u64,
+}
+
+const _: () = assert!(size_of::<KernelSigAction64>() == 32);
+const _: () = assert!(offset_of!(KernelSigAction64, sa_restorer) == 16);
+const _: () = assert!(offset_of!(KernelSigAction64, sa_mask) == 24);
+
+/// Maps an x86_64 CPU exception vector (`0..32`) to `(posix_signal, si_code)`.
+pub fn fault_vector_to_signal(vector: u8) -> (u8, i32) {
+    match vector {
+        0 => (8, 1),               // #DE -> SIGFPE (FPE_INTDIV)
+        4 | 5 => (11, 1),          // #OF / #BR -> SIGSEGV
+        6 => (4, 1),               // #UD -> SIGILL (ILL_ILLOPC)
+        7 | 16 | 19 => (8, 7),     // #NM / #MF / #XM -> SIGFPE (FPE_FLTINV)
+        17 => (7, 1),              // #AC -> SIGBUS (BUS_ADRALN)
+        11 | 12 | 13 => (11, 128), // #NP / #SS / #GP -> SIGSEGV (SI_KERNEL)
+        14 => (11, 1),             // #PF -> SIGSEGV (SEGV_MAPERR)
+        _ => (11, 1),
+    }
+}
+
+/// Pushes a verified 1104-byte Linux `x86_64` `rt_sigframe` onto the user stack
+/// (or `sigaltstack` if `SA_ONSTACK` is active) and redirects `ctx` to `sa_handler`.
+pub fn deliver_signal_to_context(
+    ops: &dyn SyscallHost,
+    sig: u8,
+    si_code: i32,
+    si_addr: u64,
+    ctx: &mut SignalContext,
+) -> SignalDisposition {
+    if sig == 0 || sig > 64 {
+        return SignalDisposition::Ignored;
+    }
+    if sig == 9 {
+        return SignalDisposition::TerminateDefault(9);
+    }
+    let (handler, flags, restorer, sa_mask) = ops.get_sig_action(sig);
+    if handler == 1 && sig != 19 {
+        return SignalDisposition::Ignored;
+    }
+    if handler == 0 {
+        if matches!(sig, 17 | 18 | 23 | 28) {
+            return SignalDisposition::Ignored;
+        }
+        return SignalDisposition::TerminateDefault(sig);
+    }
+    if handler > USER_ADDR_MAX {
+        return SignalDisposition::TerminateDefault(11);
+    }
+
+    let (ss_sp, ss_flags, ss_size) = ops.get_alt_stack();
+    let on_alt = (ss_flags & 2) == 0
+        && ss_sp != 0
+        && ctx.rsp >= ss_sp
+        && ctx.rsp < ss_sp.saturating_add(ss_size);
+    let base_sp = if (flags & SA_ONSTACK) != 0 && (ss_flags & 2) == 0 && ss_sp != 0 && !on_alt {
+        ss_sp.saturating_add(ss_size)
+    } else {
+        ctx.rsp.saturating_sub(128)
+    };
+
+    let uc_base = base_sp.saturating_sub(RT_SIGFRAME_BYTES as u64) & !0xFu64;
+    let frame_sp = uc_base.saturating_sub(8);
+    if frame_sp < 0x1000 || frame_sp.saturating_add(RT_SIGFRAME_BYTES as u64) > USER_ADDR_MAX {
+        return SignalDisposition::TerminateDefault(11);
+    }
+
+    let old_mask = ops.get_sig_mask();
+    let mut raw = [0u8; RT_SIGFRAME_BYTES];
+
+    raw[0..8].copy_from_slice(&restorer.to_le_bytes());
+
+    let uc = &mut raw[8..976];
+    uc[16..24].copy_from_slice(&ss_sp.to_le_bytes());
+    uc[24..28].copy_from_slice(&ss_flags.to_le_bytes());
+    uc[32..40].copy_from_slice(&ss_size.to_le_bytes());
+
+    let gregs: [u64; 23] = [
+        ctx.r8,
+        ctx.r9,
+        ctx.r10,
+        ctx.r11,
+        ctx.r12,
+        ctx.r13,
+        ctx.r14,
+        ctx.r15,
+        ctx.rdi,
+        ctx.rsi,
+        ctx.rbp,
+        ctx.rbx,
+        ctx.rdx,
+        ctx.rax,
+        ctx.rcx,
+        ctx.rsp,
+        ctx.rip,
+        ctx.rflags,
+        0x002B_0000_0000_0023,
+        ctx.err,
+        ctx.trapno,
+        old_mask,
+        ctx.cr2,
+    ];
+    for (idx, &val) in gregs.iter().enumerate() {
+        let off = 40 + idx * 8;
+        uc[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+    uc[296..304].copy_from_slice(&old_mask.to_le_bytes());
+
+    let si = &mut raw[976..1104];
+    si[0..4].copy_from_slice(&(i32::from(sig)).to_le_bytes());
+    si[8..12].copy_from_slice(&si_code.to_le_bytes());
+    si[16..24].copy_from_slice(&si_addr.to_le_bytes());
+
+    if ops.copy_to_user(frame_sp, &raw).is_err() {
+        return SignalDisposition::TerminateDefault(11);
+    }
+
+    if (flags & SA_RESETHAND) != 0 {
+        ops.set_sig_action(sig, (0, 0, 0, 0));
+    }
+    let unblockable = (1u64 << 8) | (1u64 << 18);
+    let mut new_mask = old_mask | sa_mask;
+    if (flags & SA_NODEFER) == 0 {
+        new_mask |= 1u64 << (sig - 1);
+    }
+    ops.set_sig_mask(new_mask & !unblockable);
+
+    ctx.rip = handler;
+    ctx.rsp = frame_sp;
+    ctx.rdi = u64::from(sig);
+    ctx.rsi = frame_sp + 976;
+    ctx.rdx = frame_sp + 8;
+    ctx.rax = 0;
+    SignalDisposition::DeliveredToUser
+}
+
 fn sys_rt_sigaction(
     ops: &dyn SyscallHost,
     sig: u64,
-    _act_ptr: u64,
+    act_ptr: u64,
     oact_ptr: u64,
     sigsetsize: u64,
 ) -> i64 {
-    // SIGKILL = 9, SIGSTOP = 19
     if sigsetsize != 8 || sig == 0 || sig > 64 || sig == 9 || sig == 19 {
         return -EINVAL;
     }
+    let sig_u8 = sig as u8;
     if oact_ptr != 0 {
-        if let Err(e) = ops.copy_to_user(oact_ptr, &[0u8; 32]) {
+        let (h, fl, rest, mask) = ops.get_sig_action(sig_u8);
+        let prev = KernelSigAction64 {
+            sa_handler: h,
+            sa_flags: fl,
+            sa_restorer: rest,
+            sa_mask: mask,
+        };
+        // SAFETY: `KernelSigAction64` is `#[repr(C)]` POD of 32 initialized bytes.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&prev as *const KernelSigAction64).cast::<u8>(),
+                size_of::<KernelSigAction64>(),
+            )
+        };
+        if let Err(e) = ops.copy_to_user(oact_ptr, bytes) {
             return to_neg_errno(e);
         }
     }
+    if act_ptr != 0 {
+        let mut raw = [0u8; 32];
+        if let Err(e) = ops.copy_from_user(&mut raw, act_ptr) {
+            return to_neg_errno(e);
+        }
+        let h = u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let fl = u64::from_le_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]);
+        let rest = u64::from_le_bytes([
+            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        ]);
+        let mask = u64::from_le_bytes([
+            raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+        ]);
+        ops.set_sig_action(sig_u8, (h, fl, rest, mask));
+    }
     0
+}
+
+fn sys_rt_sigreturn(ops: &dyn SyscallHost) -> i64 {
+    let Some(caller) = ops.caller_signal_context() else {
+        return -EFAULT;
+    };
+    let mut uc = [0u8; 304];
+    if let Err(e) = ops.copy_from_user(&mut uc, caller.rsp) {
+        return to_neg_errno(e);
+    }
+    let read_reg = |idx: usize| -> u64 {
+        let o = 40 + idx * 8;
+        u64::from_le_bytes([
+            uc[o], uc[o + 1], uc[o + 2], uc[o + 3], uc[o + 4], uc[o + 5], uc[o + 6], uc[o + 7],
+        ])
+    };
+    let restored_mask = u64::from_le_bytes([
+        uc[296], uc[297], uc[298], uc[299], uc[300], uc[301], uc[302], uc[303],
+    ]);
+    let unblockable = (1u64 << 8) | (1u64 << 18);
+    ops.set_sig_mask(restored_mask & !unblockable);
+
+    let restored_rip = read_reg(16);
+    let restored_rsp = read_reg(15);
+    if restored_rip > USER_ADDR_MAX || restored_rsp > USER_ADDR_MAX || restored_rsp < 0x1000 {
+        return -EFAULT;
+    }
+    let saved_efl = read_reg(17);
+    let safe_rflags = (saved_efl & 0x0CD5) | (caller.rflags & !0x0CD5) | 0x0200;
+
+    let restored = SignalContext {
+        r8: read_reg(0),
+        r9: read_reg(1),
+        r10: read_reg(2),
+        r11: read_reg(3),
+        r12: read_reg(4),
+        r13: read_reg(5),
+        r14: read_reg(6),
+        r15: read_reg(7),
+        rdi: read_reg(8),
+        rsi: read_reg(9),
+        rbp: read_reg(10),
+        rbx: read_reg(11),
+        rdx: read_reg(12),
+        rax: read_reg(13),
+        rcx: read_reg(14),
+        rsp: restored_rsp,
+        rip: restored_rip,
+        rflags: safe_rflags,
+        err: read_reg(19),
+        trapno: read_reg(20),
+        cr2: read_reg(22),
+    };
+    match ops.sigreturn_restore(&restored) {
+        Ok(()) => restored.rax as i64,
+        Err(e) => to_neg_errno(e),
+    }
 }
 
 fn sys_rt_sigprocmask(
@@ -2632,9 +2908,6 @@ fn sys_kill(ops: &dyn SyscallHost, pid_raw: u64, sig_raw: u64) -> i64 {
     }
     let target_pid = pid_i64 as u64;
     let sig = sig_raw as u32;
-    if target_pid == ops.current_pid() && (sig == 9 || sig == 15) {
-        ops.exit_process(128 + sig as i32);
-    }
     match ops.kill_process(target_pid, sig) {
         Ok(()) => 0,
         Err(HostError::NotFound) => -ESRCH,
@@ -2736,6 +3009,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_BRK => ops.brk(args[0]) as i64,
         SYS_RT_SIGACTION => sys_rt_sigaction(ops, args[0], args[1], args[2], args[3]),
         SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(ops, args[0], args[1], args[2], args[3]),
+        SYS_RT_SIGRETURN => sys_rt_sigreturn(ops),
         SYS_IOCTL => sys_ioctl(ops, args[0], args[1], args[2]),
         SYS_PREAD64 => sys_pread64(ops, args[0], args[1], args[2], args[3]),
         SYS_PWRITE64 => sys_pwrite64(ops, args[0], args[1], args[2], args[3]),

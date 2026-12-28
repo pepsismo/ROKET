@@ -147,6 +147,9 @@ pub trait SyscallHost {
         param: u64,
     ) -> Result<(u64, u32), HostError>;
     fn wait_handle(&self, handle: u32, timeout_ns: Option<u64>) -> Result<(), HostError>;
+    fn get_process_exit_code(&self, _handle: u32) -> Result<Option<u32>, HostError> {
+        Err(HostError::NotSupported)
+    }
     fn create_section(
         &self,
         file_handle: Option<u32>,

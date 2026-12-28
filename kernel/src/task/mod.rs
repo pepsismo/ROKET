@@ -56,10 +56,17 @@ pub struct Process {
     pub cwd: SpinLock<String>,
     pub exe_path: SpinLock<String>,
     pub sig_mask: AtomicU64,
+    pub sig_pending: AtomicU64,
+    /// Opaque `(handler, flags, restorer, mask)` slots indexed by `1..=64`.
+    pub sig_actions: SpinLock<[(u64, u64, u64, u64); 65]>,
+    /// Opaque `(ss_sp, ss_flags, ss_size)` alternate signal stack (`2` = `SS_DISABLE`).
+    pub alt_stack: SpinLock<(u64, i32, u64)>,
     pub brk_start: AtomicU64,
     pub brk_current: AtomicU64,
     pub live_threads: AtomicUsize,
     pub exit_code: AtomicI64,
+    /// `0` on normal exit, or `1..=64` when terminated by an unhandled fault/signal.
+    pub term_signal: AtomicU8,
     pub exited: AtomicBool,
     pub reaped: AtomicBool,
 }
@@ -97,10 +104,14 @@ impl Process {
             cwd: SpinLock::new(String::from("/")),
             exe_path: SpinLock::new(String::new()),
             sig_mask: AtomicU64::new(0),
+            sig_pending: AtomicU64::new(0),
+            sig_actions: SpinLock::new([(0, 0, 0, 0); 65]),
+            alt_stack: SpinLock::new((0, 2, 0)),
             brk_start: AtomicU64::new(0),
             brk_current: AtomicU64::new(0),
             live_threads: AtomicUsize::new(1),
             exit_code: AtomicI64::new(0),
+            term_signal: AtomicU8::new(0),
             exited: AtomicBool::new(false),
             reaped: AtomicBool::new(false),
         }
@@ -122,10 +133,14 @@ impl Process {
             cwd: SpinLock::new(String::from("/")),
             exe_path: SpinLock::new(String::new()),
             sig_mask: AtomicU64::new(0),
+            sig_pending: AtomicU64::new(0),
+            sig_actions: SpinLock::new([(0, 0, 0, 0); 65]),
+            alt_stack: SpinLock::new((0, 2, 0)),
             brk_start: AtomicU64::new(brk_start),
             brk_current: AtomicU64::new(brk_start),
             live_threads: AtomicUsize::new(1),
             exit_code: AtomicI64::new(0),
+            term_signal: AtomicU8::new(0),
             exited: AtomicBool::new(false),
             reaped: AtomicBool::new(false),
         }
@@ -590,6 +605,13 @@ pub fn find_process(pid: ProcessId) -> Option<Arc<Process>> {
         .cloned()
 }
 
+/// Looks up any `Arc<Process>` by `pid` (including exited/reaped processes for
+/// `GetExitCodeProcess`).
+pub fn find_process_any(pid: ProcessId) -> Option<Arc<Process>> {
+    let sched = SCHEDULER.lock_irqsave();
+    sched.processes.iter().find(|p| p.pid == pid).cloned()
+}
+
 /// Extended fork parameters supporting custom child stack, TLS base, and
 /// `clear_child_tid` (`clone(2)` without `CLONE_THREAD`).
 pub struct ForkOptions {
@@ -690,6 +712,8 @@ where
     let child_cwd = parent_proc.cwd.lock_irqsave().clone();
     let child_exe = parent_proc.exe_path.lock_irqsave().clone();
     let child_sig_mask = parent_proc.sig_mask.load(Ordering::Acquire);
+    let child_sig_actions = *parent_proc.sig_actions.lock_irqsave();
+    let child_alt_stack = *parent_proc.alt_stack.lock_irqsave();
     let child_proc = Arc::new(Process {
         pid,
         personality: AtomicU8::new(personality.0),
@@ -699,10 +723,14 @@ where
         cwd: SpinLock::new(child_cwd),
         exe_path: SpinLock::new(child_exe),
         sig_mask: AtomicU64::new(child_sig_mask),
+        sig_pending: AtomicU64::new(0),
+        sig_actions: SpinLock::new(child_sig_actions),
+        alt_stack: SpinLock::new(child_alt_stack),
         brk_start: AtomicU64::new(brk_start),
         brk_current: AtomicU64::new(brk_current),
         live_threads: AtomicUsize::new(1),
         exit_code: AtomicI64::new(0),
+        term_signal: AtomicU8::new(0),
         exited: AtomicBool::new(false),
         reaped: AtomicBool::new(false),
     });
@@ -801,6 +829,17 @@ pub fn exec_replace_current(
         *t.process.address_space.lock_irqsave() = new_space;
         t.process.brk_start.store(brk_start, Ordering::Release);
         t.process.brk_current.store(brk_start, Ordering::Release);
+        t.process.sig_pending.store(0, Ordering::Release);
+        *t.process.alt_stack.lock_irqsave() = (0, 2, 0);
+        {
+            let mut acts = t.process.sig_actions.lock_irqsave();
+            for slot in acts.iter_mut() {
+                // Reset custom user-space handlers (> 1) on exec while preserving SIG_IGN (1).
+                if slot.0 > 1 {
+                    *slot = (0, 0, 0, 0);
+                }
+            }
+        }
         t.clear_child_tid = 0;
         t.arch.user_fs_base = 0;
         t.arch.user_gs_base = user_gs_base;
@@ -906,8 +945,8 @@ pub fn thread_exists_in_process(pid: ProcessId, tid: ThreadId) -> bool {
 }
 
 /// Reaps an exited process, reclaiming its user PML4, leaf frames, handle table,
-/// and thread kernel stacks. Returns `Some((exit_code, freed_frames))` once.
-pub fn reap_process(pid: ProcessId) -> Option<(i64, usize)> {
+/// and thread kernel stacks. Returns `Some((exit_code, term_signal, freed_frames))` once.
+pub fn reap_process_ex(pid: ProcessId) -> Option<(i64, u8, usize)> {
     let (proc_arc, pml4_to_free) = {
         let mut sched = SCHEDULER.lock_irqsave();
         let proc_arc = Arc::clone(sched.processes.iter().find(|p| p.pid == pid)?);
@@ -923,7 +962,11 @@ pub fn reap_process(pid: ProcessId) -> Option<(i64, usize)> {
             return None;
         }
         if proc_arc.reaped.swap(true, Ordering::AcqRel) {
-            return Some((proc_arc.exit_code.load(Ordering::Acquire), 0));
+            return Some((
+                proc_arc.exit_code.load(Ordering::Acquire),
+                proc_arc.term_signal.load(Ordering::Acquire),
+                0,
+            ));
         }
         // Release exited threads' kernel stacks belonging to this process.
         for t in sched.threads.iter_mut() {
@@ -948,7 +991,16 @@ pub fn reap_process(pid: ProcessId) -> Option<(i64, usize)> {
         Some(pml4) => paging::destroy_user_pml4(pml4).unwrap_or(0),
         None => 0,
     };
-    Some((proc_arc.exit_code.load(Ordering::Acquire), freed))
+    Some((
+        proc_arc.exit_code.load(Ordering::Acquire),
+        proc_arc.term_signal.load(Ordering::Acquire),
+        freed,
+    ))
+}
+
+/// Reaps an exited process, returning `Some((exit_code, freed_frames))` once.
+pub fn reap_process(pid: ProcessId) -> Option<(i64, usize)> {
+    reap_process_ex(pid).map(|(code, _sig, freed)| (code, freed))
 }
 
 /// Checks if `pid` has exited, returning `Some(exit_code)` once terminated.
@@ -1106,6 +1158,15 @@ pub fn park_or_yield_step(spins: &mut u32) {
 /// drops its open handles immediately (delivering pipe EOF / `BrokenPipe` to peers),
 /// and terminates the calling thread.
 pub fn exit_current_process(status: i32) -> ! {
+    exit_current_process_inner(0, status)
+}
+
+/// Terminates the current process due to an unhandled fault or fatal signal `sig` (`1..=64`).
+pub fn exit_current_process_signaled(sig: u8, status: i32) -> ! {
+    exit_current_process_inner(sig, status)
+}
+
+fn exit_current_process_inner(term_sig: u8, status: i32) -> ! {
     let proc_opt = {
         let mut sched = SCHEDULER.lock_irqsave();
         if sched.initialized {
@@ -1115,6 +1176,7 @@ pub fn exit_current_process(status: i32) -> ! {
             proc_arc
                 .exit_code
                 .store(i64::from(status), Ordering::Release);
+            proc_arc.term_signal.store(term_sig, Ordering::Release);
             proc_arc.live_threads.store(0, Ordering::Release);
             proc_arc.exited.store(true, Ordering::Release);
             sched.threads[cur_idx].exit_code = status;
@@ -1279,13 +1341,23 @@ pub fn has_unreaped_process(pid: ProcessId) -> bool {
         .any(|p| p.pid == pid && !p.reaped.load(Ordering::Acquire))
 }
 
-/// Waits for `pid` to exit and reaps it, optionally bounded by `timeout_ns`.
-pub fn wait_for_process_exit(
+static FOREGROUND_PID: AtomicU64 = AtomicU64::new(0);
+
+pub fn foreground_pid() -> u64 {
+    FOREGROUND_PID.load(Ordering::Acquire)
+}
+
+pub fn swap_foreground_pid(pid: u64) -> u64 {
+    FOREGROUND_PID.swap(pid, Ordering::AcqRel)
+}
+
+/// Waits for `pid` to exit and reaps it, returning `(exit_code, term_signal)`.
+pub fn wait_for_process_exit_ex(
     pid: ProcessId,
     timeout_ns: Option<u64>,
-) -> Result<i64, KernelError> {
-    if let Some((code, _)) = reap_process(pid) {
-        return Ok(code);
+) -> Result<(i64, u8), KernelError> {
+    if let Some((code, sig, _)) = reap_process_ex(pid) {
+        return Ok((code, sig));
     }
     if !has_unreaped_process(pid) {
         return Err(KernelError::NotFound);
@@ -1293,26 +1365,43 @@ pub fn wait_for_process_exit(
     if timeout_ns == Some(0) {
         return Err(KernelError::TimedOut);
     }
+    let prev_fg = if timeout_ns.is_none() {
+        Some(swap_foreground_pid(pid.0))
+    } else {
+        None
+    };
     let start = crate::arch::x86_64::idt::timer_ticks();
     let deadline = timeout_ns.map(|ns| start.saturating_add(ns.div_ceil(10_000_000).max(1)));
     let mut spins = 0u32;
-    loop {
-        if let Some((code, _)) = reap_process(pid) {
-            return Ok(code);
+    let res = loop {
+        if let Some((code, sig, _)) = reap_process_ex(pid) {
+            break Ok((code, sig));
         }
         if !has_unreaped_process(pid) {
-            return Err(KernelError::NotFound);
+            break Err(KernelError::NotFound);
         }
         if let Some(dl) = deadline
             && crate::arch::x86_64::idt::timer_ticks() >= dl
         {
-            if let Some((code, _)) = reap_process(pid) {
-                return Ok(code);
+            if let Some((code, sig, _)) = reap_process_ex(pid) {
+                break Ok((code, sig));
             }
-            return Err(KernelError::TimedOut);
+            break Err(KernelError::TimedOut);
         }
         park_or_yield_step(&mut spins);
+    };
+    if let Some(prev) = prev_fg {
+        let _ = swap_foreground_pid(prev);
     }
+    res
+}
+
+/// Waits for `pid` to exit and reaps it, optionally bounded by `timeout_ns`.
+pub fn wait_for_process_exit(
+    pid: ProcessId,
+    timeout_ns: Option<u64>,
+) -> Result<i64, KernelError> {
+    wait_for_process_exit_ex(pid, timeout_ns).map(|(code, _sig)| code)
 }
 
 fn poll_thread_state(tid: ThreadId) -> Option<Option<i32>> {
@@ -1361,7 +1450,13 @@ pub fn wait_for_thread_exit(
 }
 
 /// Marks a target process as exited (used by `kill(SIGKILL/SIGTERM)`).
+#[allow(dead_code)]
 pub fn kill_process(pid: ProcessId, status: i32) -> Result<(), KernelError> {
+    kill_process_signaled(pid, 0, status)
+}
+
+/// Marks a target process as exited with `term_sig` and `status`.
+pub fn kill_process_signaled(pid: ProcessId, term_sig: u8, status: i32) -> Result<(), KernelError> {
     if pid.0 == 0 {
         return Err(KernelError::PermissionDenied);
     }
@@ -1378,6 +1473,8 @@ pub fn kill_process(pid: ProcessId, status: i32) -> Result<(), KernelError> {
         proc_arc
             .exit_code
             .store(i64::from(status), Ordering::Release);
+        proc_arc.term_signal.store(term_sig, Ordering::Release);
+        proc_arc.live_threads.store(0, Ordering::Release);
         proc_arc.exited.store(true, Ordering::Release);
         for t in sched.threads.iter_mut() {
             if t.pid == pid && t.state != ThreadState::Running {
@@ -1391,4 +1488,50 @@ pub fn kill_process(pid: ProcessId, status: i32) -> Result<(), KernelError> {
     };
     *proc_arc.objects.lock_irqsave() = ObjectTable::new(0);
     Ok(())
+}
+
+/// Delivers or queues a signal `sig` (`1..=64`) to `pid`:
+/// - Uncatchable signal `9` terminates `pid` immediately.
+/// - `handler == 1` (`SIG_IGN`) is ignored.
+/// - `handler > 1` sets `sig_pending` bit `sig - 1` for Ring 3 handler delivery.
+/// - `handler == 0` (`SIG_DFL`) either terminates `pid` (if `default_terminates`) or ignores it.
+pub fn queue_or_terminate_signal(
+    pid: ProcessId,
+    sig: u8,
+    default_terminates: bool,
+    default_status: i32,
+) -> Result<(), KernelError> {
+    if pid.0 == 0 || sig == 0 || sig > 64 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if sig == 9 {
+        let cur = current_process().map_or(0, |p| p.pid.0);
+        if cur == pid.0 {
+            exit_current_process_signaled(9, default_status);
+        }
+        return kill_process_signaled(pid, 9, default_status);
+    }
+
+    let proc_arc = find_process(pid).ok_or(KernelError::NotFound)?;
+    if proc_arc.exited.load(Ordering::Acquire) {
+        return Err(KernelError::NotFound);
+    }
+    let handler = proc_arc.sig_actions.lock_irqsave()[usize::from(sig)].0;
+    if handler == 1 && sig != 19 {
+        return Ok(());
+    }
+    if handler > 1 {
+        proc_arc
+            .sig_pending
+            .fetch_or(1u64 << (sig - 1), Ordering::AcqRel);
+        return Ok(());
+    }
+    if !default_terminates {
+        return Ok(());
+    }
+    let cur = current_process().map_or(0, |p| p.pid.0);
+    if cur == pid.0 {
+        exit_current_process_signaled(sig, default_status);
+    }
+    kill_process_signaled(pid, sig, default_status)
 }

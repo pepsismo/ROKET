@@ -117,6 +117,44 @@ static long roket_clone_thread(
     return ret;
 }
 
+static volatile int g_sigusr1_seen = 0;
+static volatile int g_sigsegv_recovered = 0;
+
+__attribute__((naked)) static void roket_sigrestorer(void) {
+    __asm__ volatile (
+        "movl $15, %eax\n\t"
+        "syscall\n\t"
+        "ud2\n\t"
+    );
+}
+
+static void sigusr1_handler(int sig, void *si_raw, void *uc_raw) {
+    (void)si_raw;
+    (void)uc_raw;
+    if (sig == 10) {
+        g_sigusr1_seen = 10;
+    }
+}
+
+static void sigsegv_recover_handler(int sig, void *si_raw, void *uc_raw) {
+    uint8_t *si = (uint8_t *)si_raw;
+    uint8_t *uc = (uint8_t *)uc_raw;
+    uint64_t fault_addr = *(uint64_t *)(si + 16);
+    if (sig == 11 && fault_addr == 0xDEAD0000ULL) {
+        /* Advance saved REG_RIP (index 16 in uc_mcontext @ uc + 40) past 6-byte `movl $1, (%rax)` */
+        uint64_t *rip_slot = (uint64_t *)(uc + 40 + 16 * 8);
+        *rip_slot += 6;
+        g_sigsegv_recovered = 1;
+    }
+}
+
+struct roket_k_sigaction {
+    uint64_t sa_handler;
+    uint64_t sa_flags;
+    uint64_t sa_restorer;
+    uint64_t sa_mask;
+};
+
 struct linux_thread_arg {
     uint64_t self_tls_ptr;
     uint64_t expected_tls_magic;
@@ -655,10 +693,54 @@ static int run_c_tests(void) {
     if (syscall3(11, (long)(uintptr_t)rm3, 8192, 0) != 0) return 131;
     if ((intptr_t)blk > 0) syscall3(11, (long)(uintptr_t)blk, 4096, 0);
 
+    /* 3i. Fase 1: rt_sigaction(13) + kill(62, SIGUSR1=10) + synchronous #PF SIGSEGV(11) ucontext recovery + rt_sigreturn(15) + child Ring 3 fault isolation! */
+    struct roket_k_sigaction sa_usr1 = {
+        (uint64_t)(uintptr_t)sigusr1_handler,
+        0x04000004ULL, /* SA_RESTORER | SA_SIGINFO */
+        (uint64_t)(uintptr_t)roket_sigrestorer,
+        0
+    };
+    if (syscall6(13, 10 /* SIGUSR1 */, (long)(uintptr_t)&sa_usr1, 0, 8, 0, 0) != 0) return 132;
+    g_sigusr1_seen = 0;
+    if (syscall3(62, my_pid, 10, 0) != 0 || g_sigusr1_seen != 10) return 133;
+
+    /* Install SIGSEGV(11) SA_SIGINFO handler, fault on unmapped 0xDEAD0000, advance RIP by 6 bytes in ucontext, and resume via rt_sigreturn(15)! */
+    struct roket_k_sigaction sa_segv = {
+        (uint64_t)(uintptr_t)sigsegv_recover_handler,
+        0x04000004ULL,
+        (uint64_t)(uintptr_t)roket_sigrestorer,
+        0
+    };
+    if (syscall6(13, 11 /* SIGSEGV */, (long)(uintptr_t)&sa_segv, 0, 8, 0, 0) != 0) return 134;
+    g_sigsegv_recovered = 0;
+    uint64_t bad_ptr = 0xDEAD0000ULL;
+    uint64_t rcx_guard = 0x1122334455667788ULL;
+    __asm__ volatile (
+        ".byte 0xc7, 0x00, 0x01, 0x00, 0x00, 0x00\n\t" /* movl $1, (%rax) -- 6 bytes */
+        : "+c"(rcx_guard)
+        : "a"(bad_ptr)
+        : "memory"
+    );
+    if (g_sigsegv_recovered != 1 || rcx_guard != 0x1122334455667788ULL) return 135;
+
+    /* Reset SIGSEGV to SIG_DFL(0), fork a child that crashes in Ring 3, and verify kernel isolates it & wait4 reports WTERMSIG == 11! */
+    struct roket_k_sigaction sa_dfl = { 0, 0, 0, 0 };
+    if (syscall6(13, 11, (long)(uintptr_t)&sa_dfl, 0, 8, 0, 0) != 0) return 136;
+    long crash_pid = syscall3(57, 0, 0, 0);
+    if (crash_pid < 0) return 137;
+    if (crash_pid == 0) {
+        volatile uint32_t *unmapped = (volatile uint32_t *)(uintptr_t)0x12340000ULL;
+        *unmapped = 0xBAD0DEADU;
+        syscall3(231, 99, 0, 0);
+    }
+    int crash_wst = 0;
+    if (syscall3(61, crash_pid, (long)(uintptr_t)&crash_wst, 0) != crash_pid) return 138;
+    if ((crash_wst & 0x7F) != 11) return 139; /* WTERMSIG == SIGSEGV(11) */
+
     /* 4. Emit PASS marker using sys_writev (syscall 20) */
     const char *p0 = "[TEST:linux-c] ";
     const char *p1 = "PASS";
-    const char *p2 = " (gcc+sse2+pf-stack96k+clone-threads+file-mmap+mremap+pread64+pipe-eof+fork-exec-win)\n";
+    const char *p2 = " (gcc+sse2+pf-stack96k+signals+fault-isolation+clone-threads+file-mmap+mremap+fork-exec-win)\n";
     struct iovec iov[3] = {
         { p0, c_strlen(p0) },
         { p1, c_strlen(p1) },

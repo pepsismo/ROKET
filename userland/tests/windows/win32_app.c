@@ -111,6 +111,7 @@ __declspec(dllimport) BOOL CreateProcessA(
     PROCESS_INFORMATION *lpProcessInformation
 );
 __declspec(dllimport) DWORD WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds);
+__declspec(dllimport) BOOL GetExitCodeProcess(HANDLE hProcess, DWORD *lpExitCode);
 __declspec(dllimport) HANDLE CreateThread(
     void *lpThreadAttributes,
     size_t dwStackSize,
@@ -206,12 +207,29 @@ static int cmdline_has_pipe_tag(LPCWSTR w) {
     return 0;
 }
 
+static int cmdline_has_crash_av(LPCWSTR w) {
+    if (!w) return 0;
+    for (size_t i = 0; w[i] != 0; i++) {
+        if (w[i] == '-' && w[i + 1] == '-' && w[i + 2] == 'c' && w[i + 3] == 'r'
+            && w[i + 4] == 'a' && w[i + 5] == 's' && w[i + 6] == 'h') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 __attribute__((used)) static void win32_main(void) {
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     if (hOut == NULL || hOut == INVALID_HANDLE_VALUE) ExitProcess(1);
 
     LPCWSTR cmd = GetCommandLineW();
     if (cmd == NULL || cmd[0] == 0) ExitProcess(2);
+
+    if (cmdline_has_crash_av(cmd)) {
+        volatile DWORD *bad = (volatile DWORD *)(uintptr_t)0x23450000ULL;
+        *bad = 0xDEADC0DEU;
+        ExitProcess(0);
+    }
 
     /* Pipeline stage 2 mode: `echo hello-from-linux | win32_app --pipe-tag | mac_app --pipe-verify` */
     if (cmdline_has_pipe_tag(cmd)) {
@@ -505,7 +523,22 @@ __attribute__((used)) static void win32_main(void) {
     CloseHandle(hAnon1);
     CloseHandle(hAnon2);
 
-    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+System32/roket_ext.dll PF-Stack+CreateThread+FileMapping+Pipe+Event+CreateProcess-ELF)\n";
+    /* Fase 1: Ring 3 PE32+ fault isolation + GetExitCodeProcess == STATUS_ACCESS_VIOLATION (0xC0000005)! */
+    PROCESS_INFORMATION av_pi = { NULL, NULL, 0, 0 };
+    uint8_t av_si[104] = {0};
+    char av_cmd[] = "C:\\Windows\\System32\\win32_app.exe --crash-av";
+    if (!CreateProcessA(NULL, av_cmd, NULL, NULL, 0, 0, NULL, NULL, av_si, &av_pi) || av_pi.hProcess == NULL) {
+        ExitProcess(93);
+    }
+    if (WaitForSingleObject(av_pi.hProcess, 5000) != 0) ExitProcess(94);
+    DWORD av_code = 0;
+    if (!GetExitCodeProcess(av_pi.hProcess, &av_code) || av_code != 0xC0000005U) {
+        ExitProcess(95);
+    }
+    CloseHandle(av_pi.hProcess);
+    CloseHandle(av_pi.hThread);
+
+    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+roket_ext.dll FaultIsolation+PF-Stack+CreateThread+FileMapping+Pipe+Event)\n";
     DWORD len = c_strlen(msg);
     DWORD written = 0;
     if (!WriteFile(hOut, msg, len, &written, NULL) || written != len) {

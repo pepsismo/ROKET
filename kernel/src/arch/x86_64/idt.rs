@@ -10,6 +10,7 @@ use crate::arch::x86_64::gdt::{
 use crate::arch::x86_64::halt_loop;
 use crate::drivers::serial;
 use crate::qemu;
+use crate::sync::spinlock::SpinLock;
 
 const IDT_ENTRIES: usize = 256;
 const EXCEPTION_COUNT: usize = 32;
@@ -116,6 +117,39 @@ pub struct SavedRegisters {
     pub rcx: u64,
     pub rbx: u64,
     pub rax: u64,
+}
+
+/// Neutral Ring 3 CPU exception descriptor passed to personality fault hooks.
+#[derive(Debug, Clone, Copy)]
+pub struct UserFaultInfo {
+    pub vector: u8,
+    pub error_code: u64,
+    pub fault_addr: u64,
+}
+
+pub type UserFaultHook = fn(UserFaultInfo, &mut InterruptFrame, &mut SavedRegisters);
+pub type UserIrqReturnHook = fn(&mut InterruptFrame, &mut SavedRegisters);
+
+const MAX_PERSONALITY_HOOKS: usize = 16;
+static USER_FAULT_HOOKS: SpinLock<[Option<UserFaultHook>; MAX_PERSONALITY_HOOKS]> =
+    SpinLock::new([None; MAX_PERSONALITY_HOOKS]);
+static USER_IRQ_RETURN_HOOKS: SpinLock<[Option<UserIrqReturnHook>; MAX_PERSONALITY_HOOKS]> =
+    SpinLock::new([None; MAX_PERSONALITY_HOOKS]);
+
+/// Registers a Ring 3 CPU fault handler for `personality_id`.
+pub fn register_user_fault_hook(personality_id: u8, hook: UserFaultHook) {
+    let idx = usize::from(personality_id);
+    if idx > 0 && idx < MAX_PERSONALITY_HOOKS {
+        USER_FAULT_HOOKS.lock_irqsave()[idx] = Some(hook);
+    }
+}
+
+/// Registers a pre-`iretq` Ring 3 IRQ return hook (used for async signal delivery).
+pub fn register_user_irq_return_hook(personality_id: u8, hook: UserIrqReturnHook) {
+    let idx = usize::from(personality_id);
+    if idx > 0 && idx < MAX_PERSONALITY_HOOKS {
+        USER_IRQ_RETURN_HOOKS.lock_irqsave()[idx] = Some(hook);
+    }
 }
 
 const _: () = assert!(size_of::<IdtEntry>() == 16);
@@ -280,6 +314,8 @@ irq_common_stub:
     mov rdi, [rsp + 120]   // vector
     mov rsi, [rsp + 144]   // cs
     and rsi, 3             // cpl (3 if Ring 3)
+    lea rdx, [rsp + 136]   // &mut InterruptFrame
+    mov rcx, rsp           // &mut SavedRegisters
     call irq_dispatch
 
     test qword ptr [rsp + 144], 3
@@ -400,8 +436,8 @@ fn read_cr3() -> u64 {
 extern "C" fn exception_dispatch(
     vector: u64,
     error_code: u64,
-    frame: &InterruptFrame,
-    regs: &SavedRegisters,
+    frame: &mut InterruptFrame,
+    regs: &mut SavedRegisters,
 ) {
     // Recoverable self-test exception: `#BP` (vector 3).
     if vector == 3 {
@@ -419,6 +455,42 @@ extern "C" fn exception_dispatch(
         if crate::mm::try_fault_in_user_page(crate::mm::VirtAddr(cr2), is_write).is_ok() {
             return;
         }
+    }
+
+    // Ring 3 Fault Isolation (`CPL3`): never crash the kernel when a user process faults!
+    // Dispatch to the active personality's `UserFaultHook` (which either pushes a Ring 3
+    // signal/exception frame and returns, or terminates only the faulting user process).
+    if (frame.cs & 3) == 3 {
+        let fault_addr = if vector == 14 { read_cr2() } else { frame.rip };
+        let pid_opt = crate::task::current_process().map(|p| (p.pid.0, p.personality_id().0));
+        if let Some((_pid, pers)) = pid_opt {
+            let hook_opt = USER_FAULT_HOOKS
+                .lock_irqsave()
+                .get(usize::from(pers))
+                .copied()
+                .flatten();
+            if let Some(hook) = hook_opt {
+                hook(
+                    UserFaultInfo {
+                        vector: vector as u8,
+                        error_code,
+                        fault_addr,
+                    },
+                    frame,
+                    regs,
+                );
+                return;
+            }
+        }
+        serial::panic_print(core::format_args!(
+            "[USER-FAULT] vec={} ({}) RIP={:#018x} addr={:#018x} err={:#x} -> process terminated\n",
+            vector,
+            exception_name(vector),
+            frame.rip,
+            fault_addr,
+            error_code
+        ));
+        crate::task::exit_current_process_signaled(11, -11);
     }
 
     let name = exception_name(vector);
@@ -465,12 +537,18 @@ extern "C" fn exception_dispatch(
 ///
 /// Must never panic, allocate, or acquire non-IRQ-safe locks.
 #[unsafe(no_mangle)]
-extern "C" fn irq_dispatch(vector: u64, cpl: u64) {
+extern "C" fn irq_dispatch(
+    vector: u64,
+    cpl: u64,
+    frame: &mut InterruptFrame,
+    regs: &mut SavedRegisters,
+) {
     if vector == u64::from(TIMER_VECTOR) {
         TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
         apic::eoi();
         if cpl == 3 {
             crate::task::on_timer_tick_from_user();
+            deliver_irq_return_hook(frame, regs);
         }
         return;
     }
@@ -479,6 +557,9 @@ extern "C" fn irq_dispatch(vector: u64, cpl: u64) {
         KEYBOARD_IRQS.fetch_add(1, Ordering::Relaxed);
         crate::drivers::keyboard::on_irq();
         apic::eoi();
+        if cpl == 3 {
+            deliver_irq_return_hook(frame, regs);
+        }
         return;
     }
 
@@ -489,6 +570,24 @@ extern "C" fn irq_dispatch(vector: u64, cpl: u64) {
     }
 
     apic::eoi();
+}
+
+#[inline]
+fn deliver_irq_return_hook(frame: &mut InterruptFrame, regs: &mut SavedRegisters) {
+    if (frame.cs & 3) != 3 {
+        return;
+    }
+    if let Some(proc) = crate::task::current_process() {
+        let pers = usize::from(proc.personality_id().0);
+        let hook_opt = USER_IRQ_RETURN_HOOKS
+            .lock_irqsave()
+            .get(pers)
+            .copied()
+            .flatten();
+        if let Some(hook) = hook_opt {
+            hook(frame, regs);
+        }
+    }
 }
 
 /// Initializes the IDT with handlers for CPU exceptions `0..32` and hardware

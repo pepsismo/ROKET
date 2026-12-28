@@ -390,7 +390,7 @@ const ADVAPI32_EXPORTS: [(&str, u32, u64); 6] = [
 ];
 
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 36] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 37] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
@@ -427,9 +427,10 @@ const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 36] = [
     ("GetModuleHandleA", 0x1058, 0x7E0),
     ("LoadLibraryA", 0x1059, 0x7F0),
     ("GetProcAddress", 0x105A, 0x800),
+    ("GetExitCodeProcess", 0x105B, 0x900),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 56] = [
+const KERNEL32_EXPORTS: [(&str, u64); 57] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -486,6 +487,7 @@ const KERNEL32_EXPORTS: [(&str, u64); 56] = [
     ("TlsFree", 0x8D0),
     ("FreeLibrary", 0x8D8),
     ("SetUnhandledExceptionFilter", 0x8E0),
+    ("GetExitCodeProcess", 0x900),
 ];
 
 const USER32_EXPORTS: [(&str, u64); 3] = [
@@ -815,9 +817,16 @@ pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
     page[0x8D0..0x8D6].copy_from_slice(&ret_true);
     page[0x8D8..0x8DE].copy_from_slice(&ret_true);
 
-    // kernel32!SetUnhandledExceptionFilter @ 0x8E0 -> xor eax, eax; ret
-    let ret_zero: [u8; 3] = [0x31, 0xC0, 0xC3];
-    page[0x8E0..0x8E3].copy_from_slice(&ret_zero);
+    // kernel32!SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER rcx) @ 0x8E0:
+    // atomically exchanges `[peb + 0x1E0]` and returns the previous filter pointer.
+    #[rustfmt::skip]
+    let set_uef: [u8; 20] = [
+        0x65, 0x48, 0x8B, 0x14, 0x25, 0x60, 0x00, 0x00, 0x00, // mov rdx, gs:[0x60] (PEB)
+        0x48, 0x89, 0xC8,                                     // mov rax, rcx
+        0x48, 0x87, 0x82, 0xE0, 0x01, 0x00, 0x00,             // xchg [rdx+0x1E0], rax
+        0xC3,                                                 // ret
+    ];
+    page[0x8E0..0x8E0 + set_uef.len()].copy_from_slice(&set_uef);
 
     Ok(())
 }

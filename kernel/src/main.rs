@@ -120,7 +120,23 @@ pub extern "C" fn _start() -> ! {
     serial_println!("[BOOT] GDT/TSS initialized (IST1=#DF, IST2=#NMI)");
 
     arch::x86_64::idt::init();
-    serial_println!("[BOOT] IDT initialized (exceptions 0..31)");
+    arch::x86_64::idt::register_user_fault_hook(
+        roket_linux::PERSONALITY_ID,
+        personality_fault_hook_linux,
+    );
+    arch::x86_64::idt::register_user_irq_return_hook(
+        roket_linux::PERSONALITY_ID,
+        personality_irq_return_hook_linux,
+    );
+    arch::x86_64::idt::register_user_fault_hook(
+        roket_windows::PERSONALITY_ID,
+        personality_fault_hook_windows,
+    );
+    arch::x86_64::idt::register_user_fault_hook(
+        roket_macos::PERSONALITY_ID,
+        personality_fault_hook_macos,
+    );
+    serial_println!("[BOOT] IDT initialized (exceptions 0..31, Ring 3 fault isolation active)");
 
     let bp_before = arch::x86_64::idt::breakpoint_count();
     arch::x86_64::idt::trigger_breakpoint();
@@ -2182,6 +2198,13 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         }
     }
 
+    fn wait_process_ex(&self, pid: u64) -> Result<(u64, i32, u8), roket_linux::HostError> {
+        match task::wait_for_process_exit_ex(task::ProcessId(pid), None) {
+            Ok((exit_code, term_sig)) => Ok((pid, exit_code as i32, term_sig)),
+            Err(_) => Err(roket_linux::HostError::NoChild),
+        }
+    }
+
     fn set_tls_base(&self, addr: u64) -> Result<(), roket_linux::HostError> {
         if addr > mm::USER_MAX_ADDR {
             return Err(roket_linux::HostError::BadAddress);
@@ -2216,6 +2239,118 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         }
     }
 
+    fn get_sig_action(&self, sig: u8) -> (u64, u64, u64, u64) {
+        if sig == 0 || sig > 64 {
+            return (0, 0, 0, 0);
+        }
+        task::current_process()
+            .map_or((0, 0, 0, 0), |p| p.sig_actions.lock_irqsave()[usize::from(sig)])
+    }
+
+    fn set_sig_action(&self, sig: u8, action: (u64, u64, u64, u64)) {
+        if (1..=64).contains(&sig)
+            && let Some(p) = task::current_process()
+        {
+            p.sig_actions.lock_irqsave()[usize::from(sig)] = action;
+        }
+    }
+
+    fn get_alt_stack(&self) -> (u64, i32, u64) {
+        task::current_process().map_or((0, 2, 0), |p| *p.alt_stack.lock_irqsave())
+    }
+
+    fn set_alt_stack(&self, sp: u64, flags: i32, size: u64) {
+        if let Some(p) = task::current_process() {
+            *p.alt_stack.lock_irqsave() = (sp, flags, size);
+        }
+    }
+
+    fn take_pending_signal(&self, blocked_mask: u64) -> Option<u8> {
+        let proc = task::current_process()?;
+        let unblockable = (1u64 << 8) | (1u64 << 18);
+        let eff_mask = blocked_mask & !unblockable;
+        loop {
+            let pending = proc.sig_pending.load(Ordering::Acquire);
+            let deliverable = pending & !eff_mask;
+            if deliverable == 0 {
+                return None;
+            }
+            let bit = deliverable.trailing_zeros() as u8;
+            let clear = !(1u64 << bit);
+            if proc
+                .sig_pending
+                .compare_exchange(pending, pending & clear, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(bit + 1);
+            }
+        }
+    }
+
+    fn caller_signal_context(&self) -> Option<roket_linux::SignalContext> {
+        let ptr = self.trap_frame?;
+        // SAFETY: `ptr` references the live syscall `TrapFrame` on this thread's kernel stack.
+        let f = unsafe { &*ptr };
+        Some(roket_linux::SignalContext {
+            r8: f.r8,
+            r9: f.r9,
+            r10: f.r10,
+            r11: f.r11,
+            r12: f.r12,
+            r13: f.r13,
+            r14: f.r14,
+            r15: f.r15,
+            rdi: f.rdi,
+            rsi: f.rsi,
+            rbp: f.rbp,
+            rbx: f.rbx,
+            rdx: f.rdx,
+            rax: f.rax,
+            rcx: f.rcx,
+            rsp: f.rsp,
+            rip: f.rip,
+            rflags: f.rflags,
+            err: 0,
+            trapno: 0,
+            cr2: 0,
+        })
+    }
+
+    fn sigreturn_restore(
+        &self,
+        ctx: &roket_linux::SignalContext,
+    ) -> Result<(), roket_linux::HostError> {
+        let tf = arch::x86_64::context::TrapFrame {
+            r15: ctx.r15,
+            r14: ctx.r14,
+            r13: ctx.r13,
+            r12: ctx.r12,
+            r11: ctx.r11,
+            r10: ctx.r10,
+            r9: ctx.r9,
+            r8: ctx.r8,
+            rbp: ctx.rbp,
+            rdi: ctx.rdi,
+            rsi: ctx.rsi,
+            rdx: ctx.rdx,
+            rcx: ctx.rcx,
+            rbx: ctx.rbx,
+            rax: ctx.rax,
+            rip: ctx.rip,
+            cs: 0x23,
+            rflags: ctx.rflags,
+            rsp: ctx.rsp,
+            ss: 0x1B,
+        };
+        let kstack_top = task::current_kernel_stack_top();
+        let user_gs = task::current_gs_base();
+        // SAFETY: `ctx.rip` and `ctx.rsp` were validated against `USER_ADDR_MAX` by
+        // `sys_rt_sigreturn`, and `kstack_top` is this thread's 16-byte-aligned kernel stack top.
+        unsafe {
+            arch::x86_64::syscall::enter_user_from_trap_frame(tf, kstack_top, user_gs);
+        }
+    }
+
     fn kill_process(&self, pid: u64, sig: u32) -> Result<(), roket_linux::HostError> {
         let target = task::ProcessId(pid);
         if sig == 0 {
@@ -2225,14 +2360,13 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
                 Err(roket_linux::HostError::NotFound)
             };
         }
-        if sig == 9 || sig == 15 {
-            return task::kill_process(target, 128 + sig as i32).map_err(map_kernel_err);
+        if sig > 64 {
+            return Err(roket_linux::HostError::InvalidArgument);
         }
-        if task::process_exists(target) {
-            Ok(())
-        } else {
-            Err(roket_linux::HostError::NotFound)
-        }
+        let sig_u8 = sig as u8;
+        let default_terminates = !matches!(sig_u8, 17 | 18 | 23 | 28);
+        task::queue_or_terminate_signal(target, sig_u8, default_terminates, 128 + sig as i32)
+            .map_err(map_kernel_err)
     }
 
     fn fill_random(&self, dst: &mut [u8]) {
@@ -2743,6 +2877,36 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
         }
     }
 
+    fn get_process_exit_code(
+        &self,
+        handle: u32,
+    ) -> Result<Option<u32>, roket_windows::HostError> {
+        let proc = task::current_process().ok_or(roket_windows::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .or_else(|_| {
+                proc.objects
+                    .lock_irqsave()
+                    .get(object::HandleId(handle), object::Rights::WAIT)
+            })
+            .map_err(map_kernel_err_win)?;
+        if obj.kind() != object::ObjectKind::Process {
+            return Err(roket_windows::HostError::InvalidArgument);
+        }
+        let target_pid = task::ProcessId(obj.meta().size);
+        let Some(target_proc) = task::find_process_any(target_pid) else {
+            return Err(roket_windows::HostError::NotFound);
+        };
+        if !target_proc.exited.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let code = target_proc.exit_code.load(Ordering::Acquire) as i32 as u32;
+        let _ = task::reap_process(target_pid);
+        Ok(Some(code))
+    }
+
     fn create_section(
         &self,
         file_handle: Option<u32>,
@@ -3175,6 +3339,201 @@ fn personality_syscall_bridge_linux(frame: &mut arch::x86_64::context::TrapFrame
     ];
     let ret = roket_linux::dispatch_syscall(&host, frame.rax, args);
     frame.rax = ret as u64;
+
+    // Deliver any unblocked pending signal before returning to Ring 3.
+    loop {
+        let mask = <NeutralSyscallHost as roket_linux::SyscallHost>::get_sig_mask(&host);
+        let Some(sig) =
+            <NeutralSyscallHost as roket_linux::SyscallHost>::take_pending_signal(&host, mask)
+        else {
+            break;
+        };
+        let mut sctx = roket_linux::SignalContext {
+            r8: frame.r8,
+            r9: frame.r9,
+            r10: frame.r10,
+            r11: frame.rflags,
+            r12: frame.r12,
+            r13: frame.r13,
+            r14: frame.r14,
+            r15: frame.r15,
+            rdi: frame.rdi,
+            rsi: frame.rsi,
+            rbp: frame.rbp,
+            rbx: frame.rbx,
+            rdx: frame.rdx,
+            rax: frame.rax,
+            rcx: frame.rip,
+            rsp: frame.rsp,
+            rip: frame.rip,
+            rflags: frame.rflags,
+            err: 0,
+            trapno: 0,
+            cr2: 0,
+        };
+        match roket_linux::deliver_signal_to_context(&host, sig, 0, 0, &mut sctx) {
+            roket_linux::SignalDisposition::Ignored => continue,
+            roket_linux::SignalDisposition::TerminateDefault(tsig) => {
+                task::exit_current_process_signaled(tsig, 128 + i32::from(tsig));
+            }
+            roket_linux::SignalDisposition::DeliveredToUser => {
+                frame.rip = sctx.rip;
+                frame.rcx = sctx.rip;
+                frame.rsp = sctx.rsp;
+                frame.rdi = sctx.rdi;
+                frame.rsi = sctx.rsi;
+                frame.rdx = sctx.rdx;
+                frame.rax = sctx.rax;
+                break;
+            }
+        }
+    }
+}
+
+fn apply_signal_context_to_isr(
+    sctx: &roket_linux::SignalContext,
+    frame: &mut arch::x86_64::idt::InterruptFrame,
+    regs: &mut arch::x86_64::idt::SavedRegisters,
+) {
+    frame.rip = sctx.rip;
+    frame.rsp = sctx.rsp;
+    regs.rdi = sctx.rdi;
+    regs.rsi = sctx.rsi;
+    regs.rdx = sctx.rdx;
+    regs.rax = sctx.rax;
+}
+
+fn isr_to_signal_context(
+    frame: &arch::x86_64::idt::InterruptFrame,
+    regs: &arch::x86_64::idt::SavedRegisters,
+    err: u64,
+    trapno: u64,
+    cr2: u64,
+) -> roket_linux::SignalContext {
+    roket_linux::SignalContext {
+        r8: regs.r8,
+        r9: regs.r9,
+        r10: regs.r10,
+        r11: regs.r11,
+        r12: regs.r12,
+        r13: regs.r13,
+        r14: regs.r14,
+        r15: regs.r15,
+        rdi: regs.rdi,
+        rsi: regs.rsi,
+        rbp: regs.rbp,
+        rbx: regs.rbx,
+        rdx: regs.rdx,
+        rax: regs.rax,
+        rcx: regs.rcx,
+        rsp: frame.rsp,
+        rip: frame.rip,
+        rflags: frame.rflags,
+        err,
+        trapno,
+        cr2,
+    }
+}
+
+fn personality_fault_hook_linux(
+    info: arch::x86_64::idt::UserFaultInfo,
+    frame: &mut arch::x86_64::idt::InterruptFrame,
+    regs: &mut arch::x86_64::idt::SavedRegisters,
+) {
+    let host = NeutralSyscallHost { trap_frame: None };
+    let (sig, si_code) = roket_linux::fault_vector_to_signal(info.vector);
+    let mut sctx = isr_to_signal_context(
+        frame,
+        regs,
+        info.error_code,
+        u64::from(info.vector),
+        info.fault_addr,
+    );
+    match roket_linux::deliver_signal_to_context(&host, sig, si_code, info.fault_addr, &mut sctx) {
+        roket_linux::SignalDisposition::DeliveredToUser => {
+            apply_signal_context_to_isr(&sctx, frame, regs);
+        }
+        roket_linux::SignalDisposition::Ignored
+        | roket_linux::SignalDisposition::TerminateDefault(_) => {
+            let pid = task::current_process().map_or(0, |p| p.pid.0);
+            serial_println!(
+                "[USER-FAULT:linux] pid={} vec={} sig={} RIP={:#018x} addr={:#018x} -> isolated",
+                pid,
+                info.vector,
+                sig,
+                frame.rip,
+                info.fault_addr
+            );
+            task::exit_current_process_signaled(sig, 128 + i32::from(sig));
+        }
+    }
+}
+
+fn personality_irq_return_hook_linux(
+    frame: &mut arch::x86_64::idt::InterruptFrame,
+    regs: &mut arch::x86_64::idt::SavedRegisters,
+) {
+    let host = NeutralSyscallHost { trap_frame: None };
+    loop {
+        let mask = <NeutralSyscallHost as roket_linux::SyscallHost>::get_sig_mask(&host);
+        let Some(sig) =
+            <NeutralSyscallHost as roket_linux::SyscallHost>::take_pending_signal(&host, mask)
+        else {
+            break;
+        };
+        let mut sctx = isr_to_signal_context(frame, regs, 0, 0, 0);
+        match roket_linux::deliver_signal_to_context(&host, sig, 0, 0, &mut sctx) {
+            roket_linux::SignalDisposition::Ignored => continue,
+            roket_linux::SignalDisposition::TerminateDefault(tsig) => {
+                task::exit_current_process_signaled(tsig, 128 + i32::from(tsig));
+            }
+            roket_linux::SignalDisposition::DeliveredToUser => {
+                apply_signal_context_to_isr(&sctx, frame, regs);
+                break;
+            }
+        }
+    }
+}
+
+fn personality_fault_hook_windows(
+    info: arch::x86_64::idt::UserFaultInfo,
+    frame: &mut arch::x86_64::idt::InterruptFrame,
+    _regs: &mut arch::x86_64::idt::SavedRegisters,
+) {
+    let (sig, nt_status): (u8, u32) = match info.vector {
+        0 => (8, 0xC000_0094),       // STATUS_INTEGER_DIVIDE_BY_ZERO
+        6 => (4, 0xC000_001D),       // STATUS_ILLEGAL_INSTRUCTION
+        7 | 16 | 19 => (8, 0xC000_0090), // STATUS_FLOAT_INVALID_OPERATION
+        _ => (11, 0xC000_0005),      // STATUS_ACCESS_VIOLATION
+    };
+    let pid = task::current_process().map_or(0, |p| p.pid.0);
+    serial_println!(
+        "[USER-FAULT:win32] pid={} vec={} status={:#010x} RIP={:#018x} addr={:#018x} -> isolated",
+        pid,
+        info.vector,
+        nt_status,
+        frame.rip,
+        info.fault_addr
+    );
+    task::exit_current_process_signaled(sig, nt_status as i32);
+}
+
+fn personality_fault_hook_macos(
+    info: arch::x86_64::idt::UserFaultInfo,
+    frame: &mut arch::x86_64::idt::InterruptFrame,
+    _regs: &mut arch::x86_64::idt::SavedRegisters,
+) {
+    let (sig, _) = roket_linux::fault_vector_to_signal(info.vector);
+    let pid = task::current_process().map_or(0, |p| p.pid.0);
+    serial_println!(
+        "[USER-FAULT:macos] pid={} vec={} sig={} RIP={:#018x} addr={:#018x} -> isolated",
+        pid,
+        info.vector,
+        sig,
+        frame.rip,
+        info.fault_addr
+    );
+    task::exit_current_process_signaled(sig, 128 + i32::from(sig));
 }
 
 fn socket_object(handle: u32) -> Result<Arc<dyn object::KernelObject>, roket_linux::HostError> {
@@ -3585,6 +3944,10 @@ impl roket_macos::SyscallHost for NeutralSyscallHost {
 
     fn wait_process(&self, pid: u64) -> Result<(u64, i32), roket_macos::HostError> {
         <Self as roket_linux::SyscallHost>::wait_process(self, pid).map_err(map_linux_err_to_mac)
+    }
+
+    fn wait_process_ex(&self, pid: u64) -> Result<(u64, i32, u8), roket_macos::HostError> {
+        <Self as roket_linux::SyscallHost>::wait_process_ex(self, pid).map_err(map_linux_err_to_mac)
     }
 
     fn map_anonymous(

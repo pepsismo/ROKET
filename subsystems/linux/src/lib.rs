@@ -135,6 +135,39 @@ pub enum SocketKind {
 }
 
 /// Neutral host operations provided by `kernel/` to the personality dispatcher.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SignalContext {
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub rdx: u64,
+    pub rax: u64,
+    pub rcx: u64,
+    pub rsp: u64,
+    pub rip: u64,
+    pub rflags: u64,
+    pub err: u64,
+    pub trapno: u64,
+    pub cr2: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalDisposition {
+    DeliveredToUser,
+    Ignored,
+    TerminateDefault(u8),
+}
+
 pub trait SyscallHost {
     fn socket_create(&self, kind: SocketKind) -> Result<u32, HostError>;
     fn socket_bind(&self, handle: u32, port: u16) -> Result<(), HostError>;
@@ -255,12 +288,32 @@ pub trait SyscallHost {
     fn has_thread_in_process(&self, pid: u64, tid: u64) -> bool;
     fn exec_path(&self, path: &str, argv: &[&str], envp: &[&str]) -> Result<(), HostError>;
     fn wait_process(&self, pid: u64) -> Result<(u64, i32), HostError>;
+    fn wait_process_ex(&self, pid: u64) -> Result<(u64, i32, u8), HostError> {
+        self.wait_process(pid).map(|(p, code)| (p, code, 0))
+    }
     fn set_tls_base(&self, addr: u64) -> Result<(), HostError>;
     fn get_tls_base(&self) -> u64;
     fn monotonic_ns(&self) -> u64;
     fn sleep_ns(&self, ns: u64);
     fn get_sig_mask(&self) -> u64;
     fn set_sig_mask(&self, mask: u64);
+    fn get_sig_action(&self, _sig: u8) -> (u64, u64, u64, u64) {
+        (0, 0, 0, 0)
+    }
+    fn set_sig_action(&self, _sig: u8, _action: (u64, u64, u64, u64)) {}
+    fn get_alt_stack(&self) -> (u64, i32, u64) {
+        (0, 2, 0)
+    }
+    fn set_alt_stack(&self, _sp: u64, _flags: i32, _size: u64) {}
+    fn take_pending_signal(&self, _blocked_mask: u64) -> Option<u8> {
+        None
+    }
+    fn caller_signal_context(&self) -> Option<SignalContext> {
+        None
+    }
+    fn sigreturn_restore(&self, _ctx: &SignalContext) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
     fn kill_process(&self, pid: u64, sig: u32) -> Result<(), HostError>;
     fn fill_random(&self, dst: &mut [u8]);
     fn current_pid(&self) -> u64;
@@ -437,6 +490,8 @@ pub fn build_initial_stack_with_aux(
 pub fn dispatch_syscall(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
     syscall::dispatch(ops, nr, args)
 }
+
+pub use syscall::{deliver_signal_to_context, fault_vector_to_signal};
 
 #[cfg(test)]
 mod stack_tests {

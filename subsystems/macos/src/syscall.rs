@@ -1249,10 +1249,14 @@ fn sys_wait4(ops: &dyn SyscallHost, pid_raw: u64, status_ptr: u64) -> SyscallOut
     if pid_i32 <= 0 {
         return SyscallOutcome::err(ECHILD);
     }
-    match ops.wait_process(pid_i32 as u64) {
-        Ok((reaped_pid, exit_code)) => {
+    match ops.wait_process_ex(pid_i32 as u64) {
+        Ok((reaped_pid, exit_code, term_sig)) => {
             if status_ptr != 0 {
-                let wstatus: i32 = (exit_code & 0xFF) << 8;
+                let wstatus: i32 = if term_sig != 0 {
+                    i32::from(term_sig & 0x7F)
+                } else {
+                    (exit_code & 0xFF) << 8
+                };
                 if let Err(e) = ops.copy_to_user(status_ptr, &wstatus.to_le_bytes()) {
                     return SyscallOutcome::err(to_darwin_errno(e));
                 }

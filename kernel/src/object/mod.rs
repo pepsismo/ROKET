@@ -275,6 +275,29 @@ impl KernelObject for ConsoleObject {
             // already honour the mode inside the driver.
             let byte_opt = self.read_byte_raw();
             if let Some(raw) = byte_opt {
+                if !mode.raw && raw == 0x03 {
+                    if mode.echo {
+                        {
+                            let mut port = serial::COM1.lock_irqsave();
+                            port.write_byte(b'^');
+                            port.write_byte(b'C');
+                            port.write_byte(b'\r');
+                            port.write_byte(b'\n');
+                        }
+                        crate::drivers::fb_console::write_bytes(b"^C\n");
+                    }
+                    crate::drivers::keyboard::clear_pending_input();
+                    let fg = crate::task::foreground_pid();
+                    if fg != 0 && crate::task::process_exists(crate::task::ProcessId(fg)) {
+                        let _ = crate::task::queue_or_terminate_signal(
+                            crate::task::ProcessId(fg),
+                            2,
+                            true,
+                            130,
+                        );
+                    }
+                    return Err(KernelError::Interrupted);
+                }
                 let ch = if mode.raw {
                     raw
                 } else if raw == b'\r' {
