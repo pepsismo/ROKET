@@ -55,6 +55,7 @@ USER_GREP_ELF="$USER_LINUX_DIR/grep.elf"
 USER_WC_ELF="$USER_LINUX_DIR/wc.elf"
 USER_HEAD_ELF="$USER_LINUX_DIR/head.elf"
 USER_HEXDUMP_ELF="$USER_LINUX_DIR/hexdump.elf"
+USER_CURL_ELF="$USER_LINUX_DIR/curl.elf"
 USER_ROKET_BOX_ELF="$USER_LINUX_DIR/roket-box.elf"
 USER_PTY_TEST_ELF="$USER_LINUX_DIR/pty_test.elf"
 USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
@@ -110,7 +111,7 @@ rustc --edition 2024 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=
     "$ROOT_DIR/userland/tests/linux/std_app.rs" -o "$USER_STD_APP_ELF"
 
 echo "[BUILD] Compilando utilidades CLI POSIX (/bin: grep, wc, head, hexdump, roket-box)..."
-for util in grep wc head hexdump; do
+for util in grep wc head hexdump curl; do
     gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
         -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
         "$ROOT_DIR/userland/utils/posix/${util}.c" -o "$USER_LINUX_DIR/${util}.elf"
@@ -275,6 +276,7 @@ mcopy -i "$UEFI_IMG" "$USER_GREP_ELF" ::/bin/grep.elf
 mcopy -i "$UEFI_IMG" "$USER_WC_ELF" ::/bin/wc.elf
 mcopy -i "$UEFI_IMG" "$USER_HEAD_ELF" ::/bin/head.elf
 mcopy -i "$UEFI_IMG" "$USER_HEXDUMP_ELF" ::/bin/hexdump.elf
+mcopy -i "$UEFI_IMG" "$USER_CURL_ELF" ::/bin/curl.elf
 mcopy -i "$UEFI_IMG" "$USER_ROKET_BOX_ELF" ::/bin/roket-box.elf
 mcopy -i "$UEFI_IMG" "$USER_PTY_TEST_ELF" ::/bin/pty_test.elf
 if [[ -f "$USER_EDIT_ELF" ]]; then
@@ -352,6 +354,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_WC_ELF" "$ISO_ROOT/bin/wc.elf"
         cp "$USER_HEAD_ELF" "$ISO_ROOT/bin/head.elf"
         cp "$USER_HEXDUMP_ELF" "$ISO_ROOT/bin/hexdump.elf"
+        cp "$USER_CURL_ELF" "$ISO_ROOT/bin/curl.elf"
         cp "$USER_ROKET_BOX_ELF" "$ISO_ROOT/bin/roket-box.elf"
         cp "$USER_PTY_TEST_ELF" "$ISO_ROOT/bin/pty_test.elf"
         if [[ -f "$USER_EDIT_ELF" ]]; then

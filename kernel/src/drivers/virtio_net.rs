@@ -1,6 +1,6 @@
 use core::mem::{offset_of, size_of};
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use crate::drivers::pci::{self, PciAddress};
 use crate::error::KernelError;
@@ -14,6 +14,7 @@ const VIRTIO_NET_DEVICE_IDS: [u16; 2] = [0x1041, 0x1000];
 const PCI_CAP_ID_VENDOR: u8 = 0x09;
 const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 
 const STATUS_ACKNOWLEDGE: u8 = 1;
@@ -104,6 +105,29 @@ const _: () = assert!(size_of::<VirtqDesc>() == 16);
 pub struct NetInfo {
     pub pci_device: u8,
     pub mac: [u8; 6],
+    pub irq_gsi: u8,
+}
+
+static NET_ISR_ADDR: AtomicU64 = AtomicU64::new(0);
+static NET_IRQS: AtomicU64 = AtomicU64::new(0);
+static NET_RX_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free ISR handler for `virtio-net-pci` (`NET_VECTOR` = 45).
+/// Reading the VirtIO PCI `ISR_CFG` byte acknowledges and deasserts INTx.
+pub fn on_irq() {
+    let isr_addr = NET_ISR_ADDR.load(Ordering::Acquire);
+    if isr_addr != 0 {
+        // SAFETY: `NET_ISR_ADDR` points to the mapped uncacheable 1-byte VirtIO ISR register.
+        let isr = unsafe { ptr::read_volatile(isr_addr as *const u8) };
+        if (isr & 0x1) != 0 {
+            NET_IRQS.fetch_add(1, Ordering::Relaxed);
+            NET_RX_PENDING.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub fn irq_count() -> u64 {
+    NET_IRQS.load(Ordering::Relaxed)
 }
 
 struct VirtQueueState {
@@ -163,13 +187,14 @@ struct CapLoc {
     notify_mult: u32,
 }
 
-fn find_caps(addr: PciAddress) -> (Option<CapLoc>, Option<CapLoc>, Option<CapLoc>) {
+fn find_caps(addr: PciAddress) -> (Option<CapLoc>, Option<CapLoc>, Option<CapLoc>, Option<CapLoc>) {
     let status = pci::read_u16(addr, 0x06);
     if (status & (1 << 4)) == 0 {
-        return (None, None, None);
+        return (None, None, None, None);
     }
     let mut common = None;
     let mut notify = None;
+    let mut isr = None;
     let mut device = None;
     let mut cap_ptr = pci::read_u8(addr, 0x34) & 0xFC;
     for _ in 0..48 {
@@ -201,6 +226,14 @@ fn find_caps(addr: PciAddress) -> (Option<CapLoc>, Option<CapLoc>, Option<CapLoc
                         notify_mult,
                     });
                 }
+                VIRTIO_PCI_CAP_ISR_CFG if isr.is_none() => {
+                    isr = Some(CapLoc {
+                        bar,
+                        offset,
+                        length,
+                        notify_mult: 0,
+                    });
+                }
                 VIRTIO_PCI_CAP_DEVICE_CFG if device.is_none() => {
                     device = Some(CapLoc {
                         bar,
@@ -214,7 +247,7 @@ fn find_caps(addr: PciAddress) -> (Option<CapLoc>, Option<CapLoc>, Option<CapLoc
         }
         cap_ptr = next_ptr;
     }
-    (common, notify, device)
+    (common, notify, isr, device)
 }
 
 fn setup_queue(
@@ -390,8 +423,13 @@ pub fn init() -> Result<NetInfo, KernelError> {
     let dev = pci::find_device(VIRTIO_VENDOR_ID, &VIRTIO_NET_DEVICE_IDS)
         .ok_or(KernelError::NotFound)?;
     pci::enable_bus_master(dev.addr);
+    // Clear PCI Command bit 10 (Interrupt Disable) so INTx reaches the IOAPIC.
+    let cmd = pci::read_u32(dev.addr, 0x04);
+    if (cmd & (1 << 10)) != 0 {
+        pci::write_u32(dev.addr, 0x04, cmd & !(1 << 10));
+    }
 
-    let (common_cap, notify_cap, device_cap) = find_caps(dev.addr);
+    let (common_cap, notify_cap, isr_cap, device_cap) = find_caps(dev.addr);
     let common_cap = common_cap.ok_or(KernelError::NotSupported)?;
     let notify_cap = notify_cap.ok_or(KernelError::NotSupported)?;
     let device_cap = device_cap.ok_or(KernelError::NotSupported)?;
@@ -412,6 +450,13 @@ pub fn init() -> Result<NetInfo, KernelError> {
         device_bar + u64::from(device_cap.offset),
         u64::from(device_cap.length),
     )?;
+    if let Some(ic) = isr_cap {
+        if let Some(isr_bar) = pci::read_mmio_bar(dev.addr, ic.bar) {
+            if let Ok(va) = map_mmio(isr_bar + u64::from(ic.offset), u64::from(ic.length).max(1)) {
+                NET_ISR_ADDR.store(va, Ordering::Release);
+            }
+        }
+    }
 
     let common = common_va as *mut VirtioPciCommonCfg;
 
@@ -500,11 +545,21 @@ pub fn init() -> Result<NetInfo, KernelError> {
         net.post_rx_buffer(i);
     }
 
+    let irq_line = pci::read_u8(dev.addr, 0x3C);
+    if irq_line > 0 && irq_line < 24 && NET_ISR_ADDR.load(Ordering::Acquire) != 0 {
+        crate::arch::x86_64::ioapic::route_irq_level_low(
+            irq_line,
+            crate::arch::x86_64::idt::NET_VECTOR,
+            crate::arch::x86_64::apic::current_lapic_id(),
+        );
+    }
+
     *VIRTIO_NET.lock_irqsave() = Some(net);
 
     Ok(NetInfo {
         pci_device: dev.addr.device,
         mac,
+        irq_gsi: irq_line,
     })
 }
 

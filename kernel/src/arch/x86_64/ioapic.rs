@@ -18,6 +18,8 @@ const REG_IOAPICID: u32 = 0x00;
 const REG_IOAPICVER: u32 = 0x01;
 const REG_IOREDTBL_BASE: u32 = 0x10;
 
+const REDIR_ACTIVE_LOW: u32 = 1 << 13;
+const REDIR_LEVEL: u32 = 1 << 15;
 const REDIR_MASKED: u32 = 1 << 16;
 /// Standard ISA IRQ1 (i8042 PS/2 keyboard) GSI pin on PC/Q35 platforms.
 pub const ISA_KEYBOARD_GSI: u8 = 1;
@@ -81,6 +83,20 @@ pub fn route_irq_edge_high(gsi: u8, vector: u8, dest_lapic_id: u32) {
     ioapic_write(reg_high, (dest_lapic_id & 0xFF) << 24);
     // Unmask with fixed delivery (000), physical dest (0), active-high (0), edge (0).
     ioapic_write(reg_low, u32::from(vector));
+}
+
+/// Routes a single IOAPIC redirection entry `gsi` as active-low, level-triggered
+/// (standard PCI INTx delivery) to `vector` on physical `dest_lapic_id`.
+pub fn route_irq_level_low(gsi: u8, vector: u8, dest_lapic_id: u32) {
+    let reg_low = REG_IOREDTBL_BASE + u32::from(gsi) * 2;
+    let reg_high = reg_low + 1;
+
+    ioapic_write(
+        reg_low,
+        REDIR_MASKED | REDIR_LEVEL | REDIR_ACTIVE_LOW | u32::from(vector),
+    );
+    ioapic_write(reg_high, (dest_lapic_id & 0xFF) << 24);
+    ioapic_write(reg_low, REDIR_LEVEL | REDIR_ACTIVE_LOW | u32::from(vector));
 }
 
 /// Maps the x86 I/O APIC, masks unused redirection pins, and routes ISA IRQ 1

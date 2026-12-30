@@ -80,6 +80,7 @@ static IDT: SyncCell<IdtTable> = SyncCell(UnsafeCell::new(IdtTable {
 
 pub const KEYBOARD_VECTOR: u8 = 33;
 pub const MOUSE_VECTOR: u8 = 44;
+pub const NET_VECTOR: u8 = 45;
 
 /// Count of `#BP` (vector 3) exceptions handled since boot.
 static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -166,6 +167,7 @@ unsafe extern "C" {
     fn irq_stub_timer();
     fn irq_stub_keyboard();
     fn irq_stub_mouse();
+    fn irq_stub_net();
     fn irq_stub_ipi_resched();
     fn irq_stub_ipi_tlb();
     fn irq_stub_spurious();
@@ -291,6 +293,12 @@ irq_stub_keyboard:
 irq_stub_mouse:
     push 0
     push 44
+    jmp irq_common_stub
+
+.global irq_stub_net
+irq_stub_net:
+    push 0
+    push 45
     jmp irq_common_stub
 
 .global irq_stub_ipi_resched
@@ -611,6 +619,12 @@ extern "C" fn irq_dispatch(
         return;
     }
 
+    if vector == u64::from(NET_VECTOR) {
+        crate::drivers::virtio_net::on_irq();
+        apic::eoi();
+        return;
+    }
+
     if vector == u64::from(crate::arch::x86_64::smp::IPI_RESCHEDULE_VECTOR) {
         crate::arch::x86_64::smp::record_ipi_resched();
         apic::eoi();
@@ -677,6 +691,11 @@ pub fn init() {
         );
         idt.entries[usize::from(MOUSE_VECTOR)] = IdtEntry::interrupt_gate(
             irq_stub_mouse as *const () as u64,
+            KERNEL_CODE_SELECTOR,
+            0,
+        );
+        idt.entries[usize::from(NET_VECTOR)] = IdtEntry::interrupt_gate(
+            irq_stub_net as *const () as u64,
             KERNEL_CODE_SELECTOR,
             0,
         );

@@ -1332,6 +1332,8 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         char l58[] = "cat /mnt/ext4/latest.txt | grep hello-from-ext4";
         char l59[] = "echo ext4-write-ok > /mnt/ext4/written.txt";
         char l60[] = "cat /mnt/ext4/written.txt | grep ext4-write-ok";
+        char l61[] = "curl http://10.0.2.100/ | grep roket-tcp-http-ok";
+        char l62[] = "curl -i http://10.0.2.100/ | grep \"200 OK\"";
         if (run_line(l1) != 0) sys_exit(1);
         if (run_line(l2) != 0) sys_exit(2);
         if (run_line(l3) != 0) sys_exit(3);
@@ -1388,6 +1390,8 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l54) != 0) sys_exit(54);
         if (run_line(l55) != 0) sys_exit(55);
         if (run_line(l56) != 0) sys_exit(56);
+        if (run_line(l61) != 0) sys_exit(61);
+        if (run_line(l62) != 0) sys_exit(62);
         long ext4_probe_fd = syscall6(257, -100, (long)(uintptr_t)"/mnt/ext4/hello.txt", 0, 0, 0, 0);
         if (ext4_probe_fd >= 0) {
             syscall3(3, ext4_probe_fd, 0, 0);
@@ -1395,9 +1399,9 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
             if (run_line(l58) != 0) sys_exit(58);
             if (run_line(l59) != 0) sys_exit(59);
             if (run_line(l60) != 0) sys_exit(60);
-            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+ext4)\n");
+            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+ext4+curl)\n");
         } else {
-            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs)\n");
+            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+curl)\n");
         }
         sys_exit(0);
     }

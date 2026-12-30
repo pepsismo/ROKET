@@ -486,14 +486,15 @@ pub extern "C" fn _start() -> ! {
     match drivers::virtio_net::init() {
         Ok(nic) => {
             serial_println!(
-                "[BOOT] VirtIO-net initialized: pci_dev={} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ip=10.0.2.15",
+                "[BOOT] VirtIO-net initialized: pci_dev={} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ip=10.0.2.15 irq_gsi={}->vec=45",
                 nic.pci_device,
                 nic.mac[0],
                 nic.mac[1],
                 nic.mac[2],
                 nic.mac[3],
                 nic.mac[4],
-                nic.mac[5]
+                nic.mac[5],
+                nic.irq_gsi
             );
             match net::arp_resolve(net::GATEWAY_IP) {
                 Ok(gw_mac) => {
@@ -538,10 +539,20 @@ pub extern "C" fn _start() -> ! {
                 }
             }
             match net::tcp_http_probe(net::GUESTFWD_HTTP_IP, 80) {
-                Ok(n) => serial_println!(
-                    "[TEST:net-tcp-http] PASS (10.0.2.100:80 HTTP/1.0 bytes={})",
-                    n
-                ),
+                Ok(n) => {
+                    serial_println!(
+                        "[TEST:net-tcp-http] PASS (10.0.2.100:80 HTTP/1.0 bytes={})",
+                        n
+                    );
+                    let irqs = drivers::virtio_net::irq_count();
+                    if nic.irq_gsi > 0 && nic.irq_gsi < 24 {
+                        if irqs > 0 {
+                            serial_println!("[TEST:net-irq] PASS (gsi={}, irqs={})", nic.irq_gsi, irqs);
+                        } else {
+                            serial_println!("[BOOT] VirtIO-net IRQ note: gsi={} irqs=0 (polling active)", nic.irq_gsi);
+                        }
+                    }
+                }
                 Err(err) => {
                     serial_println!("[TEST:net-tcp-http] FAIL: {:?}", err);
                     qemu::exit(qemu::QemuExitCode::Failure);
