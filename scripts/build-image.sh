@@ -78,6 +78,7 @@ USER_XFCE_CORE_TEST_ELF="$USER_LINUX_DIR/xfce_core_test.elf"
 USER_GFX_STACK_TEST_ELF="$USER_LINUX_DIR/gfx_stack_test.elf"
 USER_TEXT_STACK_TEST_ELF="$USER_LINUX_DIR/text_stack_test.elf"
 USER_PANGO_TEST_ELF="$USER_LINUX_DIR/pango_test.elf"
+USER_GTK_PREREQS_TEST_ELF="$USER_LINUX_DIR/gtk_prereqs_test.elf"
 SYSROOT_MUSL="$BUILD_DIR/sysroot-musl"
 MUSL_SRC_DIR="/home/pep/Projects/refs/musl"
 MUSL_BUILD_DIR="$BUILD_DIR/musl-build"
@@ -439,6 +440,14 @@ if [[ -f "$USER_GLIB_TEST_ELF" ]]; then
     if [[ -f "$USER_PANGO_TEST_ELF" ]]; then
         mcopy -i "$UEFI_IMG" "$USER_PANGO_TEST_ELF" ::/bin/pango_test.elf
     fi
+    for libname in libwayland-cursor.so.0 libwayland-egl.so.1 libgdk_pixbuf-2.0.so.0 libatk-1.0.so.0 libxkbcommon.so.0 libepoxy.so.0; do
+        if [[ -f "$USER_LINUX_DIR/libs/$libname" ]]; then
+            mcopy -i "$UEFI_IMG" "$USER_LINUX_DIR/libs/$libname" "::/usr/lib/$libname"
+        fi
+    done
+    if [[ -f "$USER_GTK_PREREQS_TEST_ELF" ]]; then
+        mcopy -i "$UEFI_IMG" "$USER_GTK_PREREQS_TEST_ELF" ::/bin/gtk_prereqs_test.elf
+    fi
 fi
 cat > "$BUILD_DIR/fonts.conf" << 'EOF'
 <?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd"><fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fc-cache</cachedir></fontconfig>
@@ -643,6 +652,14 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             done
             if [[ -f "$USER_PANGO_TEST_ELF" ]]; then
                 cp "$USER_PANGO_TEST_ELF" "$ISO_ROOT/bin/pango_test.elf"
+            fi
+            for libname in libwayland-cursor.so.0 libwayland-egl.so.1 libgdk_pixbuf-2.0.so.0 libatk-1.0.so.0 libxkbcommon.so.0 libepoxy.so.0; do
+                if [[ -f "$USER_LINUX_DIR/libs/$libname" ]]; then
+                    cp "$USER_LINUX_DIR/libs/$libname" "$ISO_ROOT/usr/lib/$libname"
+                fi
+            done
+            if [[ -f "$USER_GTK_PREREQS_TEST_ELF" ]]; then
+                cp "$USER_GTK_PREREQS_TEST_ELF" "$ISO_ROOT/bin/gtk_prereqs_test.elf"
             fi
         fi
         cp "$BUILD_DIR/fonts.conf" "$ISO_ROOT/etc/fonts/fonts.conf"

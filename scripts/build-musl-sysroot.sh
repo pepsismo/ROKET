@@ -41,6 +41,21 @@ for uapi_dir in linux asm asm-generic; do
         ln -s "/usr/include/$uapi_dir" "$SYSROOT/usr/include/$uapi_dir"
     fi
 done
+for d in EGL KHR; do
+    if [[ -d "/usr/include/$d" && ! -e "$SYSROOT/usr/include/$d" ]]; then
+        ln -s "/usr/include/$d" "$SYSROOT/usr/include/$d"
+    fi
+done
+mkdir -p "$SYSROOT/usr/lib/pkgconfig"
+cat > "$SYSROOT/usr/lib/pkgconfig/egl.pc" <<'EOF'
+prefix=/usr
+includedir=${prefix}/include
+
+Name: egl
+Description: Khronos EGL headers for libepoxy dlopen dispatch
+Version: 1.5
+Cflags: -I${includedir}
+EOF
 
 MUSL_CFLAGS=(
     -O2 -std=c11 -nostdinc
@@ -158,17 +173,20 @@ xdt-gen-visibility = '$ROOT_DIR/scripts/xdt-gen-visibility'
 glib-genmarshal = '$SYSROOT/usr/bin/glib-genmarshal'
 glib-mkenums = '$SYSROOT/usr/bin/glib-mkenums'
 gdbus-codegen = '$SYSROOT/usr/bin/gdbus-codegen'
+glib-compile-resources = '/usr/bin/glib-compile-resources'
+glib-compile-schemas = '/usr/bin/glib-compile-schemas'
+gdk-pixbuf-pixdata = '/usr/bin/gdk-pixbuf-pixdata'
 wayland-scanner = '/usr/bin/wayland-scanner'
 
 [built-in options]
 c_args = ['-fno-stack-protector']
 c_link_args = ['-Wl,-rpath-link,$SYSROOT/usr/lib']
 cpp_link_args = ['-Wl,-rpath-link,$SYSROOT/usr/lib']
-pkg_config_path = '$SYSROOT/usr/lib/pkgconfig'
+pkg_config_path = '$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig'
 
 [properties]
 sys_root = '$SYSROOT'
-pkg_config_libdir = '$SYSROOT/usr/lib/pkgconfig'
+pkg_config_libdir = '$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig'
 needs_exe_wrapper = true
 
 [host_machine]
@@ -338,7 +356,7 @@ if command -v meson >/dev/null 2>&1; then
         ninja -C "$BUILD_DIR/wayland-build"
         DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/wayland-build" install
     fi
-    for so in libwayland-client.so.0 libwayland-server.so.0; do
+    for so in libwayland-client.so.0 libwayland-server.so.0 libwayland-cursor.so.0 libwayland-egl.so.1; do
         if [[ -f "$SYSROOT/usr/lib/$so" ]]; then
             cp -L "$SYSROOT/usr/lib/$so" "$USER_DIR/libs/$so"
             strip --strip-unneeded "$USER_DIR/libs/$so" 2>/dev/null || true
@@ -523,6 +541,115 @@ if command -v meson >/dev/null 2>&1; then
             strip --strip-unneeded "$USER_DIR/libs/$so" 2>/dev/null || true
         fi
     done
+
+    # gdk-pixbuf 2.42.12 (builtin PNG loader)
+    if [[ ! -f "$SYSROOT/usr/lib/libgdk_pixbuf-2.0.so.0" ]]; then
+        fetch_and_extract \
+            "https://download.gnome.org/sources/gdk-pixbuf/2.42/gdk-pixbuf-2.42.12.tar.xz" \
+            "gdk-pixbuf-2.42.12.tar.xz" \
+            "gdk-pixbuf-2.42.12"
+        echo "[SYSROOT] Configurando y compilando gdk-pixbuf 2.42.12..."
+        rm -rf "$BUILD_DIR/gdk-pixbuf-build"
+        meson setup "$BUILD_DIR/gdk-pixbuf-build" "$SRC_GFX/gdk-pixbuf-2.42.12" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dpng=enabled -Djpeg=disabled -Dtiff=disabled -Dgif=disabled -Dothers=disabled \
+            -Dbuiltin_loaders=png -Dintrospection=disabled -Dgtk_doc=false \
+            -Dman=false -Dtests=false -Dinstalled_tests=false -Dgio_sniffing=false
+        ninja -C "$BUILD_DIR/gdk-pixbuf-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/gdk-pixbuf-build" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libgdk_pixbuf-2.0.so.0" ]]; then
+        cp -L "$SYSROOT/usr/lib/libgdk_pixbuf-2.0.so.0" "$USER_DIR/libs/libgdk_pixbuf-2.0.so.0"
+        strip --strip-unneeded "$USER_DIR/libs/libgdk_pixbuf-2.0.so.0" 2>/dev/null || true
+    fi
+
+    # atk 2.38.0
+    if [[ ! -f "$SYSROOT/usr/lib/libatk-1.0.so.0" ]]; then
+        fetch_and_extract \
+            "https://download.gnome.org/sources/atk/2.38/atk-2.38.0.tar.xz" \
+            "atk-2.38.0.tar.xz" \
+            "atk-2.38.0"
+        echo "[SYSROOT] Configurando y compilando atk 2.38.0..."
+        rm -rf "$BUILD_DIR/atk-build"
+        meson setup "$BUILD_DIR/atk-build" "$SRC_GFX/atk-2.38.0" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dintrospection=false -Ddocs=false
+        ninja -C "$BUILD_DIR/atk-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/atk-build" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libatk-1.0.so.0" ]]; then
+        cp -L "$SYSROOT/usr/lib/libatk-1.0.so.0" "$USER_DIR/libs/libatk-1.0.so.0"
+        strip --strip-unneeded "$USER_DIR/libs/libatk-1.0.so.0" 2>/dev/null || true
+    fi
+
+    # libxkbcommon 1.7.0
+    if [[ ! -f "$SYSROOT/usr/lib/libxkbcommon.so.0" ]]; then
+        fetch_and_extract \
+            "https://xkbcommon.org/download/libxkbcommon-1.7.0.tar.xz" \
+            "libxkbcommon-1.7.0.tar.xz" \
+            "libxkbcommon-1.7.0"
+        echo "[SYSROOT] Configurando y compilando libxkbcommon 1.7.0..."
+        rm -rf "$BUILD_DIR/libxkbcommon-build"
+        meson setup "$BUILD_DIR/libxkbcommon-build" "$SRC_GFX/libxkbcommon-1.7.0" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Denable-x11=false -Denable-wayland=false -Denable-docs=false \
+            -Denable-tools=false -Denable-bash-completion=false -Denable-xkbregistry=false
+        ninja -C "$BUILD_DIR/libxkbcommon-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/libxkbcommon-build" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libxkbcommon.so.0" ]]; then
+        cp -L "$SYSROOT/usr/lib/libxkbcommon.so.0" "$USER_DIR/libs/libxkbcommon.so.0"
+        strip --strip-unneeded "$USER_DIR/libs/libxkbcommon.so.0" 2>/dev/null || true
+    fi
+
+    # wayland-protocols 1.38
+    if [[ ! -f "$SYSROOT/usr/share/pkgconfig/wayland-protocols.pc" ]]; then
+        fetch_and_extract \
+            "https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.38/downloads/wayland-protocols-1.38.tar.xz" \
+            "wayland-protocols-1.38.tar.xz" \
+            "wayland-protocols-1.38"
+        echo "[SYSROOT] Configurando e instalando wayland-protocols 1.38..."
+        rm -rf "$BUILD_DIR/wayland-protocols-build"
+        meson setup "$BUILD_DIR/wayland-protocols-build" "$SRC_GFX/wayland-protocols-1.38" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --buildtype=release -Dtests=false
+        ninja -C "$BUILD_DIR/wayland-protocols-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/wayland-protocols-build" install
+    fi
+
+    # libepoxy 1.5.10 (EGL header-only dlopen dispatch for GTK3 Wayland)
+    if [[ ! -f "$SYSROOT/usr/lib/libepoxy.so.0" ]]; then
+        fetch_and_extract \
+            "https://github.com/anholt/libepoxy/archive/refs/tags/1.5.10.tar.gz" \
+            "libepoxy-1.5.10.tar.gz" \
+            "libepoxy-1.5.10"
+        echo "[SYSROOT] Configurando y compilando libepoxy 1.5.10..."
+        rm -rf "$BUILD_DIR/libepoxy-build"
+        meson setup "$BUILD_DIR/libepoxy-build" "$SRC_GFX/libepoxy-1.5.10" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Degl=yes -Dglx=no -Dx11=false -Dtests=false -Ddocs=false
+        ninja -C "$BUILD_DIR/libepoxy-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/libepoxy-build" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libepoxy.so.0" ]]; then
+        cp -L "$SYSROOT/usr/lib/libepoxy.so.0" "$USER_DIR/libs/libepoxy.so.0"
+        strip --strip-unneeded "$USER_DIR/libs/libepoxy.so.0" 2>/dev/null || true
+    fi
+
+    if [[ -f "$SYSROOT/usr/lib/libgdk_pixbuf-2.0.so.0" && -f "$SYSROOT/usr/lib/libatk-1.0.so.0" && -f "$SYSROOT/usr/lib/libxkbcommon.so.0" && -f "$SYSROOT/usr/lib/libepoxy.so.0" ]]; then
+        echo "[SYSROOT] Compilando gtk_prereqs_test.elf..."
+        GTKP_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags gdk-pixbuf-2.0 atk xkbcommon epoxy)
+        GTKP_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --libs gdk-pixbuf-2.0 atk xkbcommon epoxy)
+        "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $GTKP_CFLAGS \
+            "$ROOT_DIR/userland/tests/linux/gtk_prereqs_test.c" \
+            -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+            $GTKP_LIBS -lc \
+            -o "$USER_DIR/gtk_prereqs_test.elf"
+    fi
 
     if [[ -f "$SYSROOT/usr/lib/libpangocairo-1.0.so.0" && -f "$SYSROOT/usr/lib/libfontconfig.so.1" ]]; then
         echo "[SYSROOT] Compilando pango_test.elf..."
