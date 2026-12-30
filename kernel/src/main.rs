@@ -470,6 +470,13 @@ pub extern "C" fn _start() -> ! {
                 gpu.fb_height
             );
             serial_println!("[TEST:virtio-gpu] PASS (2d-scanout+flush)");
+            drivers::compositor::init(gpu.fb_width, gpu.fb_height);
+            if let Err(err) = drivers::compositor::self_test() {
+                serial_println!("[TEST:compositor] FAIL: {:?}", err);
+                qemu::exit(qemu::QemuExitCode::Failure);
+                arch::halt_loop();
+            }
+            serial_println!("[TEST:compositor] PASS (surfaces+zorder+cursor+hittest+drag+close)");
         }
         Err(error::KernelError::NotFound) => {
             serial_println!(
@@ -3727,6 +3734,52 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
     fn poll_pointer_state(&self) -> (i32, i32, u8) {
         let st = drivers::mouse::cursor_state();
         (st.x, st.y, st.buttons)
+    }
+
+    fn create_window_surface(
+        &self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        bg_rgb: u32,
+        title: &[u8],
+    ) -> Result<u32, roket_windows::HostError> {
+        drivers::compositor::create_surface(x, y, w, h, bg_rgb, title).map_err(map_kernel_err_win)
+    }
+
+    fn destroy_window_surface(&self, surface_id: u32) {
+        drivers::compositor::destroy_surface(surface_id);
+    }
+
+    fn surface_fill_rect(
+        &self,
+        surface_id: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        rgb: u32,
+    ) -> Result<(), roket_windows::HostError> {
+        drivers::compositor::surface_fill_rect(surface_id, x, y, w, h, rgb)
+            .map_err(map_kernel_err_win)
+    }
+
+    fn surface_draw_text(
+        &self,
+        surface_id: u32,
+        x: i32,
+        y: i32,
+        text: &[u8],
+        fg: u32,
+        bg: Option<u32>,
+    ) -> Result<(), roket_windows::HostError> {
+        drivers::compositor::surface_draw_text(surface_id, x, y, text, fg, bg)
+            .map_err(map_kernel_err_win)
+    }
+
+    fn take_surface_close_request(&self, surface_id: u32) -> bool {
+        drivers::compositor::take_close_requested(surface_id)
     }
 
     fn exit_thread(&self, status: i32) -> ! {

@@ -150,6 +150,7 @@ struct WindowRecord {
     h: i32,
     visible: bool,
     dirty_paint: bool,
+    surface_id: u32,
 }
 
 impl WindowRecord {
@@ -167,6 +168,7 @@ impl WindowRecord {
             h: 0,
             visible: false,
             dirty_paint: false,
+            surface_id: 0,
         }
     }
 
@@ -399,6 +401,28 @@ fn make_lparam_xy(x: i32, y: i32) -> u64 {
     lx | (ly << 16)
 }
 
+/// Resolves an `HDC` into its backing compositor `surface_id`, if any.
+pub fn resolve_hdc_surface_id(ops: &dyn SyscallHost, hdc: u64) -> Option<u32> {
+    let low = hdc & 0xFFFF_FFFF;
+    if (low & 0xFFFF_0000) == WINDOW_HDC_PREFIX {
+        let slot = (low & 0xFFFF) as usize;
+        if slot >= MAX_WINDOWS {
+            return None;
+        }
+        let pid = ops.current_pid();
+        return with_gui_table(|tbl| {
+            let p_idx = ensure_proc_slot(tbl, pid);
+            let win = &tbl.procs[p_idx].windows[slot];
+            if win.in_use && win.surface_id != 0 {
+                Some(win.surface_id)
+            } else {
+                None
+            }
+        });
+    }
+    None
+}
+
 /// Resolves an `HDC` (`SCREEN_HDC` or `WINDOW_HDC_PREFIX | slot`) into `(valid, origin_x, origin_y)`.
 pub fn resolve_hdc_origin(ops: &dyn SyscallHost, hdc: u64) -> Option<(i32, i32)> {
     let low = hdc & 0xFFFF_FFFF;
@@ -593,6 +617,7 @@ pub fn u32_create_window_ex_a(
             h,
             visible,
             dirty_paint: visible,
+            surface_id: 0,
         };
         let (cw, ch) = rec.client_size();
         proc.windows[w_slot] = rec;
@@ -620,7 +645,27 @@ pub fn u32_create_window_ex_a(
     match created {
         Ok(rec) => {
             if rec.visible {
-                paint_window_chrome(ops, &rec);
+                if let Ok(sid) = ops.create_window_surface(
+                    rec.x,
+                    rec.y,
+                    rec.w as u32,
+                    rec.h as u32,
+                    rec.bg_rgb,
+                    &rec.title[..rec.title_len],
+                ) {
+                    with_gui_table(|tbl| {
+                        let p_idx = ensure_proc_slot(tbl, pid);
+                        if let Some(w) = tbl.procs[p_idx]
+                            .windows
+                            .iter_mut()
+                            .find(|w| w.in_use && w.hwnd == rec.hwnd)
+                        {
+                            w.surface_id = sid;
+                        }
+                    });
+                } else {
+                    paint_window_chrome(ops, &rec);
+                }
             }
             rec.hwnd
         }
@@ -713,12 +758,14 @@ pub fn u32_destroy_window(ops: &dyn SyscallHost, hwnd: u64) -> u64 {
     let now = ops.monotonic_ms() as u32;
     let (mx, my, _) = ops.poll_pointer_state();
     let pid = ops.current_pid();
-    let ok = with_gui_table(|tbl| {
+    let destroyed_sid = with_gui_table(|tbl| {
         let p_idx = ensure_proc_slot(tbl, pid);
         let proc = &mut tbl.procs[p_idx];
         let Some(w) = proc.windows.iter_mut().find(|w| w.in_use && w.hwnd == hwnd) else {
-            return false;
+            return None;
         };
+        let sid = w.surface_id;
+        w.surface_id = 0;
         w.visible = false;
         w.dirty_paint = false;
         let _ = proc.enqueue(QueuedMsg {
@@ -730,13 +777,20 @@ pub fn u32_destroy_window(ops: &dyn SyscallHost, hwnd: u64) -> u64 {
             pt_x: mx,
             pt_y: my,
         });
-        true
+        Some(sid)
     });
-    if !ok {
-        set_last_error(ops, ERROR_INVALID_WINDOW_HANDLE);
-        return 0;
+    match destroyed_sid {
+        Some(sid) => {
+            if sid != 0 {
+                ops.destroy_window_surface(sid);
+            }
+            1
+        }
+        None => {
+            set_last_error(ops, ERROR_INVALID_WINDOW_HANDLE);
+            0
+        }
     }
-    1
 }
 
 pub fn u32_get_wndproc(ops: &dyn SyscallHost, hwnd: u64) -> u64 {
@@ -833,6 +887,27 @@ fn pump_hardware_and_paint_events(ops: &dyn SyscallHost, proc: &mut ProcGuiState
         proc.last_mouse_x = mx;
         proc.last_mouse_y = my;
         proc.last_mouse_btns = btns;
+    }
+
+    // Check compositor close-button requests and translate into Win32 WM_CLOSE.
+    let mut close_hwnds = [0u64; MAX_WINDOWS];
+    let mut close_n = 0usize;
+    for w in proc.windows.iter() {
+        if w.in_use && w.surface_id != 0 && ops.take_surface_close_request(w.surface_id) {
+            close_hwnds[close_n] = w.hwnd;
+            close_n += 1;
+        }
+    }
+    for &hwnd in &close_hwnds[..close_n] {
+        let _ = proc.enqueue(QueuedMsg {
+            hwnd,
+            message: WM_CLOSE,
+            w_param: 0,
+            l_param: 0,
+            time: now,
+            pt_x: mx,
+            pt_y: my,
+        });
     }
 
     // Standard Win32 low-priority `WM_PAINT`: synthesized when queue is empty and a window is dirty.

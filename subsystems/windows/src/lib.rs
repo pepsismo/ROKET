@@ -252,6 +252,43 @@ pub trait SyscallHost {
     fn poll_pointer_state(&self) -> (i32, i32, u8) {
         (320, 180, 0)
     }
+    fn create_window_surface(
+        &self,
+        _x: i32,
+        _y: i32,
+        _w: u32,
+        _h: u32,
+        _bg_rgb: u32,
+        _title: &[u8],
+    ) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn destroy_window_surface(&self, _surface_id: u32) {}
+    fn surface_fill_rect(
+        &self,
+        _surface_id: u32,
+        _x: i32,
+        _y: i32,
+        _w: i32,
+        _h: i32,
+        _rgb: u32,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn surface_draw_text(
+        &self,
+        _surface_id: u32,
+        _x: i32,
+        _y: i32,
+        _text: &[u8],
+        _fg: u32,
+        _bg: Option<u32>,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn take_surface_close_request(&self, _surface_id: u32) -> bool {
+        false
+    }
     fn exit_thread(&self, status: i32) -> !;
     fn exit_process(&self, status: i32) -> !;
 }

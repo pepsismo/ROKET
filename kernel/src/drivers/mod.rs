@@ -1,3 +1,4 @@
+pub mod compositor;
 pub mod fb_console;
 pub mod keyboard;
 pub mod mouse;

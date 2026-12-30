@@ -759,6 +759,19 @@ fn win32k_text_out_a(
     } else {
         Some(colorref_to_rgb(bk_color))
     };
+    if let Some(sid) = crate::window::resolve_hdc_surface_id(ops, hdc) {
+        return match ops.surface_draw_text(
+            sid,
+            x_raw as i32,
+            y_raw as i32,
+            &buf[..len],
+            fg_rgb,
+            bg_rgb,
+        ) {
+            Ok(()) => 1,
+            Err(_) => 0,
+        };
+    }
     match ops.draw_text(x as u32, y as u32, &buf[..len], fg_rgb, bg_rgb) {
         Ok(()) => 1,
         Err(_) => 0,
@@ -789,6 +802,19 @@ fn win32k_fill_rect(ops: &dyn SyscallHost, hdc: u64, rect_ptr: u64, brush: u64) 
     let g = (colorref >> 8) & 0xFF;
     let b = (colorref >> 16) & 0xFF;
     let rgb = (r << 16) | (g << 8) | b;
+    if let Some(sid) = crate::window::resolve_hdc_surface_id(ops, hdc) {
+        let sl = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let st = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let sr = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let sb = i32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        if sr <= sl || sb <= st {
+            return 0;
+        }
+        return match ops.surface_fill_rect(sid, sl, st, sr - sl, sb - st, rgb) {
+            Ok(()) => 1,
+            Err(_) => 0,
+        };
+    }
     match ops.draw_rect(
         left as u32,
         top as u32,

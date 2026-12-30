@@ -573,6 +573,46 @@ pub fn flush_lines(y: u32, height: u32) {
     }
 }
 
+/// Blits a row-major `0x00RRGGBB` pixel rectangle into the backing framebuffer (does not flush).
+pub fn blit_rect(x: u32, y: u32, w: u32, h: u32, pixels: &[u32]) {
+    let guard = VIRTIO_GPU.lock_irqsave();
+    let Some(gpu) = guard.as_ref() else {
+        return;
+    };
+    let max_x = x.saturating_add(w).min(gpu.fb_width) as usize;
+    let max_y = y.saturating_add(h).min(gpu.fb_height) as usize;
+    let src_stride = w as usize;
+    for py in (y as usize)..max_y {
+        let sy = py - y as usize;
+        for px in (x as usize)..max_x {
+            let sx = px - x as usize;
+            if let Some(&rgb) = pixels.get(sy * src_stride + sx) {
+                gpu.put_pixel_unchecked(px, py, rgb);
+            }
+        }
+    }
+}
+
+/// Reads a row-major `0x00RRGGBB` pixel rectangle from the backing framebuffer.
+pub fn read_rect(x: u32, y: u32, w: u32, h: u32, out: &mut [u32]) {
+    let guard = VIRTIO_GPU.lock_irqsave();
+    let Some(gpu) = guard.as_ref() else {
+        return;
+    };
+    let max_x = x.saturating_add(w).min(gpu.fb_width) as usize;
+    let max_y = y.saturating_add(h).min(gpu.fb_height) as usize;
+    let dst_stride = w as usize;
+    for py in (y as usize)..max_y {
+        let dy = py - y as usize;
+        for px in (x as usize)..max_x {
+            let dx = px - x as usize;
+            if let Some(slot) = out.get_mut(dy * dst_stride + dx) {
+                *slot = gpu.get_pixel_unchecked(px, py);
+            }
+        }
+    }
+}
+
 /// Returns total framebuffer size in bytes (`width * height * 4`), or `0` if unavailable.
 pub fn size_bytes() -> usize {
     VIRTIO_GPU
