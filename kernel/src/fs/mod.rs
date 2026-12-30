@@ -283,7 +283,7 @@ pub fn read_link(path: &str) -> Result<String, KernelError> {
 pub fn is_dir(path: &str) -> bool {
     let norm = normalize_path(path);
     match resolve_mount(&norm) {
-        (MountBackend::DevFs, rel) => rel.is_empty() || rel == "input",
+        (MountBackend::DevFs, rel) => rel.is_empty() || rel == "input" || rel == "pts",
         (MountBackend::ProcFs, rel) => is_procfs_dir(rel),
         (MountBackend::TmpFs, rel) => TMPFS.lock_irqsave().is_dir(rel),
         (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::list_dir(&norm).is_ok(),
@@ -315,9 +315,10 @@ pub fn read_all(path: &str) -> Result<Vec<u8>, KernelError> {
 
 fn open_devfs(rel: &str) -> Result<Arc<dyn KernelObject>, KernelError> {
     match rel {
-        "" | "input" => Err(KernelError::InvalidArgument),
+        "" | "input" | "pts" => Err(KernelError::InvalidArgument),
         "null" => Ok(Arc::new(NullDeviceObject)),
         "zero" => Ok(Arc::new(ZeroDeviceObject)),
+        "ptmx" => crate::object::pty::allocate_pty(),
         "fb0" => {
             if crate::drivers::virtio_gpu::dimensions().is_none() {
                 return Err(KernelError::NotFound);
@@ -325,7 +326,13 @@ fn open_devfs(rel: &str) -> Result<Arc<dyn KernelObject>, KernelError> {
             Ok(Arc::new(FramebufferObject::new()))
         }
         "input/event0" => Ok(Arc::new(InputEventDeviceObject)),
-        _ => Err(KernelError::NotFound),
+        other => {
+            if let Some(id_str) = other.strip_prefix("pts/") {
+                let id: u32 = id_str.parse().map_err(|_| KernelError::NotFound)?;
+                return crate::object::pty::open_pty_slave(id);
+            }
+            Err(KernelError::NotFound)
+        }
     }
 }
 
@@ -628,9 +635,15 @@ pub fn open_dir(path: &str) -> Result<Arc<DirObject>, KernelError> {
                 (String::from("null"), false),
                 (String::from("zero"), false),
                 (String::from("fb0"), false),
+                (String::from("ptmx"), false),
+                (String::from("pts"), true),
                 (String::from("input"), true),
             ],
             "input" => vec![(String::from("event0"), false)],
+            "pts" => crate::object::pty::list_active_ptys()
+                .into_iter()
+                .map(|id| (format!("{}", id), false))
+                .collect(),
             _ => return Err(KernelError::NotFound),
         },
         (MountBackend::ProcFs, rel) => {

@@ -56,6 +56,7 @@ USER_WC_ELF="$USER_LINUX_DIR/wc.elf"
 USER_HEAD_ELF="$USER_LINUX_DIR/head.elf"
 USER_HEXDUMP_ELF="$USER_LINUX_DIR/hexdump.elf"
 USER_ROKET_BOX_ELF="$USER_LINUX_DIR/roket-box.elf"
+USER_PTY_TEST_ELF="$USER_LINUX_DIR/pty_test.elf"
 USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
 EDIT_SRC="${EDIT_SRC:-$HOME/Projects/refs/edit/target/x86_64-unknown-linux-musl/release/edit}"
 USER_WIN_EXE="$USER_LINUX_DIR/hello_win.exe"
@@ -116,6 +117,9 @@ for util in grep wc head hexdump; do
 done
 rustc --edition 2024 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=symbols \
     "$ROOT_DIR/userland/utils/roket_box.rs" -o "$USER_ROKET_BOX_ELF"
+gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
+    -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+    "$ROOT_DIR/userland/tests/linux/pty_test.c" -o "$USER_PTY_TEST_ELF"
 
 MINGW_CC="$(command -v x86_64-w64-mingw32-gcc || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-gcc)"
 MINGW_DLLTOOL="$(command -v x86_64-w64-mingw32-dlltool || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-dlltool)"
@@ -272,6 +276,7 @@ mcopy -i "$UEFI_IMG" "$USER_WC_ELF" ::/bin/wc.elf
 mcopy -i "$UEFI_IMG" "$USER_HEAD_ELF" ::/bin/head.elf
 mcopy -i "$UEFI_IMG" "$USER_HEXDUMP_ELF" ::/bin/hexdump.elf
 mcopy -i "$UEFI_IMG" "$USER_ROKET_BOX_ELF" ::/bin/roket-box.elf
+mcopy -i "$UEFI_IMG" "$USER_PTY_TEST_ELF" ::/bin/pty_test.elf
 if [[ -f "$USER_EDIT_ELF" ]]; then
     printf 'roket-edit-test\nsegunda linea\n' > "$BUILD_DIR/edit-test.txt"
     mcopy -i "$UEFI_IMG" "$USER_EDIT_ELF" ::/bin/edit.elf
@@ -334,6 +339,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_HEAD_ELF" "$ISO_ROOT/bin/head.elf"
         cp "$USER_HEXDUMP_ELF" "$ISO_ROOT/bin/hexdump.elf"
         cp "$USER_ROKET_BOX_ELF" "$ISO_ROOT/bin/roket-box.elf"
+        cp "$USER_PTY_TEST_ELF" "$ISO_ROOT/bin/pty_test.elf"
         if [[ -f "$USER_EDIT_ELF" ]]; then
             cp "$USER_EDIT_ELF" "$ISO_ROOT/bin/edit.elf"
             printf 'roket-edit-test\nsegunda linea\n' > "$ISO_ROOT/home/roket/edit-test.txt"

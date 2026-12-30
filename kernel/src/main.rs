@@ -2626,6 +2626,47 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         obj.console_size().map_err(map_kernel_err)
     }
 
+    fn set_console_size(
+        &self,
+        handle: u32,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = {
+            let table = proc.objects.lock_irqsave();
+            table
+                .get(object::HandleId(handle), object::Rights::WRITE)
+                .or_else(|_| table.get(object::HandleId(handle), object::Rights::READ))
+                .map_err(map_kernel_err)?
+        };
+        obj.set_console_size(cols, rows).map_err(map_kernel_err)
+    }
+
+    fn pty_number(&self, handle: u32) -> Result<u32, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = {
+            let table = proc.objects.lock_irqsave();
+            table
+                .get(object::HandleId(handle), object::Rights::READ)
+                .or_else(|_| table.get(object::HandleId(handle), object::Rights::WRITE))
+                .map_err(map_kernel_err)?
+        };
+        obj.pty_id().map_err(map_kernel_err)
+    }
+
+    fn pty_set_locked(&self, handle: u32, locked: bool) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = {
+            let table = proc.objects.lock_irqsave();
+            table
+                .get(object::HandleId(handle), object::Rights::WRITE)
+                .or_else(|_| table.get(object::HandleId(handle), object::Rights::READ))
+                .map_err(map_kernel_err)?
+        };
+        obj.pty_set_locked(locked).map_err(map_kernel_err)
+    }
+
     fn exit_thread(&self, status: i32) -> ! {
         task::exit_current_user_thread(status)
     }

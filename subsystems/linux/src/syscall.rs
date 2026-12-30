@@ -1493,6 +1493,8 @@ const TCSETSW: u64 = 0x5403;
 const TCSETSF: u64 = 0x5404;
 const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
+const TIOCGPTN: u64 = 0x8004_5430;
+const TIOCSPTLCK: u64 = 0x4004_5431;
 const TC_ECHO: u32 = 0x8;
 const TC_ICANON: u32 = 0x2;
 const TC_VTIME: usize = 5;
@@ -1944,7 +1946,10 @@ fn sys_ioctl(ops: &dyn SyscallHost, fd_raw: u64, req: u64, arg_ptr: u64) -> i64 
             Err(err) => to_neg_errno(err),
         };
     }
-    if matches!(req, TCGETS | TCSETS | TCSETSW | TCSETSF | TIOCGWINSZ | TIOCSWINSZ) {
+    if matches!(
+        req,
+        TCGETS | TCSETS | TCSETSW | TCSETSF | TIOCGWINSZ | TIOCSWINSZ | TIOCGPTN | TIOCSPTLCK
+    ) {
         if arg_ptr == 0 {
             return -EFAULT;
         }
@@ -2027,11 +2032,43 @@ fn sys_ioctl(ops: &dyn SyscallHost, fd_raw: u64, req: u64, arg_ptr: u64) -> i64 
             Err(HostError::NotSupported) => -ENOTTY,
             Err(err) => to_neg_errno(err),
         },
-        TIOCSWINSZ => match ops.console_size(fd) {
-            Ok(_) => 0,
+        TIOCSWINSZ => {
+            let mut raw = [0u8; size_of::<WinSize>()];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let rows = u16::from_le_bytes([raw[0], raw[1]]);
+            let cols = u16::from_le_bytes([raw[2], raw[3]]);
+            match ops.set_console_size(fd, cols, rows) {
+                Ok(()) => 0,
+                Err(HostError::NotSupported) => match ops.console_size(fd) {
+                    Ok(_) => 0,
+                    Err(HostError::NotSupported) => -ENOTTY,
+                    Err(err) => to_neg_errno(err),
+                },
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        TIOCGPTN => match ops.pty_number(fd) {
+            Ok(id) => match ops.copy_to_user(arg_ptr, &id.to_le_bytes()) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            },
             Err(HostError::NotSupported) => -ENOTTY,
             Err(err) => to_neg_errno(err),
         },
+        TIOCSPTLCK => {
+            let mut raw = [0u8; 4];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let val = i32::from_le_bytes(raw);
+            match ops.pty_set_locked(fd, val != 0) {
+                Ok(()) => 0,
+                Err(HostError::NotSupported) => -ENOTTY,
+                Err(err) => to_neg_errno(err),
+            }
+        }
         _ => -ENOTTY,
     }
 }

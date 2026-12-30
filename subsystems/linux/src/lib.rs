@@ -353,6 +353,20 @@ pub trait SyscallHost {
     fn console_get_mode(&self, handle: u32) -> Result<(bool, bool), HostError>;
     fn console_set_mode(&self, handle: u32, raw: bool, echo: bool) -> Result<(), HostError>;
     fn console_size(&self, handle: u32) -> Result<(u16, u16), HostError>;
+    fn set_console_size(
+        &self,
+        _handle: u32,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn pty_number(&self, _handle: u32) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn pty_set_locked(&self, _handle: u32, _locked: bool) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
     fn exit_thread(&self, status: i32) -> !;
     fn exit_process(&self, status: i32) -> !;
 }

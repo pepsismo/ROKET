@@ -558,12 +558,239 @@ static int resolve_in_path(const char *cmd, char *out, size_t cap) {
     return -1;
 }
 
+static int g_last_rc = 0;
+
+#define MAX_ENV 24
+#define ENV_ENTRY_CAP 128
+static char g_env_buf[MAX_ENV][ENV_ENTRY_CAP];
+static int g_env_count = 0;
+
+static void s_copy(char *dst, const char *src, size_t cap) {
+    size_t i = 0;
+    while (src[i] && i + 1 < cap) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static int s_starts_with(const char *s, const char *pfx) {
+    size_t i = 0;
+    while (pfx[i]) {
+        if (s[i] != pfx[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
+static void init_env(void) {
+    g_env_count = 0;
+    s_copy(g_env_buf[g_env_count++], "PATH=/bin:/c/Windows/System32:/boot", ENV_ENTRY_CAP);
+    s_copy(g_env_buf[g_env_count++], "HOME=/home/roket", ENV_ENTRY_CAP);
+    s_copy(g_env_buf[g_env_count++], "USER=roket", ENV_ENTRY_CAP);
+    s_copy(g_env_buf[g_env_count++], "TERM=xterm-256color", ENV_ENTRY_CAP);
+}
+
+static const char *env_get(const char *key) {
+    size_t klen = s_len(key);
+    for (int i = 0; i < g_env_count; i++) {
+        size_t j = 0;
+        while (j < klen && g_env_buf[i][j] == key[j]) j++;
+        if (j == klen && g_env_buf[i][j] == '=') {
+            return &g_env_buf[i][j + 1];
+        }
+    }
+    return NULL;
+}
+
+static void env_set(const char *kv) {
+    size_t klen = 0;
+    while (kv[klen] && kv[klen] != '=') klen++;
+    if (klen == 0 || kv[klen] != '=') return;
+    for (int i = 0; i < g_env_count; i++) {
+        size_t j = 0;
+        while (j < klen && g_env_buf[i][j] == kv[j]) j++;
+        if (j == klen && g_env_buf[i][j] == '=') {
+            s_copy(g_env_buf[i], kv, ENV_ENTRY_CAP);
+            return;
+        }
+    }
+    if (g_env_count < MAX_ENV) {
+        s_copy(g_env_buf[g_env_count++], kv, ENV_ENTRY_CAP);
+    }
+}
+
+static void env_unset(const char *key) {
+    size_t klen = s_len(key);
+    for (int i = 0; i < g_env_count; i++) {
+        size_t j = 0;
+        while (j < klen && g_env_buf[i][j] == key[j]) j++;
+        if (j == klen && g_env_buf[i][j] == '=') {
+            for (int m = i; m + 1 < g_env_count; m++) {
+                s_copy(g_env_buf[m], g_env_buf[m + 1], ENV_ENTRY_CAP);
+            }
+            g_env_count--;
+            return;
+        }
+    }
+}
+
+static void build_envp(char *out[MAX_ENV + 1]) {
+    for (int i = 0; i < g_env_count; i++) {
+        out[i] = g_env_buf[i];
+    }
+    out[g_env_count] = NULL;
+}
+
+static void fmt_i64(char *out, size_t cap, long v) {
+    char tmp[24];
+    size_t p = 0;
+    size_t i = 0;
+    if (v < 0) {
+        if (p + 1 < cap) out[p++] = '-';
+        v = -v;
+    }
+    if (v == 0) {
+        tmp[i++] = '0';
+    } else {
+        while (v > 0 && i < sizeof(tmp)) {
+            tmp[i++] = (char)('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    while (i > 0 && p + 1 < cap) out[p++] = tmp[--i];
+    out[p] = '\0';
+}
+
+#define MAX_JOBS 8
+struct sh_job {
+    int in_use;
+    int id;
+    long pid;
+    char cmd[64];
+};
+static struct sh_job g_jobs[MAX_JOBS];
+static int g_next_job_id = 1;
+
+static int job_add(long pid, const char *cmd) {
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (!g_jobs[i].in_use) {
+            g_jobs[i].in_use = 1;
+            g_jobs[i].id = g_next_job_id++;
+            g_jobs[i].pid = pid;
+            s_copy(g_jobs[i].cmd, cmd, sizeof(g_jobs[i].cmd));
+            return g_jobs[i].id;
+        }
+    }
+    return -1;
+}
+
+static int cmd_jobs(void) {
+    char num[24];
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (!g_jobs[i].in_use) continue;
+        int32_t wstatus = 0;
+        long w = syscall6(61, g_jobs[i].pid, (long)(uintptr_t)&wstatus, 1 /* WNOHANG */, 0, 0, 0);
+        int done = (w == g_jobs[i].pid);
+        puts_raw("[");
+        fmt_i64(num, sizeof(num), g_jobs[i].id);
+        puts_raw(num);
+        puts_raw(done ? "] Done    " : "] Running ");
+        fmt_i64(num, sizeof(num), g_jobs[i].pid);
+        puts_raw(num);
+        puts_raw(" ");
+        puts_raw(g_jobs[i].cmd);
+        puts_raw("\n");
+        if (done) g_jobs[i].in_use = 0;
+    }
+    return 0;
+}
+
+static void restore_shell_tty(void);
+
+static int cmd_fg(const char *arg) {
+    int target_id = -1;
+    if (arg && arg[0]) {
+        target_id = 0;
+        for (size_t i = 0; arg[i] >= '0' && arg[i] <= '9'; i++) {
+            target_id = target_id * 10 + (arg[i] - '0');
+        }
+    }
+    int slot = -1;
+    for (int i = MAX_JOBS - 1; i >= 0; i--) {
+        if (!g_jobs[i].in_use) continue;
+        if (target_id < 0 || g_jobs[i].id == target_id) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        puts_raw("fg: no matching job\n");
+        return -1;
+    }
+    long pid = g_jobs[slot].pid;
+    g_jobs[slot].in_use = 0;
+    int32_t wstatus = -1;
+    long w = syscall6(61, pid, (long)(uintptr_t)&wstatus, 0, 0, 0, 0);
+    restore_shell_tty();
+    if (w != pid) return -1;
+    return (wstatus >> 8) & 0xFF;
+}
+
+static void expand_env_vars(const char *in, char *out, size_t cap) {
+    size_t j = 0;
+    int in_squote = 0;
+    for (size_t i = 0; in[i] && j + 1 < cap; ) {
+        char c = in[i];
+        if (c == '\'') {
+            in_squote = !in_squote;
+            out[j++] = in[i++];
+            continue;
+        }
+        if (!in_squote && c == '$') {
+            if (in[i + 1] == '?') {
+                char num[24];
+                fmt_i64(num, sizeof(num), g_last_rc);
+                for (size_t k = 0; num[k] && j + 1 < cap; k++) out[j++] = num[k];
+                i += 2;
+                continue;
+            }
+            char key[48];
+            size_t kl = 0;
+            size_t m = i + 1;
+            while (kl + 1 < sizeof(key)) {
+                char ch = in[m];
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_') {
+                    key[kl++] = ch;
+                    m++;
+                } else {
+                    break;
+                }
+            }
+            if (kl > 0) {
+                key[kl] = '\0';
+                const char *val = env_get(key);
+                if (val) {
+                    for (size_t k = 0; val[k] && j + 1 < cap; k++) out[j++] = val[k];
+                }
+                i = m;
+                continue;
+            }
+        }
+        out[j++] = in[i++];
+    }
+    out[j] = '\0';
+}
+
 static int cmd_exec_in_child(char **argv) __attribute__((noreturn));
 static int cmd_exec_in_child(char **argv) {
     char path[128];
+    char *envp[MAX_ENV + 1];
+    build_envp(envp);
     normalize_path(argv[0], path, sizeof(path));
     argv[0] = path;
-    syscall3(59, (long)(uintptr_t)path, (long)(uintptr_t)argv, 0);
+    syscall3(59, (long)(uintptr_t)path, (long)(uintptr_t)argv, (long)(uintptr_t)envp);
     puts_raw("sh: exec failed: ");
     puts_raw(path);
     puts_raw("\n");
@@ -598,7 +825,9 @@ static int cmd_exec(char **argv) {
         return -1;
     }
     if (pid == 0) {
-        syscall3(59, (long)(uintptr_t)path, (long)(uintptr_t)argv, 0);
+        char *envp[MAX_ENV + 1];
+        build_envp(envp);
+        syscall3(59, (long)(uintptr_t)path, (long)(uintptr_t)argv, (long)(uintptr_t)envp);
         puts_raw("sh: exec failed: ");
         puts_raw(path);
         puts_raw("\n");
@@ -612,26 +841,92 @@ static int cmd_exec(char **argv) {
     return (wstatus >> 8) & 0xFF;
 }
 
-static int run_single_command(char *line, int in_pipeline_child) {
-    char *argv[16];
-    int argc = 0;
-    char *p = line;
-    while (*p && argc < 15) {
+static int run_single_command(char *raw_line, int in_pipeline_child) {
+    char expanded[256];
+    expand_env_vars(raw_line, expanded, sizeof(expanded));
+
+    char *raw_argv[16];
+    int raw_argc = 0;
+    char *p = expanded;
+    while (*p && raw_argc < 15) {
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
         if (!*p) break;
         if (*p == '"' || *p == '\'') {
             char quote = *p++;
-            argv[argc++] = p;
+            raw_argv[raw_argc++] = p;
             while (*p && *p != quote) p++;
             if (*p == quote) *p++ = '\0';
         } else {
-            argv[argc++] = p;
+            raw_argv[raw_argc++] = p;
             while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
             if (*p) *p++ = '\0';
         }
     }
+    raw_argv[raw_argc] = NULL;
+    if (raw_argc == 0) return 0;
+
+    // Extract redirections (<, >, >>, 2>&1) cleanly for builtins and external commands.
+    char *argv[16];
+    int argc = 0;
+    const char *redir_in = NULL;
+    const char *redir_out = NULL;
+    int redir_append = 0;
+    int redir_err_to_out = 0;
+
+    for (int i = 0; i < raw_argc; i++) {
+        if (s_eq(raw_argv[i], "<") && i + 1 < raw_argc) {
+            redir_in = raw_argv[++i];
+        } else if (s_eq(raw_argv[i], ">>") && i + 1 < raw_argc) {
+            redir_out = raw_argv[++i];
+            redir_append = 1;
+        } else if (s_eq(raw_argv[i], ">") && i + 1 < raw_argc) {
+            redir_out = raw_argv[++i];
+            redir_append = 0;
+        } else if (s_eq(raw_argv[i], "2>&1")) {
+            redir_err_to_out = 1;
+        } else {
+            argv[argc++] = raw_argv[i];
+        }
+    }
     argv[argc] = NULL;
     if (argc == 0) return 0;
+
+    int saved_in = -1, saved_out = -1, saved_err = -1;
+    int rc = 0;
+    if (redir_in) {
+        char pbuf[128];
+        normalize_path(redir_in, pbuf, sizeof(pbuf));
+        long fd = syscall6(257, -100, (long)(uintptr_t)pbuf, 0 /* O_RDONLY */, 0, 0, 0);
+        if (fd < 0) {
+            puts_raw("sh: cannot open input: ");
+            puts_raw(pbuf);
+            puts_raw("\n");
+            return -1;
+        }
+        if (!in_pipeline_child) saved_in = (int)syscall3(32, 0, 0, 0);
+        syscall3(33, fd, 0, 0);
+        syscall3(3, fd, 0, 0);
+    }
+    if (redir_out) {
+        char pbuf[128];
+        normalize_path(redir_out, pbuf, sizeof(pbuf));
+        long flags = redir_append ? 0x441 /* O_WRONLY|O_CREAT|O_APPEND */ : 0x241 /* O_WRONLY|O_CREAT|O_TRUNC */;
+        long fd = syscall6(257, -100, (long)(uintptr_t)pbuf, flags, 0644, 0, 0);
+        if (fd < 0) {
+            if (saved_in >= 0) { syscall3(33, saved_in, 0, 0); syscall3(3, saved_in, 0, 0); }
+            puts_raw("sh: cannot open output: ");
+            puts_raw(pbuf);
+            puts_raw("\n");
+            return -1;
+        }
+        if (!in_pipeline_child) saved_out = (int)syscall3(32, 1, 0, 0);
+        syscall3(33, fd, 1, 0);
+        syscall3(3, fd, 0, 0);
+    }
+    if (redir_err_to_out) {
+        if (!in_pipeline_child) saved_err = (int)syscall3(32, 2, 0, 0);
+        syscall3(33, 1, 2, 0);
+    }
 
     if (s_ieq(argv[0], "help") || s_eq(argv[0], "?")) {
         puts_raw("Linux / Windows commands (FAT32 persistent):\n");
@@ -644,101 +939,122 @@ static int run_single_command(char *line, int in_pipeline_child) {
         puts_raw("  rmdir <d> | rd <d>         Remove empty directory\n");
         puts_raw("  cp <a> <b>| copy <a> <b>   Copy file\n");
         puts_raw("  mv <a> <b>| ren <a> <b>    Rename or move file/directory\n");
-        puts_raw("  echo <txt> [> <file>]      Print or write to file\n");
-        puts_raw("  cmd1 | cmd2 [| cmd3]       Multi-ABI anonymous pipe pipeline\n");
-        puts_raw("  ping <ip>                  ICMP echo (Linux ping socket)\n");
-        puts_raw("  http <ip> [path]           HTTP/1.0 GET over TCP port 80\n");
+        puts_raw("  echo <txt> [>|>> <file>]   Print or redirect output\n");
+        puts_raw("  export K=V | unset K | env Environment variables ($VAR, $?)\n");
+        puts_raw("  cmd & | jobs | fg [id]     Background job control\n");
+        puts_raw("  cmd1 | cmd2 [< f > f 2>&1] Multi-ABI pipes & redirections\n");
+        puts_raw("  ping <ip> | http <ip> [p]  ICMP / HTTP client\n");
         puts_raw("  nslookup <name> [server]   DNS A query over UDP (default 10.0.2.3)\n");
         puts_raw("  uname|ver, pwd|cd, clear|cls, exit|quit\n");
-        puts_raw("Apps: fb_demo.elf, win_gfx.exe, win_net.exe, mac_app.macho\n");
-        return 0;
+        puts_raw("Apps: edit, grep, wc, head, hexdump, roket-box, sysinfo, reg, findstr\n");
+        rc = 0;
+        goto done;
     }
-    if (s_ieq(argv[0], "uname") || s_ieq(argv[0], "ver")) return cmd_uname();
-    if (s_ieq(argv[0], "pwd")) return cmd_pwd();
-    if (s_ieq(argv[0], "cd")) return argc > 1 ? cmd_cd(argv[1]) : cmd_pwd();
-    if (s_ieq(argv[0], "ls")) return cmd_ls(argc > 1 ? argv[1] : ".", 0);
-    if (s_ieq(argv[0], "dir")) return cmd_ls(argc > 1 ? argv[1] : ".", 1);
+    if (s_ieq(argv[0], "export")) {
+        if (argc < 2) {
+            for (int i = 0; i < g_env_count; i++) {
+                puts_raw(g_env_buf[i]);
+                puts_raw("\n");
+            }
+        } else {
+            env_set(argv[1]);
+        }
+        rc = 0;
+        goto done;
+    }
+    if (s_ieq(argv[0], "unset")) {
+        if (argc >= 2) env_unset(argv[1]);
+        rc = 0;
+        goto done;
+    }
+    if (s_ieq(argv[0], "env")) {
+        for (int i = 0; i < g_env_count; i++) {
+            puts_raw(g_env_buf[i]);
+            puts_raw("\n");
+        }
+        rc = 0;
+        goto done;
+    }
+    if (s_ieq(argv[0], "jobs")) {
+        rc = cmd_jobs();
+        goto done;
+    }
+    if (s_ieq(argv[0], "fg")) {
+        rc = cmd_fg(argc > 1 ? argv[1] : NULL);
+        goto done;
+    }
+    if (s_ieq(argv[0], "uname") || s_ieq(argv[0], "ver")) { rc = cmd_uname(); goto done; }
+    if (s_ieq(argv[0], "pwd")) { rc = cmd_pwd(); goto done; }
+    if (s_ieq(argv[0], "cd")) { rc = argc > 1 ? cmd_cd(argv[1]) : cmd_pwd(); goto done; }
+    if (s_ieq(argv[0], "ls")) { rc = cmd_ls(argc > 1 ? argv[1] : ".", 0); goto done; }
+    if (s_ieq(argv[0], "dir")) { rc = cmd_ls(argc > 1 ? argv[1] : ".", 1); goto done; }
     if (s_ieq(argv[0], "cat") || s_ieq(argv[0], "type")) {
         if (argc < 2) {
-            if (s_ieq(argv[0], "cat")) return cmd_cat(NULL);
+            if (s_ieq(argv[0], "cat")) { rc = cmd_cat(NULL); goto done; }
             puts_raw("usage: type <file>\n");
-            return -1;
+            rc = -1;
+            goto done;
         }
-        return cmd_cat(argv[1]);
+        rc = cmd_cat(argv[1]);
+        goto done;
     }
     if (s_ieq(argv[0], "touch")) {
-        if (argc < 2) {
-            puts_raw("usage: touch <file>\n");
-            return -1;
-        }
-        return cmd_touch(argv[1]);
+        if (argc < 2) { puts_raw("usage: touch <file>\n"); rc = -1; goto done; }
+        rc = cmd_touch(argv[1]);
+        goto done;
     }
     if (s_ieq(argv[0], "mkdir") || s_ieq(argv[0], "md")) {
-        if (argc < 2) {
-            puts_raw("usage: mkdir/md <dir>\n");
-            return -1;
-        }
-        return cmd_mkdir(argv[1]);
+        if (argc < 2) { puts_raw("usage: mkdir/md <dir>\n"); rc = -1; goto done; }
+        rc = cmd_mkdir(argv[1]);
+        goto done;
     }
     if (s_ieq(argv[0], "rm") || s_ieq(argv[0], "del")) {
-        if (argc < 2) {
-            puts_raw("usage: rm/del <file>\n");
-            return -1;
-        }
-        return cmd_rm(argv[1], 0);
+        if (argc < 2) { puts_raw("usage: rm/del <file>\n"); rc = -1; goto done; }
+        rc = cmd_rm(argv[1], 0);
+        goto done;
     }
     if (s_ieq(argv[0], "rmdir") || s_ieq(argv[0], "rd")) {
-        if (argc < 2) {
-            puts_raw("usage: rmdir/rd <dir>\n");
-            return -1;
-        }
-        return cmd_rm(argv[1], 1);
+        if (argc < 2) { puts_raw("usage: rmdir/rd <dir>\n"); rc = -1; goto done; }
+        rc = cmd_rm(argv[1], 1);
+        goto done;
     }
     if (s_ieq(argv[0], "cp") || s_ieq(argv[0], "copy")) {
-        if (argc < 3) {
-            puts_raw("usage: cp/copy <src> <dst>\n");
-            return -1;
-        }
-        return cmd_cp(argv[1], argv[2]);
+        if (argc < 3) { puts_raw("usage: cp/copy <src> <dst>\n"); rc = -1; goto done; }
+        rc = cmd_cp(argv[1], argv[2]);
+        goto done;
     }
     if (s_ieq(argv[0], "mv") || s_ieq(argv[0], "ren")) {
-        if (argc < 3) {
-            puts_raw("usage: mv/ren <src> <dst>\n");
-            return -1;
-        }
-        return cmd_mv(argv[1], argv[2]);
+        if (argc < 3) { puts_raw("usage: mv/ren <src> <dst>\n"); rc = -1; goto done; }
+        rc = cmd_mv(argv[1], argv[2]);
+        goto done;
     }
-    if (s_ieq(argv[0], "echo")) return cmd_echo(argc, argv);
+    if (s_ieq(argv[0], "echo")) { rc = cmd_echo(argc, argv); goto done; }
     if (s_ieq(argv[0], "ping")) {
-        if (argc < 2) {
-            puts_raw("usage: ping <a.b.c.d>\n");
-            return -1;
-        }
-        return cmd_ping(argv[1]);
+        if (argc < 2) { puts_raw("usage: ping <a.b.c.d>\n"); rc = -1; goto done; }
+        rc = cmd_ping(argv[1]);
+        goto done;
     }
     if (s_ieq(argv[0], "http")) {
-        if (argc < 2) {
-            puts_raw("usage: http <a.b.c.d> [path]\n");
-            return -1;
-        }
-        return cmd_http(argv[1], argc > 2 ? argv[2] : "/");
+        if (argc < 2) { puts_raw("usage: http <a.b.c.d> [path]\n"); rc = -1; goto done; }
+        rc = cmd_http(argv[1], argc > 2 ? argv[2] : "/");
+        goto done;
     }
     if (s_ieq(argv[0], "nslookup")) {
-        if (argc < 2) {
-            puts_raw("usage: nslookup <name> [server]\n");
-            return -1;
-        }
-        return cmd_nslookup(argv[1], argc > 2 ? argv[2] : NULL);
+        if (argc < 2) { puts_raw("usage: nslookup <name> [server]\n"); rc = -1; goto done; }
+        rc = cmd_nslookup(argv[1], argc > 2 ? argv[2] : NULL);
+        goto done;
     }
     if (s_ieq(argv[0], "clear") || s_ieq(argv[0], "cls")) {
         char ff = 0x0C;
         syscall3(1, 1, (long)(uintptr_t)&ff, 1);
-        return 0;
+        rc = 0;
+        goto done;
     }
     if (s_ieq(argv[0], "exit") || s_ieq(argv[0], "quit")) sys_exit(0);
     if (argv[0][0] == '/' || argv[0][0] == '\\' || (argv[0][0] == '.' && argv[0][1] == '/')) {
         if (in_pipeline_child) cmd_exec_in_child(argv);
-        return cmd_exec(argv);
+        rc = cmd_exec(argv);
+        goto done;
     }
 
     // Search hybrid PATH (/bin, /c/Windows/System32, /boot) with optional .elf/.exe/.macho extension.
@@ -747,15 +1063,21 @@ static int run_single_command(char *line, int in_pipeline_child) {
         char *orig = argv[0];
         argv[0] = resolved;
         if (in_pipeline_child) cmd_exec_in_child(argv);
-        int rc = cmd_exec(argv);
+        rc = cmd_exec(argv);
         argv[0] = orig;
-        return rc;
+        goto done;
     }
 
     puts_raw("sh: unknown command: ");
     puts_raw(argv[0]);
     puts_raw(" (type 'help')\n");
-    return -1;
+    rc = -1;
+
+done:
+    if (saved_err >= 0) { syscall3(33, saved_err, 2, 0); syscall3(3, saved_err, 0, 0); }
+    if (saved_out >= 0) { syscall3(33, saved_out, 1, 0); syscall3(3, saved_out, 0, 0); }
+    if (saved_in >= 0) { syscall3(33, saved_in, 0, 0); syscall3(3, saved_in, 0, 0); }
+    return rc;
 }
 
 static int run_pipeline(char **stages, int stage_count) {
@@ -814,6 +1136,45 @@ static int run_pipeline(char **stages, int stage_count) {
 }
 
 static int run_line(char *line) {
+    // Detect trailing background operator `&` outside quotes.
+    size_t len = s_len(line);
+    while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t' || line[len - 1] == '\n' || line[len - 1] == '\r')) {
+        line[--len] = '\0';
+    }
+    int bg = 0;
+    if (len > 0 && line[len - 1] == '&' && (len == 1 || line[len - 2] != '>')) {
+        bg = 1;
+        line[--len] = '\0';
+        while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t')) line[--len] = '\0';
+    }
+    if (len == 0) return 0;
+
+    char bg_label[64];
+    s_copy(bg_label, line, sizeof(bg_label));
+    if (bg) {
+        long pid = syscall3(57, 0, 0, 0);
+        if (pid < 0) {
+            puts_raw("sh: fork failed\n");
+            g_last_rc = -1;
+            return -1;
+        }
+        if (pid == 0) {
+            int rc = run_line(line);
+            sys_exit(rc == 0 ? 0 : 1);
+        }
+        int jid = job_add(pid, bg_label);
+        char num[24];
+        puts_raw("[");
+        fmt_i64(num, sizeof(num), jid);
+        puts_raw(num);
+        puts_raw("] ");
+        fmt_i64(num, sizeof(num), pid);
+        puts_raw(num);
+        puts_raw("\n");
+        g_last_rc = 0;
+        return 0;
+    }
+
     char *stages[4];
     int stage_count = 0;
     char *seg_start = line;
@@ -832,6 +1193,7 @@ static int run_line(char *line) {
                 stages[stage_count++] = seg_start;
             } else {
                 puts_raw("sh: pipeline too long (max 4 stages)\n");
+                g_last_rc = -1;
                 return -1;
             }
             if (c == '\0') break;
@@ -839,19 +1201,73 @@ static int run_line(char *line) {
         }
     }
 
+    int rc;
     if (stage_count <= 1) {
-        return run_single_command(line, 0);
+        rc = run_single_command(line, 0);
+    } else {
+        for (int i = 0; i < stage_count; i++) {
+            if (stages[i][0] == '\0') {
+                puts_raw("sh: invalid empty stage in pipeline\n");
+                g_last_rc = -1;
+                return -1;
+            }
+        }
+        rc = run_pipeline(stages, stage_count);
     }
-    for (int i = 0; i < stage_count; i++) {
-        if (stages[i][0] == '\0') {
-            puts_raw("sh: invalid empty stage in pipeline\n");
-            return -1;
+    g_last_rc = rc;
+    return rc;
+}
+
+#define MAX_HISTORY 16
+static char g_hist[MAX_HISTORY][128];
+static int g_hist_count = 0;
+
+static void set_tty_raw_noecho(void) {
+    uint8_t tio[36];
+    for (int i = 0; i < 36; i++) tio[i] = 0;
+    tio[17 + 6] = 1; /* VMIN = 1 */
+    syscall3(16, 0, 0x5402, (long)(uintptr_t)tio);
+}
+
+static void hist_push(const char *line) {
+    if (!line[0]) return;
+    if (g_hist_count > 0 && s_eq(g_hist[g_hist_count - 1], line)) return;
+    if (g_hist_count < MAX_HISTORY) {
+        s_copy(g_hist[g_hist_count++], line, 128);
+    } else {
+        for (int i = 1; i < MAX_HISTORY; i++) {
+            s_copy(g_hist[i - 1], g_hist[i], 128);
+        }
+        s_copy(g_hist[MAX_HISTORY - 1], line, 128);
+    }
+}
+
+static void try_tab_complete(char *line, size_t *pos, size_t cap) {
+    size_t start = *pos;
+    while (start > 0 && line[start - 1] != ' ' && line[start - 1] != '\t') start--;
+    const char *pfx = &line[start];
+    size_t plen = *pos - start;
+    if (plen == 0) return;
+
+    static const char *const builtins[] = {
+        "help", "uname", "ver", "pwd", "cd", "ls", "dir", "cat", "type",
+        "touch", "mkdir", "rm", "rmdir", "cp", "mv", "echo", "export",
+        "unset", "env", "jobs", "fg", "ping", "http", "nslookup", "clear", "exit", NULL
+    };
+    for (int i = 0; builtins[i]; i++) {
+        if (s_starts_with(builtins[i], pfx)) {
+            const char *rest = builtins[i] + plen;
+            for (size_t k = 0; rest[k] && *pos + 1 < cap; k++) {
+                line[(*pos)++] = rest[k];
+                syscall3(1, 1, (long)(uintptr_t)&rest[k], 1);
+            }
+            return;
         }
     }
-    return run_pipeline(stages, stage_count);
 }
 
 __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
+    init_env();
     uint64_t argc = initial_sp[0];
     char **argv = (char **)(initial_sp + 1);
 
@@ -901,6 +1317,17 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         char l43[] = "sysinfo | findstr ProductName";
         char l44[] = "reg add HKLM\\Software\\Roket\\Cli /v Status /t REG_SZ /d phase6-ok";
         char l45[] = "reg query HKLM\\Software\\Roket\\Cli /v Status | grep phase6-ok";
+        char l46[] = "export ROKET_VAR=hello-env";
+        char l47[] = "env | grep ROKET_VAR=hello-env";
+        char l48[] = "echo $ROKET_VAR | grep hello-env";
+        char l49[] = "echo line1 > /tmp/sh_redir.txt";
+        char l50[] = "echo line2 >> /tmp/sh_redir.txt";
+        char l51[] = "wc -l < /tmp/sh_redir.txt | grep 2";
+        char l52[] = "ls /no_such_dir_xyz 2>&1 | grep cannot";
+        char l53[] = "roket-box wc /etc/os-release &";
+        char l54[] = "fg";
+        char l55[] = "jobs";
+        char l56[] = "pty_test";
         if (run_line(l1) != 0) sys_exit(1);
         if (run_line(l2) != 0) sys_exit(2);
         if (run_line(l3) != 0) sys_exit(3);
@@ -946,7 +1373,18 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l43) != 0) sys_exit(43);
         if (run_line(l44) != 0) sys_exit(44);
         if (run_line(l45) != 0) sys_exit(45);
-        puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite)\n");
+        if (run_line(l46) != 0) sys_exit(46);
+        if (run_line(l47) != 0) sys_exit(47);
+        if (run_line(l48) != 0) sys_exit(48);
+        if (run_line(l49) != 0) sys_exit(49);
+        if (run_line(l50) != 0) sys_exit(50);
+        if (run_line(l51) != 0) sys_exit(51);
+        if (run_line(l52) != 0) sys_exit(52);
+        if (run_line(l53) != 0) sys_exit(53);
+        if (run_line(l54) != 0) sys_exit(54);
+        if (run_line(l55) != 0) sys_exit(55);
+        if (run_line(l56) != 0) sys_exit(56);
+        puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs)\n");
         sys_exit(0);
     }
 
@@ -964,32 +1402,70 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
             puts_raw("roket> ");
         }
         size_t pos = 0;
+        int hist_idx = g_hist_count;
+        set_tty_raw_noecho();
         while (pos + 1 < sizeof(line)) {
             char ch = 0;
             long n = syscall3(0, 0, (long)(uintptr_t)&ch, 1);
-            if (n == -4) {
+            if (n == -4 || ch == 0x03) {
+                puts_raw("^C\n");
                 pos = 0;
                 break;
             }
             if (n == -11) {
-                restore_shell_tty();
+                set_tty_raw_noecho();
                 continue;
             }
             if (n <= 0) break;
-            if (ch == '\n' || ch == '\r') break;
+            if (ch == '\n' || ch == '\r') {
+                puts_raw("\n");
+                break;
+            }
             if (ch == '\b' || ch == 127) {
                 if (pos > 0) {
                     pos--;
-                    char bs = 0x08;
-                    syscall3(1, 1, (long)(uintptr_t)&bs, 1);
+                    puts_raw("\b \b");
+                }
+                continue;
+            }
+            if (ch == '\t') {
+                line[pos] = '\0';
+                try_tab_complete(line, &pos, sizeof(line));
+                continue;
+            }
+            if (ch == 0x1B) {
+                char seq0 = 0, seq1 = 0;
+                if (syscall3(0, 0, (long)(uintptr_t)&seq0, 1) == 1 && seq0 == '[' &&
+                    syscall3(0, 0, (long)(uintptr_t)&seq1, 1) == 1) {
+                    if (seq1 == 'A' && hist_idx > 0) {
+                        hist_idx--;
+                        while (pos > 0) { pos--; puts_raw("\b \b"); }
+                        s_copy(line, g_hist[hist_idx], sizeof(line));
+                        pos = s_len(line);
+                        puts_raw(line);
+                    } else if (seq1 == 'B' && hist_idx < g_hist_count) {
+                        hist_idx++;
+                        while (pos > 0) { pos--; puts_raw("\b \b"); }
+                        if (hist_idx < g_hist_count) {
+                            s_copy(line, g_hist[hist_idx], sizeof(line));
+                            pos = s_len(line);
+                            puts_raw(line);
+                        } else {
+                            line[0] = '\0';
+                            pos = 0;
+                        }
+                    }
                 }
                 continue;
             }
             if (ch >= 0x20 && ch <= 0x7E) {
                 line[pos++] = ch;
+                syscall3(1, 1, (long)(uintptr_t)&ch, 1);
             }
         }
+        restore_shell_tty();
         line[pos] = '\0';
+        hist_push(line);
         run_line(line);
     }
 }

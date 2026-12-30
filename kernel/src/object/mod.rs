@@ -7,6 +7,8 @@ use crate::drivers::serial;
 use crate::error::KernelError;
 use crate::sync::spinlock::SpinLock;
 
+pub mod pty;
+
 /// Neutral handle index inside a process's `ObjectTable`.
 ///
 /// Subsystems apply their own numbering policy on top of `HandleId` (e.g.
@@ -238,6 +240,18 @@ pub trait KernelObject: Send + Sync {
     }
 
     fn console_size(&self) -> Result<(u16, u16), KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn set_console_size(&self, _cols: u16, _rows: u16) -> Result<(), KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn pty_id(&self) -> Result<u32, KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn pty_set_locked(&self, _locked: bool) -> Result<(), KernelError> {
         Err(KernelError::NotSupported)
     }
 }
