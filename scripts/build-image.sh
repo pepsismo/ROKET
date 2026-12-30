@@ -60,6 +60,8 @@ USER_ROKET_BOX_ELF="$USER_LINUX_DIR/roket-box.elf"
 USER_POSIX_SH_ELF="$USER_LINUX_DIR/sh"
 USER_PTY_TEST_ELF="$USER_LINUX_DIR/pty_test.elf"
 USER_IPC_TEST_ELF="$USER_LINUX_DIR/ipc_test.elf"
+USER_SYSTEMD_ELF="$USER_LINUX_DIR/roket-systemd.elf"
+USER_SYSTEMCTL_ELF="$USER_LINUX_DIR/systemctl.elf"
 USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
 EDIT_SRC="${EDIT_SRC:-$HOME/Projects/refs/edit/target/x86_64-unknown-linux-musl/release/edit}"
 USER_WIN_EXE="$USER_LINUX_DIR/hello_win.exe"
@@ -72,9 +74,12 @@ USER_WIN_NET_EXE="$USER_LINUX_DIR/win_net.exe"
 USER_WIN_SYSINFO_EXE="$USER_LINUX_DIR/sysinfo.exe"
 USER_WIN_REG_EXE="$USER_LINUX_DIR/reg.exe"
 USER_WIN_FINDSTR_EXE="$USER_LINUX_DIR/findstr.exe"
+USER_WIN_SERVICES_EXE="$USER_LINUX_DIR/services.exe"
+USER_WIN_SC_EXE="$USER_LINUX_DIR/sc.exe"
 USER_MAC_BIN="$USER_LINUX_DIR/hello_mac.macho"
 USER_MAC_DYLIB="$USER_LINUX_DIR/libroket.dylib"
 USER_MAC_C_BIN="$USER_LINUX_DIR/mac_app.macho"
+USER_MAC_LAUNCHD_BIN="$USER_LINUX_DIR/launchd.macho"
 mkdir -p "$USER_LINUX_DIR"
 echo "[BUILD] Compilando binarios de prueba Linux ELF64 (hello, c_app, roket-sh, fb_demo, libroket.so, ld-roket.so, dyn_app)..."
 as --64 "$ROOT_DIR/userland/tests/linux/hello.S" -o "$USER_LINUX_DIR/hello.o"
@@ -128,6 +133,12 @@ gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/linux/ipc_test.c" -o "$USER_IPC_TEST_ELF"
+gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
+    -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+    "$ROOT_DIR/userland/init/roket_systemd.c" -o "$USER_SYSTEMD_ELF"
+gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
+    -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+    "$ROOT_DIR/userland/init/systemctl.c" -o "$USER_SYSTEMCTL_ELF"
 
 MINGW_CC="$(command -v x86_64-w64-mingw32-gcc || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-gcc)"
 MINGW_DLLTOOL="$(command -v x86_64-w64-mingw32-dlltool || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-dlltool)"
@@ -180,6 +191,14 @@ echo "[BUILD] Compilando utilidades CLI Win32 (sysinfo.exe, reg.exe, findstr.exe
     -Wl,--dynamicbase \
     -o "$USER_WIN_FINDSTR_EXE" "$ROOT_DIR/userland/utils/win32/findstr.c" \
     "$USER_LINUX_DIR/libkernel32.a"
+"$MINGW_CC" -O2 -nostdlib -fno-builtin -fno-stack-protector -e _start \
+    -Wl,--dynamicbase \
+    -o "$USER_WIN_SERVICES_EXE" "$ROOT_DIR/userland/init/services.c" \
+    "$USER_LINUX_DIR/libadvapi32.a" "$USER_LINUX_DIR/libkernel32.a"
+"$MINGW_CC" -O2 -nostdlib -fno-builtin -fno-stack-protector -e _start \
+    -Wl,--dynamicbase \
+    -o "$USER_WIN_SC_EXE" "$ROOT_DIR/userland/init/sc.c" \
+    "$USER_LINUX_DIR/libadvapi32.a" "$USER_LINUX_DIR/libkernel32.a"
 
 echo "[BUILD] Compilando binarios de prueba macOS Mach-O 64-bit (hello_mac.macho, libroket.dylib, mac_app.macho)..."
 as --64 "$ROOT_DIR/userland/tests/macos/hello_mac.S" -o "$USER_LINUX_DIR/hello_mac.o"
@@ -195,6 +214,11 @@ gcc -O2 -nostdlib -fno-builtin -fPIC -fno-plt -fno-stack-protector \
     "$ROOT_DIR/userland/tests/macos/mac_app.c" -o "$USER_LINUX_DIR/mac_app.elf"
 python3 "$ROOT_DIR/userland/tests/macos/elf_to_macho.py" --load-dylib /usr/lib/libroket.dylib \
     "$USER_LINUX_DIR/mac_app.elf" "$USER_MAC_C_BIN"
+gcc -O2 -nostdlib -fno-builtin -fPIC -fno-plt -fno-stack-protector \
+    -Wl,--build-id=none -Wl,-z,separate-code -Wl,-T,"$ROOT_DIR/userland/tests/macos/mac_app.ld" -Wl,-z,max-page-size=0x1000 \
+    "$ROOT_DIR/userland/init/launchd_mac.c" -o "$USER_LINUX_DIR/launchd_mac.elf"
+python3 "$ROOT_DIR/userland/tests/macos/elf_to_macho.py" \
+    "$USER_LINUX_DIR/launchd_mac.elf" "$USER_MAC_LAUNCHD_BIN"
 
 mkdir -p "$BUILD_DIR"
 
@@ -256,7 +280,8 @@ rm -f "$UEFI_IMG"
 dd if=/dev/zero of="$UEFI_IMG" bs=1M count=64 status=none
 mkfs.fat -F 32 -n ROKET "$UEFI_IMG" >/dev/null
 mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
-    ::/bin ::/lib ::/usr ::/usr/lib ::/etc ::/home ::/home/roket \
+    ::/bin ::/lib ::/usr ::/usr/lib ::/etc ::/etc/systemd ::/etc/systemd/system \
+    ::/Library ::/Library/LaunchDaemons ::/home ::/home/roket \
     ::/c ::/c/Windows ::/c/Windows/System32 ::/c/Windows/System32/config "::/c/Program Files" ::/c/Users ::/c/Users/roket ::/c/Temp
 
 # /boot: exclusivamente bootloader y kernel
@@ -288,6 +313,32 @@ mcopy -i "$UEFI_IMG" "$USER_ROKET_BOX_ELF" ::/bin/roket-box.elf
 mcopy -i "$UEFI_IMG" "$USER_POSIX_SH_ELF" ::/bin/sh
 mcopy -i "$UEFI_IMG" "$USER_PTY_TEST_ELF" ::/bin/pty_test.elf
 mcopy -i "$UEFI_IMG" "$USER_IPC_TEST_ELF" ::/bin/ipc_test.elf
+mcopy -i "$UEFI_IMG" "$USER_SYSTEMD_ELF" ::/bin/roket-systemd.elf
+mcopy -i "$UEFI_IMG" "$USER_SYSTEMCTL_ELF" ::/bin/systemctl.elf
+cat > "$BUILD_DIR/roket-motd.service" << 'EOF'
+[Unit]
+Description=Roket MOTD Banner Service
+[Service]
+ExecStart=/bin/hello.elf
+EOF
+cat > "$BUILD_DIR/roket-wayland.service" << 'EOF'
+[Unit]
+Description=Roket Wayland Compositor
+[Service]
+ExecStart=/bin/roket-wayland.elf
+EOF
+cat > "$BUILD_DIR/com.roket.agent.plist" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.roket.agent</string>
+  <key>ProgramArguments</key><array><string>/bin/hello_mac.macho</string></array>
+</dict>
+</plist>
+EOF
+mcopy -i "$UEFI_IMG" "$BUILD_DIR/roket-motd.service" ::/etc/systemd/system/roket-motd.service
+mcopy -i "$UEFI_IMG" "$BUILD_DIR/roket-wayland.service" ::/etc/systemd/system/roket-wayland.service
+mcopy -i "$UEFI_IMG" "$BUILD_DIR/com.roket.agent.plist" ::/Library/LaunchDaemons/com.roket.agent.plist
 cat > "$BUILD_DIR/demo.sh" << 'EOF'
 #!/bin/sh
 # Roket hybrid POSIX script demo
@@ -309,6 +360,7 @@ if [[ -f "$USER_EDIT_ELF" ]]; then
 fi
 mcopy -i "$UEFI_IMG" "$USER_MAC_BIN" ::/bin/hello_mac.macho
 mcopy -i "$UEFI_IMG" "$USER_MAC_C_BIN" ::/bin/mac_app.macho
+mcopy -i "$UEFI_IMG" "$USER_MAC_LAUNCHD_BIN" ::/bin/launchd.macho
 mcopy -i "$UEFI_IMG" "$USER_LD_ROKET_SO" ::/lib/ld-roket.so
 mcopy -i "$UEFI_IMG" "$USER_LIBROKET_SO" ::/lib/libroket.so
 mcopy -i "$UEFI_IMG" "$USER_MAC_DYLIB" ::/usr/lib/libroket.dylib
@@ -325,6 +377,8 @@ mcopy -i "$UEFI_IMG" "$USER_WIN_NET_EXE" ::/c/Windows/System32/win_net.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_SYSINFO_EXE" ::/c/Windows/System32/sysinfo.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_REG_EXE" ::/c/Windows/System32/reg.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_FINDSTR_EXE" ::/c/Windows/System32/findstr.exe
+mcopy -i "$UEFI_IMG" "$USER_WIN_SERVICES_EXE" ::/c/Windows/System32/services.exe
+mcopy -i "$UEFI_IMG" "$USER_WIN_SC_EXE" ::/c/Windows/System32/sc.exe
 
 # 2. Disco secundario ext4 (16 MiB) montado en /mnt/ext4
 if command -v mkfs.ext4 >/dev/null 2>&1; then
@@ -349,7 +403,8 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         rm -rf "$ISO_ROOT" "$ISO_OUT"
         mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT" \
             "$ISO_ROOT/bin" "$ISO_ROOT/lib" "$ISO_ROOT/usr/lib" \
-            "$ISO_ROOT/etc" "$ISO_ROOT/home/roket" \
+            "$ISO_ROOT/etc" "$ISO_ROOT/etc/systemd/system" \
+            "$ISO_ROOT/Library/LaunchDaemons" "$ISO_ROOT/home/roket" \
             "$ISO_ROOT/c/Windows/System32/config" "$ISO_ROOT/c/Program Files" \
             "$ISO_ROOT/c/Users/roket" "$ISO_ROOT/c/Temp"
 
@@ -382,6 +437,11 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_POSIX_SH_ELF" "$ISO_ROOT/bin/sh"
         cp "$USER_PTY_TEST_ELF" "$ISO_ROOT/bin/pty_test.elf"
         cp "$USER_IPC_TEST_ELF" "$ISO_ROOT/bin/ipc_test.elf"
+        cp "$USER_SYSTEMD_ELF" "$ISO_ROOT/bin/roket-systemd.elf"
+        cp "$USER_SYSTEMCTL_ELF" "$ISO_ROOT/bin/systemctl.elf"
+        cp "$BUILD_DIR/roket-motd.service" "$ISO_ROOT/etc/systemd/system/roket-motd.service"
+        cp "$BUILD_DIR/roket-wayland.service" "$ISO_ROOT/etc/systemd/system/roket-wayland.service"
+        cp "$BUILD_DIR/com.roket.agent.plist" "$ISO_ROOT/Library/LaunchDaemons/com.roket.agent.plist"
         cp "$BUILD_DIR/demo.sh" "$ISO_ROOT/home/roket/demo.sh"
         if [[ -f "$USER_EDIT_ELF" ]]; then
             cp "$USER_EDIT_ELF" "$ISO_ROOT/bin/edit.elf"
@@ -389,6 +449,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         fi
         cp "$USER_MAC_BIN" "$ISO_ROOT/bin/hello_mac.macho"
         cp "$USER_MAC_C_BIN" "$ISO_ROOT/bin/mac_app.macho"
+        cp "$USER_MAC_LAUNCHD_BIN" "$ISO_ROOT/bin/launchd.macho"
         cp "$USER_LD_ROKET_SO" "$ISO_ROOT/lib/ld-roket.so"
         cp "$USER_LIBROKET_SO" "$ISO_ROOT/lib/libroket.so"
         cp "$USER_MAC_DYLIB" "$ISO_ROOT/usr/lib/libroket.dylib"
@@ -404,6 +465,8 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_WIN_SYSINFO_EXE" "$ISO_ROOT/c/Windows/System32/sysinfo.exe"
         cp "$USER_WIN_REG_EXE" "$ISO_ROOT/c/Windows/System32/reg.exe"
         cp "$USER_WIN_FINDSTR_EXE" "$ISO_ROOT/c/Windows/System32/findstr.exe"
+        cp "$USER_WIN_SERVICES_EXE" "$ISO_ROOT/c/Windows/System32/services.exe"
+        cp "$USER_WIN_SC_EXE" "$ISO_ROOT/c/Windows/System32/sc.exe"
 
         xorriso -as mkisofs -R -r -J \
             -b boot/limine/limine-bios-cd.bin \
