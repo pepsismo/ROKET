@@ -19,8 +19,8 @@
 #include "wlr-layer-shell-unstable-v1-server-protocol.h"
 
 #define MAX_INPUT_FDS 4
-#define MAX_SURFACES  16
-#define MAX_CLIENTS   16
+#define MAX_SURFACES  64
+#define MAX_CLIENTS   32
 
 struct roket_fb_fix_screeninfo {
     char id[16];
@@ -54,6 +54,7 @@ struct compositor_surface {
     struct wl_resource *surface_res;
     struct wl_resource *xdg_surface_res;
     struct wl_resource *xdg_toplevel_res;
+    struct wl_resource *xdg_popup_res;
     struct wl_resource *layer_surface_res;
     struct wl_resource *pending_buffer;
     struct wl_resource *pending_frame_cb;
@@ -693,7 +694,61 @@ static const struct xdg_toplevel_interface g_toplevel_impl = {
     .set_minimized = toplevel_noop,
 };
 
+/* ---- xdg_positioner ---- */
+static void pos_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static void pos_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)w; (void)h;
+}
+static void pos_set_anchor_rect(struct wl_client *c, struct wl_resource *r,
+                                int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+}
+static void pos_set_uint(struct wl_client *c, struct wl_resource *r, uint32_t v) {
+    (void)c; (void)r; (void)v;
+}
+static void pos_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
+    (void)c; (void)r; (void)x; (void)y;
+}
+static const struct xdg_positioner_interface g_positioner_impl = {
+    .destroy = pos_destroy,
+    .set_size = pos_set_size,
+    .set_anchor_rect = pos_set_anchor_rect,
+    .set_anchor = pos_set_uint,
+    .set_gravity = pos_set_uint,
+    .set_constraint_adjustment = pos_set_uint,
+    .set_offset = pos_set_offset,
+};
+
+/* ---- xdg_popup ---- */
+static void xdg_popup_destroy_cb(struct wl_resource *r) {
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s && s->xdg_popup_res == r) s->xdg_popup_res = NULL;
+}
+static void popup_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static void popup_grab(struct wl_client *c, struct wl_resource *r,
+                       struct wl_resource *seat, uint32_t serial) {
+    (void)c; (void)r; (void)seat; (void)serial;
+}
+static const struct xdg_popup_interface g_popup_impl = {
+    .destroy = popup_destroy,
+    .grab = popup_grab,
+};
+
 /* ---- xdg_surface ---- */
+static void xdg_surface_destroy_cb(struct wl_resource *r) {
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s && s->xdg_surface_res == r) s->xdg_surface_res = NULL;
+}
+static void xdg_toplevel_destroy_cb(struct wl_resource *r) {
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s && s->xdg_toplevel_res == r) s->xdg_toplevel_res = NULL;
+}
 static void xdg_surface_destroy(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     wl_resource_destroy(r);
@@ -705,7 +760,7 @@ static void xdg_surface_get_toplevel(struct wl_client *c, struct wl_resource *r,
         wl_client_post_no_memory(c);
         return;
     }
-    wl_resource_set_implementation(tl, &g_toplevel_impl, s, NULL);
+    wl_resource_set_implementation(tl, &g_toplevel_impl, s, xdg_toplevel_destroy_cb);
     if (s) {
         s->role = ROLE_TOPLEVEL;
         s->xdg_toplevel_res = tl;
@@ -714,7 +769,20 @@ static void xdg_surface_get_toplevel(struct wl_client *c, struct wl_resource *r,
 }
 static void xdg_surface_get_popup(struct wl_client *c, struct wl_resource *r, uint32_t id,
                                   struct wl_resource *parent, struct wl_resource *pos) {
-    (void)c; (void)r; (void)id; (void)parent; (void)pos;
+    (void)parent;
+    (void)pos;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    struct wl_resource *popup = wl_resource_create(c, &xdg_popup_interface, wl_resource_get_version(r), id);
+    if (!popup) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(popup, &g_popup_impl, s, xdg_popup_destroy_cb);
+    if (s) {
+        s->xdg_popup_res = popup;
+        xdg_popup_send_configure(popup, 0, 0, 200, 80);
+        xdg_surface_send_configure(r, next_serial());
+    }
 }
 static void xdg_surface_set_window_geometry(struct wl_client *c, struct wl_resource *r,
                                             int32_t x, int32_t y, int32_t w, int32_t h) {
@@ -739,7 +807,11 @@ static void wm_base_destroy(struct wl_client *c, struct wl_resource *r) {
 }
 static void wm_base_create_positioner(struct wl_client *c, struct wl_resource *r, uint32_t id) {
     struct wl_resource *p = wl_resource_create(c, &xdg_positioner_interface, wl_resource_get_version(r), id);
-    if (!p) wl_client_post_no_memory(c);
+    if (!p) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(p, &g_positioner_impl, NULL, NULL);
 }
 static void wm_base_get_xdg_surface(struct wl_client *c, struct wl_resource *r, uint32_t id,
                                     struct wl_resource *surface_res) {
@@ -749,7 +821,7 @@ static void wm_base_get_xdg_surface(struct wl_client *c, struct wl_resource *r, 
         wl_client_post_no_memory(c);
         return;
     }
-    wl_resource_set_implementation(xs, &g_xdg_surface_impl, s, NULL);
+    wl_resource_set_implementation(xs, &g_xdg_surface_impl, s, xdg_surface_destroy_cb);
     if (s) s->xdg_surface_res = xs;
 }
 static void wm_base_pong(struct wl_client *c, struct wl_resource *r, uint32_t serial) {
@@ -863,6 +935,11 @@ static const struct zwlr_layer_surface_v1_interface g_layer_surf_impl = {
     .set_layer = layer_surf_set_layer,
 };
 
+static void layer_surface_destroy_cb(struct wl_resource *r) {
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s && s->layer_surface_res == r) s->layer_surface_res = NULL;
+}
+
 static void layer_shell_get_layer_surface(struct wl_client *c, struct wl_resource *r,
                                           uint32_t id, struct wl_resource *surface_res,
                                           struct wl_resource *output_res, uint32_t layer,
@@ -876,7 +953,7 @@ static void layer_shell_get_layer_surface(struct wl_client *c, struct wl_resourc
         wl_client_post_no_memory(c);
         return;
     }
-    wl_resource_set_implementation(ls, &g_layer_surf_impl, s, NULL);
+    wl_resource_set_implementation(ls, &g_layer_surf_impl, s, layer_surface_destroy_cb);
     if (s) {
         s->role = ROLE_LAYER;
         s->layer = layer;
@@ -1092,6 +1169,10 @@ static const struct wl_surface_interface g_surface_impl = {
 static void surface_destroy_cb(struct wl_resource *r) {
     struct compositor_surface *s = wl_resource_get_user_data(r);
     if (!s) return;
+    if (s->xdg_popup_res) wl_resource_set_user_data(s->xdg_popup_res, NULL);
+    if (s->xdg_toplevel_res) wl_resource_set_user_data(s->xdg_toplevel_res, NULL);
+    if (s->xdg_surface_res) wl_resource_set_user_data(s->xdg_surface_res, NULL);
+    if (s->layer_surface_res) wl_resource_set_user_data(s->layer_surface_res, NULL);
     remove_surface(s);
     if (g_state.pointer_focus_surf == s) g_state.pointer_focus_surf = NULL;
     if (g_state.kb_focus_surf == s) g_state.kb_focus_surf = NULL;
@@ -1509,14 +1590,15 @@ int main(int argc, char **argv) {
             int status = 0;
             if (waitpid(demo_pid, &status, WNOHANG) == demo_pid) {
                 demo_pid = -1;
-                if (g_state.demo_mode || (g_state.test_mode && !g_state.done)) {
-                    if (g_state.test_mode && !g_state.done) {
-                        fprintf(stderr, "roket-compositor: demo client exited early (status=%d)\n", status);
-                        rc = 7;
-                    }
+                if (g_state.test_mode && !g_state.done) {
+                    fprintf(stderr, "roket-compositor: demo client exited early (status=%d)\n", status);
+                    rc = 7;
                     break;
                 }
             }
+        }
+        if (g_state.demo_mode && demo_pid < 0 && g_state.toplevel_frames > 0 && find_top_toplevel() == NULL) {
+            break;
         }
     }
 
