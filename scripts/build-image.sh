@@ -82,6 +82,8 @@ USER_GTK_PREREQS_TEST_ELF="$USER_LINUX_DIR/gtk_prereqs_test.elf"
 USER_GTK3_TEST_ELF="$USER_LINUX_DIR/gtk3_test.elf"
 USER_ROKET_COMPOSITOR_ELF="$USER_LINUX_DIR/roket-compositor.elf"
 USER_ROKET_PANEL_ELF="$USER_LINUX_DIR/roket-panel.elf"
+USER_ROKET_SESSION_ELF="$USER_LINUX_DIR/roket-session.elf"
+USER_XFCONFD_ELF="$USER_LINUX_DIR/xfconfd.elf"
 USER_GTK_WINDOW_DEMO_ELF="$USER_LINUX_DIR/gtk_window_demo.elf"
 USER_XFCE4UI_TEST_ELF="$USER_LINUX_DIR/xfce4ui_test.elf"
 USER_XFCE4_ABOUT_ELF="$USER_LINUX_DIR/xfce4-about.elf"
@@ -349,12 +351,13 @@ rm -f "$UEFI_IMG"
 dd if=/dev/zero of="$UEFI_IMG" bs=1M count=64 status=none
 mkfs.fat -F 32 -n ROKET "$UEFI_IMG" >/dev/null
 mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
-    ::/bin ::/lib ::/usr ::/usr/lib ::/usr/share ::/usr/share/fonts \
+    ::/bin ::/lib ::/usr ::/usr/lib ::/usr/lib/xfce4 ::/usr/lib/xfce4/xfconf \
+    ::/usr/share ::/usr/share/fonts \
     ::/usr/share/icons ::/usr/share/icons/default ::/usr/share/icons/default/cursors \
     ::/usr/share/X11 ::/usr/share/X11/xkb \
     ::/usr/share/X11/xkb/rules ::/usr/share/X11/xkb/keycodes \
     ::/usr/share/X11/xkb/types ::/usr/share/X11/xkb/compat ::/usr/share/X11/xkb/symbols \
-    ::/etc ::/etc/fonts ::/etc/systemd ::/etc/systemd/system \
+    ::/etc ::/etc/dbus-1 ::/etc/fonts ::/etc/systemd ::/etc/systemd/system \
     ::/run ::/run/dbus \
     ::/Library ::/Library/LaunchDaemons ::/home ::/home/roket \
     ::/c ::/c/Windows ::/c/Windows/System32 ::/c/Windows/System32/config "::/c/Program Files" ::/c/Users ::/c/Users/roket ::/c/Temp
@@ -426,6 +429,10 @@ if [[ -f "$USER_GLIB_TEST_ELF" ]]; then
     if [[ -f "$USER_LINUX_DIR/xfconf-query.elf" ]]; then
         mcopy -i "$UEFI_IMG" "$USER_LINUX_DIR/xfconf-query.elf" ::/bin/xfconf-query.elf
     fi
+    if [[ -f "$USER_XFCONFD_ELF" ]]; then
+        mcopy -i "$UEFI_IMG" "$USER_XFCONFD_ELF" ::/usr/lib/xfce4/xfconf/xfconfd
+        mcopy -i "$UEFI_IMG" "$USER_XFCONFD_ELF" ::/bin/xfconfd.elf
+    fi
     for libname in libwayland-client.so.0 libwayland-server.so.0 libpixman-1.so.0 libcairo.so.2 libcairo-gobject.so.2; do
         if [[ -f "$USER_LINUX_DIR/libs/$libname" ]]; then
             mcopy -i "$UEFI_IMG" "$USER_LINUX_DIR/libs/$libname" "::/usr/lib/$libname"
@@ -472,6 +479,9 @@ if [[ -f "$USER_GLIB_TEST_ELF" ]]; then
     if [[ -f "$USER_ROKET_PANEL_ELF" ]]; then
         mcopy -i "$UEFI_IMG" "$USER_ROKET_PANEL_ELF" ::/bin/roket-panel.elf
     fi
+    if [[ -f "$USER_ROKET_SESSION_ELF" ]]; then
+        mcopy -i "$UEFI_IMG" "$USER_ROKET_SESSION_ELF" ::/bin/roket-session.elf
+    fi
     if [[ -f "$USER_GTK_WINDOW_DEMO_ELF" ]]; then
         mcopy -i "$UEFI_IMG" "$USER_GTK_WINDOW_DEMO_ELF" ::/bin/gtk_window_demo.elf
     fi
@@ -511,6 +521,30 @@ cat > "$BUILD_DIR/fonts.conf" << 'EOF'
 <?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd"><fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fc-cache</cachedir></fontconfig>
 EOF
 mcopy -i "$UEFI_IMG" "$BUILD_DIR/fonts.conf" ::/etc/fonts/fonts.conf
+cat > "$BUILD_DIR/roket-session.conf" << 'EOF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=/tmp/roket-dbus-session</listen>
+  <auth>EXTERNAL</auth>
+  <auth>ANONYMOUS</auth>
+  <allow_anonymous/>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+mcopy -i "$UEFI_IMG" "$BUILD_DIR/roket-session.conf" ::/etc/dbus-1/roket-session.conf
+cat > "$BUILD_DIR/roket-session.service" << 'EOF'
+[Unit]
+Description=Roket XFCE/Wayland Graphical Session
+[Service]
+ExecStart=/bin/roket-session.elf
+EOF
+mcopy -i "$UEFI_IMG" "$BUILD_DIR/roket-session.service" ::/etc/systemd/system/roket-session.service
 cat > "$BUILD_DIR/seatd.service" << 'EOF'
 [Unit]
 Description=Roket Seat Management Daemon
@@ -612,8 +646,8 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         echo "[BUILD] Generando ISO híbrida en $ISO_OUT..."
         rm -rf "$ISO_ROOT" "$ISO_OUT"
         mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT" \
-            "$ISO_ROOT/bin" "$ISO_ROOT/lib" "$ISO_ROOT/usr/lib" "$ISO_ROOT/usr/share/fonts" "$ISO_ROOT/usr/share/X11/xkb" \
-            "$ISO_ROOT/etc" "$ISO_ROOT/etc/fonts" "$ISO_ROOT/etc/systemd/system" \
+            "$ISO_ROOT/bin" "$ISO_ROOT/lib" "$ISO_ROOT/usr/lib" "$ISO_ROOT/usr/lib/xfce4/xfconf" "$ISO_ROOT/usr/share/fonts" "$ISO_ROOT/usr/share/X11/xkb" \
+            "$ISO_ROOT/etc" "$ISO_ROOT/etc/dbus-1" "$ISO_ROOT/etc/fonts" "$ISO_ROOT/etc/systemd/system" \
             "$ISO_ROOT/run" "$ISO_ROOT/run/dbus" \
             "$ISO_ROOT/Library/LaunchDaemons" "$ISO_ROOT/home/roket" \
             "$ISO_ROOT/c/Windows/System32/config" "$ISO_ROOT/c/Program Files" \
@@ -659,6 +693,8 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_SERVICES_TEST_ELF" "$ISO_ROOT/bin/services_test.elf"
         cp "$BUILD_DIR/seatd.service" "$ISO_ROOT/etc/systemd/system/seatd.service"
         cp "$BUILD_DIR/dbus.service" "$ISO_ROOT/etc/systemd/system/dbus.service"
+        cp "$BUILD_DIR/roket-session.service" "$ISO_ROOT/etc/systemd/system/roket-session.service"
+        cp "$BUILD_DIR/roket-session.conf" "$ISO_ROOT/etc/dbus-1/roket-session.conf"
         if [[ -f "$MUSL_BUILD_DIR/lib/libc.so" ]]; then
             cp "$MUSL_BUILD_DIR/lib/libc.so" "$ISO_ROOT/lib/ld-musl-x86_64.so.1"
             cp "$MUSL_BUILD_DIR/lib/libc.so" "$ISO_ROOT/lib/libc.musl-x86_64.so.1"
@@ -686,6 +722,10 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             fi
             if [[ -f "$USER_LINUX_DIR/xfconf-query.elf" ]]; then
                 cp "$USER_LINUX_DIR/xfconf-query.elf" "$ISO_ROOT/bin/xfconf-query.elf"
+            fi
+            if [[ -f "$USER_XFCONFD_ELF" ]]; then
+                cp "$USER_XFCONFD_ELF" "$ISO_ROOT/usr/lib/xfce4/xfconf/xfconfd"
+                cp "$USER_XFCONFD_ELF" "$ISO_ROOT/bin/xfconfd.elf"
             fi
             for libname in libwayland-client.so.0 libwayland-server.so.0 libpixman-1.so.0 libcairo.so.2 libcairo-gobject.so.2; do
                 if [[ -f "$USER_LINUX_DIR/libs/$libname" ]]; then
@@ -732,6 +772,9 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             fi
             if [[ -f "$USER_ROKET_PANEL_ELF" ]]; then
                 cp "$USER_ROKET_PANEL_ELF" "$ISO_ROOT/bin/roket-panel.elf"
+            fi
+            if [[ -f "$USER_ROKET_SESSION_ELF" ]]; then
+                cp "$USER_ROKET_SESSION_ELF" "$ISO_ROOT/bin/roket-session.elf"
             fi
             if [[ -f "$USER_GTK_WINDOW_DEMO_ELF" ]]; then
                 cp "$USER_GTK_WINDOW_DEMO_ELF" "$ISO_ROOT/bin/gtk_window_demo.elf"

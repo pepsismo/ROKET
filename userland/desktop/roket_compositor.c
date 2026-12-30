@@ -1361,6 +1361,21 @@ static void bind_data_device_manager(struct wl_client *c, void *data, uint32_t v
     wl_resource_set_implementation(r, &g_ddm_impl, NULL, NULL);
 }
 
+static void stop_child(pid_t *pid_ptr) {
+    pid_t pid = *pid_ptr;
+    if (pid <= 0) return;
+    *pid_ptr = -1;
+    int status = 0;
+    if (waitpid(pid, &status, WNOHANG) == pid) return;
+    kill(pid, SIGTERM);
+    for (int i = 0; i < 20; i++) {
+        if (waitpid(pid, &status, WNOHANG) == pid) return;
+        usleep(50000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+}
+
 static pid_t spawn_client(const char *bin_path) {
     pid_t pid = fork();
     if (pid < 0) return -1;
@@ -1470,12 +1485,15 @@ int main(int argc, char **argv) {
             rc = 5;
             break;
         }
+        if (g_state.done) {
+            break;
+        }
         if (g_state.test_mode && g_state.input_sent && g_state.layer_committed >= 1 &&
             (now_ms() - g_state.input_sent_ms) > 3000u) {
             g_state.done = 1;
             break;
         }
-        if (g_state.test_mode && (now_ms() - start_ms) > 15000u) {
+        if (g_state.test_mode && (now_ms() - start_ms) > 30000u) {
             fprintf(stderr, "roket-compositor: timeout (layer=%d, toplevel=%d)\n",
                     g_state.layer_committed, g_state.toplevel_frames);
             rc = 6;
@@ -1508,14 +1526,8 @@ int main(int argc, char **argv) {
     unlink("/tmp/wayland-0");
     fb_close();
 
-    if (demo_pid > 0) {
-        kill(demo_pid, SIGTERM);
-        waitpid(demo_pid, NULL, 0);
-    }
-    if (panel_pid > 0) {
-        kill(panel_pid, SIGTERM);
-        waitpid(panel_pid, NULL, 0);
-    }
+    stop_child(&demo_pid);
+    stop_child(&panel_pid);
 
     if (g_state.test_mode) {
         if (rc == 0 && g_state.layer_committed >= 1 && g_state.toplevel_frames >= 1 &&

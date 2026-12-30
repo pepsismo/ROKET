@@ -1493,6 +1493,9 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         data: &[u8],
     ) -> Result<usize, roket_linux::HostError> {
         let obj = socket_object(handle)?;
+        if let Some(ep) = obj.as_local_endpoint() {
+            return ep.send_with_handles(data, &[]).map_err(map_kernel_err);
+        }
         obj.send_to(ip, port, data).map_err(map_kernel_err)
     }
 
@@ -1502,6 +1505,11 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         buf: &mut [u8],
     ) -> Result<(usize, [u8; 4], u16), roket_linux::HostError> {
         let obj = socket_object(handle)?;
+        if let Some(ep) = obj.as_local_endpoint() {
+            let nonblock = self.get_handle_flags(handle)?.nonblock;
+            let (n, _) = ep.recv_with_handles(buf, 0, nonblock).map_err(map_kernel_err)?;
+            return Ok((n, [0; 4], 0));
+        }
         obj.recv_from(buf).map_err(map_kernel_err)
     }
 

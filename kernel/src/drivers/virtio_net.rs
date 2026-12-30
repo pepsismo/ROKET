@@ -1,6 +1,6 @@
 use core::mem::{offset_of, size_of};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::drivers::pci::{self, PciAddress};
 use crate::error::KernelError;
@@ -111,6 +111,8 @@ pub struct NetInfo {
 static NET_ISR_ADDR: AtomicU64 = AtomicU64::new(0);
 static NET_IRQS: AtomicU64 = AtomicU64::new(0);
 static NET_RX_PENDING: AtomicBool = AtomicBool::new(false);
+static NET_IRQ_GSI: AtomicU8 = AtomicU8::new(0);
+static NET_SPURIOUS_STREAK: AtomicU32 = AtomicU32::new(0);
 
 /// Lock-free ISR handler for `virtio-net-pci` (`NET_VECTOR` = 45).
 /// Reading the VirtIO PCI `ISR_CFG` byte acknowledges and deasserts INTx.
@@ -120,8 +122,16 @@ pub fn on_irq() {
         // SAFETY: `NET_ISR_ADDR` points to the mapped uncacheable 1-byte VirtIO ISR register.
         let isr = unsafe { ptr::read_volatile(isr_addr as *const u8) };
         if (isr & 0x1) != 0 {
+            NET_SPURIOUS_STREAK.store(0, Ordering::Relaxed);
             NET_IRQS.fetch_add(1, Ordering::Relaxed);
             NET_RX_PENDING.store(true, Ordering::Release);
+            return;
+        }
+    }
+    if NET_SPURIOUS_STREAK.fetch_add(1, Ordering::Relaxed) >= 32 {
+        let gsi = NET_IRQ_GSI.load(Ordering::Acquire);
+        if gsi > 0 && gsi < 24 {
+            crate::arch::x86_64::ioapic::mask_irq(gsi);
         }
     }
 }
@@ -547,6 +557,7 @@ pub fn init() -> Result<NetInfo, KernelError> {
 
     let irq_line = pci::read_u8(dev.addr, 0x3C);
     if irq_line > 0 && irq_line < 24 && NET_ISR_ADDR.load(Ordering::Acquire) != 0 {
+        NET_IRQ_GSI.store(irq_line, Ordering::Release);
         crate::arch::x86_64::ioapic::route_irq_level_low(
             irq_line,
             crate::arch::x86_64::idt::NET_VECTOR,

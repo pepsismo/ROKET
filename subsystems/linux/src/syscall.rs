@@ -2404,17 +2404,32 @@ fn sys_sendto(
     let Some(fd) = parse_fd(fd_raw) else {
         return -EBADF;
     };
+    if addr_ptr == 0 {
+        let len = (len_raw as usize).min(4096);
+        let mut kbuf = [0u8; 4096];
+        if len > 0 {
+            if let Err(err) = ops.copy_from_user(&mut kbuf[..len], buf_ptr) {
+                return to_neg_errno(err);
+            }
+        }
+        match ops.unix_sendmsg(fd, &kbuf[..len], &[]) {
+            Ok(n) => return n as i64,
+            Err(HostError::InvalidArgument) => {
+                return match ops.socket_send_to(fd, [0; 4], 0, &kbuf[..len.min(MAX_DGRAM)]) {
+                    Ok(n) => n as i64,
+                    Err(err) => to_neg_errno(err),
+                };
+            }
+            Err(err) => return to_neg_errno(err),
+        }
+    }
     let len = len_raw as usize;
     if len > MAX_DGRAM {
         return -EINVAL;
     }
-    let (ip, port) = if addr_ptr == 0 {
-        ([0; 4], 0)
-    } else {
-        match read_sockaddr_in(ops, addr_ptr, addr_len) {
-            Ok(v) => v,
-            Err(e) => return e,
-        }
+    let (ip, port) = match read_sockaddr_in(ops, addr_ptr, addr_len) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let mut kbuf = [0u8; MAX_DGRAM];
     if len > 0 {
@@ -2433,12 +2448,40 @@ fn sys_recvfrom(
     fd_raw: u64,
     buf_ptr: u64,
     len_raw: u64,
+    flags: u64,
     addr_ptr: u64,
     addrlen_ptr: u64,
 ) -> i64 {
     let Some(fd) = parse_fd(fd_raw) else {
         return -EBADF;
     };
+    if addr_ptr == 0 {
+        let nonblock = (flags & 0x40 /* MSG_DONTWAIT */) != 0;
+        let want = (len_raw as usize).min(4096);
+        let mut kbuf = [0u8; 4096];
+        match ops.unix_recvmsg(fd, &mut kbuf[..want], &mut [], nonblock) {
+            Ok((n, _)) => {
+                if n > 0 {
+                    if let Err(err) = ops.copy_to_user(buf_ptr, &kbuf[..n]) {
+                        return to_neg_errno(err);
+                    }
+                }
+                return n as i64;
+            }
+            Err(HostError::InvalidArgument) => {
+                let dgram_want = want.min(MAX_DGRAM);
+                let (n, _ip, _port) = match ops.socket_recv_from(fd, &mut kbuf[..dgram_want]) {
+                    Ok(v) => v,
+                    Err(err) => return to_neg_errno(err),
+                };
+                if let Err(err) = ops.copy_to_user(buf_ptr, &kbuf[..n]) {
+                    return to_neg_errno(err);
+                }
+                return n as i64;
+            }
+            Err(err) => return to_neg_errno(err),
+        }
+    }
     let want = (len_raw as usize).min(MAX_DGRAM);
     let mut kbuf = [0u8; MAX_DGRAM];
     let (n, ip, port) = match ops.socket_recv_from(fd, &mut kbuf[..want]) {
@@ -2448,18 +2491,16 @@ fn sys_recvfrom(
     if let Err(err) = ops.copy_to_user(buf_ptr, &kbuf[..n]) {
         return to_neg_errno(err);
     }
-    if addr_ptr != 0 {
-        let mut sa = [0u8; SOCKADDR_IN_LEN];
-        sa[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-        sa[2..4].copy_from_slice(&port.to_be_bytes());
-        sa[4..8].copy_from_slice(&ip);
-        if let Err(err) = ops.copy_to_user(addr_ptr, &sa) {
+    let mut sa = [0u8; SOCKADDR_IN_LEN];
+    sa[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    sa[2..4].copy_from_slice(&port.to_be_bytes());
+    sa[4..8].copy_from_slice(&ip);
+    if let Err(err) = ops.copy_to_user(addr_ptr, &sa) {
+        return to_neg_errno(err);
+    }
+    if addrlen_ptr != 0 {
+        if let Err(err) = ops.copy_to_user(addrlen_ptr, &(SOCKADDR_IN_LEN as u32).to_le_bytes()) {
             return to_neg_errno(err);
-        }
-        if addrlen_ptr != 0 {
-            if let Err(err) = ops.copy_to_user(addrlen_ptr, &(SOCKADDR_IN_LEN as u32).to_le_bytes()) {
-                return to_neg_errno(err);
-            }
         }
     }
     n as i64
@@ -4421,7 +4462,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_BIND => sys_bind(ops, args[0], args[1], args[2]),
         SYS_LISTEN => sys_listen(ops, args[0], args[1]),
         SYS_SENDTO => sys_sendto(ops, args[0], args[1], args[2], args[4], args[5]),
-        SYS_RECVFROM => sys_recvfrom(ops, args[0], args[1], args[2], args[4], args[5]),
+        SYS_RECVFROM => sys_recvfrom(ops, args[0], args[1], args[2], args[3], args[4], args[5]),
         SYS_GETSOCKNAME => sys_getsockname(ops, args[0], args[1], args[2]),
         SYS_GETPEERNAME => sys_getpeername(ops, args[0], args[1], args[2]),
         SYS_SHUTDOWN => sys_shutdown(ops, args[0], args[1]),

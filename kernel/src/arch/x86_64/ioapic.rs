@@ -99,6 +99,16 @@ pub fn route_irq_level_low(gsi: u8, vector: u8, dest_lapic_id: u32) {
     ioapic_write(reg_low, REDIR_LEVEL | REDIR_ACTIVE_LOW | u32::from(vector));
 }
 
+/// Masks a single IOAPIC redirection entry `gsi` to silence a stuck level-triggered line.
+pub fn mask_irq(gsi: u8) {
+    if IOAPIC_BASE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let reg_low = REG_IOREDTBL_BASE + u32::from(gsi) * 2;
+    let cur = ioapic_read(reg_low);
+    ioapic_write(reg_low, cur | REDIR_MASKED);
+}
+
 /// Maps the x86 I/O APIC, masks unused redirection pins, and routes ISA IRQ 1
 /// (PS/2 keyboard) to `KEYBOARD_VECTOR` (33) targeting `dest_lapic_id`.
 pub fn init(dest_lapic_id: u32) -> Result<IoApicInfo, MmError> {

@@ -312,6 +312,10 @@ if command -v meson >/dev/null 2>&1 && [[ -d "$XFCONF_SRC" && -f "$SYSROOT/usr/l
             cp -f "$SYSROOT/usr/bin/xfconf-query" "$USER_DIR/xfconf-query.elf"
             strip --strip-unneeded "$USER_DIR/xfconf-query.elf" 2>/dev/null || true
         fi
+        if [[ -f "$SYSROOT/usr/lib/xfce4/xfconf/xfconfd" ]]; then
+            cp -f "$SYSROOT/usr/lib/xfce4/xfconf/xfconfd" "$USER_DIR/xfconfd.elf"
+            strip --strip-unneeded "$USER_DIR/xfconfd.elf" 2>/dev/null || true
+        fi
     fi
 fi
 
@@ -712,6 +716,17 @@ if command -v meson >/dev/null 2>&1; then
                 -Wl,-rpath-link,"$SYSROOT/usr/lib" \
                 $GTK3_LIBS -lc \
                 -o "$USER_DIR/gtk_window_demo.elf"
+
+            if [[ -f "$SYSROOT/usr/lib/libxfconf-0.so.3" && -f "$USER_DIR/roket-compositor.elf" ]]; then
+                echo "[SYSROOT] Compilando roket-session.elf..."
+                RS_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags libxfconf-0 glib-2.0 gobject-2.0 gio-2.0)
+                RS_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --libs libxfconf-0 glib-2.0 gobject-2.0 gio-2.0)
+                "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $RS_CFLAGS \
+                    "$ROOT_DIR/userland/desktop/roket_session.c" \
+                    -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+                    $RS_LIBS -lc \
+                    -o "$USER_DIR/roket-session.elf"
+            fi
         fi
     fi
 
