@@ -640,6 +640,43 @@ if command -v meson >/dev/null 2>&1; then
         strip --strip-unneeded "$USER_DIR/libs/libepoxy.so.0" 2>/dev/null || true
     fi
 
+    # GTK 3.24.53 (Wayland backend only) from ../refs/gtk-3-24
+    GTK3_SRC="/home/pep/Projects/refs/gtk-3-24"
+    GTK3_BUILD="$BUILD_DIR/gtk3-build"
+    if [[ -d "$GTK3_SRC" && -f "$SYSROOT/usr/lib/libpangocairo-1.0.so.0" && -f "$SYSROOT/usr/lib/libepoxy.so.0" ]]; then
+        if [[ ! -f "$SYSROOT/usr/lib/libgtk-3.so.0" ]]; then
+            echo "[SYSROOT] Configurando y compilando GTK 3.24 (Wayland) desde $GTK3_SRC..."
+            rm -rf "$GTK3_BUILD"
+            meson setup "$GTK3_BUILD" "$GTK3_SRC" \
+                --cross-file "$SYSROOT/meson-cross.ini" \
+                --prefix=/usr --libdir=lib --buildtype=release \
+                -Dx11_backend=false -Dwayland_backend=true -Dbroadway_backend=false \
+                -Dprint_backends=file -Dcolord=no \
+                -Dcloudproviders=false -Dprofiler=false -Dtracker3=false \
+                -Dintrospection=false -Dgtk_doc=false -Dman=false \
+                -Ddemos=false -Dexamples=false -Dtests=false -Dinstalled_tests=false \
+                -Dbuiltin_immodules=backend
+            ninja -C "$GTK3_BUILD"
+            DESTDIR="$SYSROOT" ninja -C "$GTK3_BUILD" install
+        fi
+        for so in libgdk-3.so.0 libgtk-3.so.0; do
+            if [[ -f "$SYSROOT/usr/lib/$so" ]]; then
+                cp -L "$SYSROOT/usr/lib/$so" "$USER_DIR/libs/$so"
+                strip --strip-unneeded "$USER_DIR/libs/$so" 2>/dev/null || true
+            fi
+        done
+        if [[ -f "$SYSROOT/usr/lib/libgtk-3.so.0" ]]; then
+            echo "[SYSROOT] Compilando gtk3_test.elf..."
+            GTK3_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags gtk+-3.0)
+            GTK3_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --libs gtk+-3.0)
+            "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $GTK3_CFLAGS \
+                "$ROOT_DIR/userland/tests/linux/gtk3_test.c" \
+                -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+                $GTK3_LIBS -lc \
+                -o "$USER_DIR/gtk3_test.elf"
+        fi
+    fi
+
     if [[ -f "$SYSROOT/usr/lib/libgdk_pixbuf-2.0.so.0" && -f "$SYSROOT/usr/lib/libatk-1.0.so.0" && -f "$SYSROOT/usr/lib/libxkbcommon.so.0" && -f "$SYSROOT/usr/lib/libepoxy.so.0" ]]; then
         echo "[SYSROOT] Compilando gtk_prereqs_test.elf..."
         GTKP_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags gdk-pixbuf-2.0 atk xkbcommon epoxy)
