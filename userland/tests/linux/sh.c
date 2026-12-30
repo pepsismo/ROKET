@@ -1349,6 +1349,7 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         char l75[] = "sc create DemoSvc binPath= C:\\Windows\\System32\\sysinfo.exe";
         char l76[] = "sc query DemoSvc | grep sysinfo.exe";
         char l77[] = "launchd --list | grep com.roket.agent";
+        char l78[] = "roket-wayland --demo";
         if (run_line(l1) != 0) sys_exit(1);
         if (run_line(l2) != 0) sys_exit(2);
         if (run_line(l3) != 0) sys_exit(3);
@@ -1422,6 +1423,7 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l75) != 0) sys_exit(75);
         if (run_line(l76) != 0) sys_exit(76);
         if (run_line(l77) != 0) sys_exit(77);
+        if (run_line(l78) != 0) sys_exit(78);
         long ext4_probe_fd = syscall6(257, -100, (long)(uintptr_t)"/mnt/ext4/hello.txt", 0, 0, 0, 0);
         if (ext4_probe_fd >= 0) {
             syscall3(3, ext4_probe_fd, 0, 0);
@@ -1429,9 +1431,9 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
             if (run_line(l58) != 0) sys_exit(58);
             if (run_line(l59) != 0) sys_exit(59);
             if (run_line(l60) != 0) sys_exit(60);
-            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+ext4+curl+posix-sh+ipc+inits-3os)\n");
+            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+ext4+curl+posix-sh+ipc+inits-3os+wayland-xfce)\n");
         } else {
-            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+curl+posix-sh+ipc+inits-3os)\n");
+            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+curl+posix-sh+ipc+inits-3os+wayland-xfce)\n");
         }
         sys_exit(0);
     }
