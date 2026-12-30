@@ -291,7 +291,67 @@ int main(int argc, char **argv) {
     if (!PeekConsoleInputW(hConIn, &irec, 1, &nread)) return 77;
     if (!FlushConsoleInputBuffer(hConIn)) return 78;
 
-    const WCHAR *pass_w = L"\x1b[0m\r\n[TEST:win32-std-crt] PASS (mingw-crt+ucrt+apisets+qsort+console-phase4+LoadLibraryW+advapi32-reg)\n";
+    /* 10. Phase 5: Real PE32+ system DLLs (shlwapi, shell32, ole32, dwmapi, comctl32) */
+    HMODULE hShlwapi = LoadLibraryA("shlwapi.dll");
+    if (!hShlwapi) return 79;
+    typedef BOOL (*pPathFileExistsA)(const char *);
+    typedef const char *(*pPathFindFileNameA)(const char *);
+    typedef int (*pStrCmpICA)(const char *, const char *);
+    pPathFileExistsA fnExists = (pPathFileExistsA)(void *)GetProcAddress(hShlwapi, "PathFileExistsA");
+    pPathFindFileNameA fnFileName = (pPathFindFileNameA)(void *)GetProcAddress(hShlwapi, "PathFindFileNameA");
+    pStrCmpICA fnCmpI = (pStrCmpICA)(void *)GetProcAddress(hShlwapi, "StrCmpICA");
+    if (!fnExists || !fnFileName || !fnCmpI) return 80;
+    if (!fnExists("C:\\Windows\\System32\\shlwapi.dll")) return 81;
+    if (fnCmpI(fnFileName("C:\\Windows\\System32\\shlwapi.dll"), "SHLWAPI.DLL") != 0) return 82;
+
+    HMODULE hShell32 = LoadLibraryA("shell32.dll");
+    if (!hShell32) return 83;
+    typedef int32_t (*pSHGetFolderPathA)(void *, int, HANDLE, DWORD, char *);
+    typedef WCHAR **(*pCommandLineToArgvW)(const WCHAR *, int *);
+    pSHGetFolderPathA fnGetFolder = (pSHGetFolderPathA)(void *)GetProcAddress(hShell32, "SHGetFolderPathA");
+    pCommandLineToArgvW fnCmdArgv = (pCommandLineToArgvW)(void *)GetProcAddress(hShell32, "CommandLineToArgvW");
+    if (!fnGetFolder || !fnCmdArgv) return 84;
+    char sysdir[260];
+    if (fnGetFolder(NULL, 0x25, NULL, 0, sysdir) != 0 || strcmp(sysdir, "C:\\Windows\\System32") != 0) return 85;
+    int s32_argc = 0;
+    WCHAR **s32_argv = fnCmdArgv(L"roket.exe --hello world", &s32_argc);
+    if (!s32_argv || s32_argc != 3) return 86;
+
+    HMODULE hOle32 = LoadLibraryA("ole32.dll");
+    if (!hOle32) return 87;
+    typedef int32_t (*pCoInitEx)(void *, DWORD);
+    typedef void *(*pCoTaskAlloc)(size_t);
+    typedef void (*pCoTaskFree)(void *);
+    typedef void (*pCoUninit)(void);
+    pCoInitEx fnCoInit = (pCoInitEx)(void *)GetProcAddress(hOle32, "CoInitializeEx");
+    pCoTaskAlloc fnCoAlloc = (pCoTaskAlloc)(void *)GetProcAddress(hOle32, "CoTaskMemAlloc");
+    pCoTaskFree fnCoFree = (pCoTaskFree)(void *)GetProcAddress(hOle32, "CoTaskMemFree");
+    pCoUninit fnCoUninit = (pCoUninit)(void *)GetProcAddress(hOle32, "CoUninitialize");
+    if (!fnCoInit || !fnCoAlloc || !fnCoFree || !fnCoUninit) return 88;
+    if (fnCoInit(NULL, 0) != 0) return 89;
+    void *cm = fnCoAlloc(64);
+    if (!cm) return 90;
+    fnCoFree(cm);
+    fnCoUninit();
+
+    HMODULE hDwmapi = LoadLibraryA("dwmapi.dll");
+    if (!hDwmapi) return 91;
+    typedef int32_t (*pDwmIsComp)(BOOL *);
+    typedef int32_t (*pDwmSetAttr)(void *, DWORD, const void *, DWORD);
+    pDwmIsComp fnDwmComp = (pDwmIsComp)(void *)GetProcAddress(hDwmapi, "DwmIsCompositionEnabled");
+    pDwmSetAttr fnDwmAttr = (pDwmSetAttr)(void *)GetProcAddress(hDwmapi, "DwmSetWindowAttribute");
+    BOOL dwm_en = 0;
+    if (!fnDwmComp || !fnDwmAttr || fnDwmComp(&dwm_en) != 0 || dwm_en != 1) return 92;
+    if (fnDwmAttr(NULL, 20, &dwm_en, sizeof(dwm_en)) != 0) return 93;
+
+    HMODULE hComctl = LoadLibraryA("comctl32.dll");
+    if (!hComctl) return 94;
+    typedef BOOL (*pInitCCEx)(const void *);
+    pInitCCEx fnInitCC = (pInitCCEx)(void *)GetProcAddress(hComctl, "InitCommonControlsEx");
+    uint32_t icc[2] = { 8, 0xFF };
+    if (!fnInitCC || !fnInitCC(icc)) return 95;
+
+    const WCHAR *pass_w = L"\x1b[0m\r\n[TEST:win32-std-crt] PASS (mingw-crt+ucrt+apisets+console-phase4+sysdlls5+advapi32-reg)\n";
     DWORD wc_written = 0;
     if (!WriteConsoleW(hConOut, pass_w, (DWORD)wcslen(pass_w), &wc_written, NULL)
         || wc_written != (DWORD)wcslen(pass_w)) {

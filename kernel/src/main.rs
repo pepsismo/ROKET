@@ -5869,14 +5869,10 @@ fn win_runtime_load_library(requested: &str) -> Result<u64, roket_windows::HostE
         locate_win_dll_in_vfs(requested, exe_dir, Some(&cwd))
             .ok_or(roket_windows::HostError::NotFound)?;
 
-    let slot = {
-        let all = WIN_MODULES.lock_irqsave();
-        all.iter()
-            .find(|(p, _)| *p == pid)
-            .map(|(_, l)| l.len())
-            .unwrap_or(0)
-    };
-    let dll_base = 0x0000_0003_0000_0000u64 + (slot as u64) * 0x1000_0000;
+    static NEXT_WIN_DLL_SLOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(8);
+    let slot = NEXT_WIN_DLL_SLOT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let slot = 8 + (slot % 1000);
+    let dll_base = 0x0000_0003_0000_0000u64 + slot * 0x1000_0000;
     let dll_parsed = roket_windows::parse_binary_at(&dll_bytes, Some(dll_base))?;
     let user_pml4 = proc.pml4();
 
