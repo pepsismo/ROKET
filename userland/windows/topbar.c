@@ -86,6 +86,8 @@ __declspec(dllimport) void ExitProcess(uint32_t code);
 __declspec(dllimport) uint64_t GetTickCount64(void);
 __declspec(dllimport) void Sleep(uint32_t ms);
 
+__declspec(dllimport) HDC GetDC(HWND hWnd);
+__declspec(dllimport) int ReleaseDC(HWND hWnd, HDC hDC);
 __declspec(dllimport) int FillRect(HDC hDC, const RECT *lprc, HBRUSH hbr);
 __declspec(dllimport) ATOM RegisterClassExA(const WNDCLASSEXA *lpwcx);
 __declspec(dllimport) HWND CreateWindowExA(uint32_t dwExStyle, const char *lpClassName, const char *lpWindowName, uint32_t dwStyle, int X, int Y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, void *lpParam);
@@ -122,6 +124,9 @@ static int g_start_open = 0;
 static int g_active_win = WIN_ABOUT;
 static int g_mx = 320;
 static int g_my = 180;
+static int g_prev_mx = 320;
+static int g_prev_my = 180;
+static int g_cursor_dirty = 0;
 static int g_done = 0;
 static uint64_t g_last_sec = 0;
 
@@ -328,7 +333,60 @@ static void paint_desktop(HDC hdc) {
     }
 }
 
+static COLORREF approx_bg_at(int x, int y) {
+    if (y >= BAR_Y) {
+        return RGB(15, 23, 42);
+    }
+    if (g_start_open && hit(x, y, 12, 114, 232, 204)) {
+        return RGB(30, 41, 59);
+    }
+    if (g_active_win == WIN_PC && hit(x, y, 132, 64, 386, 198)) {
+        return RGB(248, 250, 252);
+    }
+    if (g_active_win == WIN_ABOUT && hit(x, y, 142, 70, 376, 188)) {
+        return RGB(248, 250, 252);
+    }
+    if (g_active_win == WIN_GDI && hit(x, y, 152, 74, 356, 182)) {
+        return RGB(248, 250, 252);
+    }
+    if (hit(x, y, 240, 104, 160, 104)) {
+        return RGB(56, 189, 248);
+    }
+    if (hit(x, y, 210, 82, 220, 148)) {
+        return RGB(37, 99, 235);
+    }
+    if (y < 90) return RGB(12, 37, 84);
+    if (y < 180) return RGB(18, 56, 122);
+    if (y < 270) return RGB(24, 78, 162);
+    return RGB(16, 48, 108);
+}
+
+static void update_clock_only(HWND hwnd, uint64_t sec) {
+    HDC hdc = GetDC(hwnd);
+    if (!hdc) return;
+    char clk[16];
+    format_clock(clk, sec);
+    SetBkMode(hdc, TRANSPARENT);
+    fill_box(hdc, 552, BAR_Y + 9, 76, 18, RGB(30, 41, 59));
+    draw_txt(hdc, 554, BAR_Y + 13, clk, RGB(248, 250, 252));
+    ReleaseDC(hwnd, hdc);
+}
+
+static void update_cursor_only(HWND hwnd) {
+    HDC hdc = GetDC(hwnd);
+    if (!hdc) return;
+    fill_box(hdc, g_prev_mx, g_prev_my, 9, 13, approx_bg_at(g_prev_mx, g_prev_my));
+    draw_cursor(hdc, g_mx, g_my);
+    ReleaseDC(hwnd, hdc);
+    g_prev_mx = g_mx;
+    g_prev_my = g_my;
+    g_cursor_dirty = 0;
+}
+
 static void handle_click(HWND hwnd, int x, int y) {
+    int old_start = g_start_open;
+    int old_win = g_active_win;
+
     /* Taskbar clicks */
     if (y >= BAR_Y) {
         if (hit(x, y, 8, BAR_Y + 5, 76, 26)) {
@@ -344,7 +402,9 @@ static void handle_click(HWND hwnd, int x, int y) {
             DestroyWindow(hwnd);
             return;
         }
-        InvalidateRect(hwnd, (const RECT *)0, 0);
+        if (g_start_open != old_start || g_active_win != old_win) {
+            InvalidateRect(hwnd, (const RECT *)0, 0);
+        }
         return;
     }
 
@@ -396,7 +456,9 @@ static void handle_click(HWND hwnd, int x, int y) {
         DestroyWindow(hwnd);
         return;
     }
-    InvalidateRect(hwnd, (const RECT *)0, 0);
+    if (g_start_open != old_start || g_active_win != old_win) {
+        InvalidateRect(hwnd, (const RECT *)0, 0);
+    }
 }
 
 static LRESULT topbar_wnd_proc(HWND hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
@@ -405,6 +467,9 @@ static LRESULT topbar_wnd_proc(HWND hwnd, uint32_t msg, uint64_t wp, int64_t lp)
         HDC hdc = BeginPaint(hwnd, &ps);
         if (hdc) {
             paint_desktop(hdc);
+            g_prev_mx = g_mx;
+            g_prev_my = g_my;
+            g_cursor_dirty = 0;
             EndPaint(hwnd, &ps);
         }
         return 0;
@@ -415,7 +480,7 @@ static LRESULT topbar_wnd_proc(HWND hwnd, uint32_t msg, uint64_t wp, int64_t lp)
         if (nx != g_mx || ny != g_my) {
             g_mx = nx;
             g_my = ny;
-            InvalidateRect(hwnd, (const RECT *)0, 0);
+            g_cursor_dirty = 1;
         }
         return 0;
     }
@@ -503,10 +568,13 @@ void _start(void) {
             DestroyWindow(hwnd);
             ExitProcess(0);
         }
+        if (!g_done && g_cursor_dirty) {
+            update_cursor_only(hwnd);
+        }
         uint64_t now_sec = GetTickCount64() / 1000;
-        if (now_sec != g_last_sec) {
+        if (!g_done && now_sec != g_last_sec) {
             g_last_sec = now_sec;
-            InvalidateRect(hwnd, (const RECT *)0, 0);
+            update_clock_only(hwnd, now_sec);
         }
         if (!had) {
             Sleep(16);

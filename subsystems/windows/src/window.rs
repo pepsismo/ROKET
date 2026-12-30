@@ -1194,7 +1194,7 @@ pub fn u32_begin_paint(ops: &dyn SyscallHost, hwnd: u64, ps_ptr: u64) -> u64 {
         set_last_error(ops, ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     };
-    if win.visible {
+    if win.visible && !win.borderless {
         let (cx, cy) = win.client_origin();
         let (cw, ch) = win.client_size();
         let _ = ops.draw_rect(
