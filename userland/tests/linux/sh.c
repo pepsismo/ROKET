@@ -1357,6 +1357,7 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         char l83[] = "libseat_test";
         char l84[] = "glib_test";
         char l85[] = "xfce_core_test";
+        char l86[] = "gfx_stack_test";
         if (run_line(l1) != 0) sys_exit(1);
         if (run_line(l2) != 0) sys_exit(2);
         if (run_line(l3) != 0) sys_exit(3);
@@ -1438,6 +1439,7 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l83) != 0) sys_exit(83);
         if (run_line(l84) != 0) sys_exit(84);
         if (run_line(l85) != 0) sys_exit(85);
+        if (run_line(l86) != 0) sys_exit(86);
         long ext4_probe_fd = syscall6(257, -100, (long)(uintptr_t)"/mnt/ext4/hello.txt", 0, 0, 0, 0);
         if (ext4_probe_fd >= 0) {
             syscall3(3, ext4_probe_fd, 0, 0);
@@ -1445,9 +1447,9 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
             if (run_line(l58) != 0) sys_exit(58);
             if (run_line(l59) != 0) sys_exit(59);
             if (run_line(l60) != 0) sys_exit(60);
-            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+ext4+curl+posix-sh+ipc+inits-3os+wayland-xfce+gui-ipc+drm-input+musl-dyn+seatd-dbus+upstream-libseat+upstream-glib+upstream-xfce-core)\n");
+            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+ext4+curl+posix-sh+ipc+inits-3os+wayland-xfce+gui-ipc+drm-input+musl-dyn+seatd-dbus+upstream-libseat+upstream-glib+upstream-xfce-core+upstream-gfx-stack)\n");
         } else {
-            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+curl+posix-sh+ipc+inits-3os+wayland-xfce+gui-ipc+drm-input+musl-dyn+seatd-dbus+upstream-libseat+upstream-glib+upstream-xfce-core)\n");
+            puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite+pty+sh-env+redir+jobs+curl+posix-sh+ipc+inits-3os+wayland-xfce+gui-ipc+drm-input+musl-dyn+seatd-dbus+upstream-libseat+upstream-glib+upstream-xfce-core+upstream-gfx-stack)\n");
         }
         sys_exit(0);
     }

@@ -157,6 +157,7 @@ xdt-gen-visibility = '$ROOT_DIR/scripts/xdt-gen-visibility'
 glib-genmarshal = '$SYSROOT/usr/bin/glib-genmarshal'
 glib-mkenums = '$SYSROOT/usr/bin/glib-mkenums'
 gdbus-codegen = '$SYSROOT/usr/bin/gdbus-codegen'
+wayland-scanner = '/usr/bin/wayland-scanner'
 
 [built-in options]
 c_args = ['-fno-stack-protector']
@@ -304,7 +305,99 @@ if [[ -f "$SYSROOT/usr/lib/libxfce4util.so.7" && -f "$SYSROOT/usr/lib/libdbus-1.
         -o "$USER_DIR/xfce_core_test.elf"
 fi
 
-# 9. Compilar test dinámico libseat_test.elf
+# 9. Compilar wayland 1.23.1, pixman 0.44.2 y cairo 1.18.4 upstream
+SRC_GFX="$BUILD_DIR/src-gfx"
+mkdir -p "$SRC_GFX"
+
+fetch_and_extract() {
+    local url="$1"
+    local archive="$2"
+    local dir="$3"
+    if [[ ! -d "$SRC_GFX/$dir" ]]; then
+        echo "[SYSROOT] Descargando $archive..."
+        curl -fL "$url" -o "$SRC_GFX/$archive"
+        tar -xf "$SRC_GFX/$archive" -C "$SRC_GFX"
+    fi
+}
+
+if command -v meson >/dev/null 2>&1; then
+    # wayland 1.26.0 (matches host wayland-scanner 1.26.0)
+    if [[ ! -f "$SYSROOT/usr/lib/libwayland-client.so.0" ]]; then
+        fetch_and_extract \
+            "https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz" \
+            "wayland-1.26.0.tar.xz" \
+            "wayland-1.26.0"
+        echo "[SYSROOT] Configurando y compilando wayland 1.26.0..."
+        meson setup "$BUILD_DIR/wayland-build" "$SRC_GFX/wayland-1.26.0" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Ddocumentation=false -Dtests=false -Dscanner=false -Ddtd_validation=false
+        ninja -C "$BUILD_DIR/wayland-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/wayland-build" install
+    fi
+    for so in libwayland-client.so.0 libwayland-server.so.0; do
+        if [[ -f "$SYSROOT/usr/lib/$so" ]]; then
+            cp -L "$SYSROOT/usr/lib/$so" "$USER_DIR/libs/$so"
+            strip --strip-unneeded "$USER_DIR/libs/$so" 2>/dev/null || true
+        fi
+    done
+
+    # pixman 0.44.2
+    if [[ ! -f "$SYSROOT/usr/lib/libpixman-1.so.0" ]]; then
+        fetch_and_extract \
+            "https://www.cairographics.org/releases/pixman-0.44.2.tar.gz" \
+            "pixman-0.44.2.tar.gz" \
+            "pixman-0.44.2"
+        echo "[SYSROOT] Configurando y compilando pixman 0.44.2..."
+        meson setup "$BUILD_DIR/pixman-build" "$SRC_GFX/pixman-0.44.2" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dtests=disabled -Ddemos=disabled -Dgtk=disabled -Dlibpng=disabled
+        ninja -C "$BUILD_DIR/pixman-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/pixman-build" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libpixman-1.so.0" ]]; then
+        cp -L "$SYSROOT/usr/lib/libpixman-1.so.0" "$USER_DIR/libs/libpixman-1.so.0"
+        strip --strip-unneeded "$USER_DIR/libs/libpixman-1.so.0" 2>/dev/null || true
+    fi
+
+    # cairo 1.18.4
+    if [[ ! -f "$SYSROOT/usr/lib/libcairo.so.2" ]]; then
+        fetch_and_extract \
+            "https://www.cairographics.org/releases/cairo-1.18.4.tar.xz" \
+            "cairo-1.18.4.tar.xz" \
+            "cairo-1.18.4"
+        echo "[SYSROOT] Configurando y compilando cairo 1.18.4..."
+        meson setup "$BUILD_DIR/cairo-build" "$SRC_GFX/cairo-1.18.4" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dfontconfig=disabled -Dfreetype=disabled -Dpng=disabled \
+            -Dxcb=disabled -Dxlib=disabled -Dglib=enabled \
+            -Dtests=disabled -Dspectre=disabled -Dsymbol-lookup=disabled \
+            -Dzlib=enabled
+        ninja -C "$BUILD_DIR/cairo-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/cairo-build" install
+    fi
+    for so in libcairo.so.2 libcairo-gobject.so.2; do
+        if [[ -f "$SYSROOT/usr/lib/$so" ]]; then
+            cp -L "$SYSROOT/usr/lib/$so" "$USER_DIR/libs/$so"
+            strip --strip-unneeded "$USER_DIR/libs/$so" 2>/dev/null || true
+        fi
+    done
+
+    if [[ -f "$SYSROOT/usr/lib/libcairo.so.2" && -f "$SYSROOT/usr/lib/libwayland-client.so.0" ]]; then
+        echo "[SYSROOT] Compilando gfx_stack_test.elf..."
+        GFX_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig" pkg-config --cflags cairo pixman-1 wayland-client)
+        GFX_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig" pkg-config --libs cairo pixman-1 wayland-client)
+        "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $GFX_CFLAGS \
+            "$ROOT_DIR/userland/tests/linux/gfx_stack_test.c" \
+            -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+            $GFX_LIBS -lc \
+            -o "$USER_DIR/gfx_stack_test.elf"
+    fi
+fi
+
+# 10. Compilar test dinámico libseat_test.elf
 echo "[SYSROOT] Compilando libseat_test.elf..."
 gcc "${MUSL_CFLAGS[@]}" -fPIE -pie \
     "${MUSL_LDFLAGS[@]}" \
