@@ -1,3 +1,4 @@
+pub mod acpi;
 pub mod compositor;
 pub mod drm;
 pub mod fb_console;

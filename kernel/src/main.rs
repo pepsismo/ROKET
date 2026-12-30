@@ -25,7 +25,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use limine::{
     BaseRevision, RequestsEndMarker, RequestsStartMarker, memmap,
-    request::{BootloaderInfoRequest, HhdmRequest, MemmapRequest, MpRequest},
+    request::{
+        BootloaderInfoRequest, FramebufferRequest, HhdmRequest, MemmapRequest, MpRequest,
+        RsdpRequest,
+    },
 };
 
 #[used]
@@ -51,6 +54,14 @@ static MEMMAP_REQUEST: MemmapRequest = MemmapRequest::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static MP_REQUEST: MpRequest = MpRequest::new(0);
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
@@ -209,6 +220,30 @@ pub extern "C" fn _start() -> ! {
         arch::halt_loop();
     }
     serial_println!("[TEST:mm-heap] PASS");
+
+    if let Some(rsdp_resp) = RSDP_REQUEST.response() {
+        let rsdp_addr = rsdp_resp.address as u64;
+        match drivers::acpi::init(rsdp_addr, hhdm_offset) {
+            Ok(acpi) => {
+                serial_println!(
+                    "[BOOT] ACPI: rev={} lapic={:#x} ioapic={:?} cpus={} ecam={:?}",
+                    acpi.revision,
+                    acpi.lapic_phys,
+                    acpi.ioapic_phys,
+                    acpi.cpu_lapic_ids.len(),
+                    acpi.ecam_base
+                );
+                serial_println!(
+                    "[TEST:acpi] PASS (rev={}, cpus={})",
+                    acpi.revision,
+                    acpi.cpu_lapic_ids.len()
+                );
+            }
+            Err(err) => {
+                serial_println!("[BOOT] ACPI: skipped ({:?})", err);
+            }
+        }
+    }
 
     let (lapic_id, timer_10ms) = match arch::x86_64::apic::init() {
         Ok(info) => {
@@ -479,9 +514,55 @@ pub extern "C" fn _start() -> ! {
             serial_println!("[TEST:compositor] PASS (surfaces+zorder+cursor+hittest+drag+close)");
         }
         Err(error::KernelError::NotFound) => {
-            serial_println!(
-                "[BOOT] VirtIO-gpu: device not present (install 'qemu-hw-display-virtio-gpu-pci')"
-            );
+            let mut gop_ok = false;
+            if let Some(fb_resp) = FRAMEBUFFER_REQUEST.response() {
+                for fb in fb_resp.framebuffers() {
+                    if fb.bpp == 32 && fb.memory_model == limine::framebuffer::FRAMEBUFFER_RGB {
+                        match drivers::virtio_gpu::init_linear_framebuffer(
+                            fb.address() as *mut u8,
+                            fb.width as u32,
+                            fb.height as u32,
+                            fb.pitch as u32,
+                            fb.bpp,
+                            fb.red_mask_shift,
+                            fb.green_mask_shift,
+                            fb.blue_mask_shift,
+                        ) {
+                            Ok(gpu) => {
+                                serial_println!(
+                                    "[BOOT] UEFI GOP framebuffer initialized: display={}x{} fb={}x{} pitch={} bpp={}",
+                                    gpu.display_width,
+                                    gpu.display_height,
+                                    gpu.fb_width,
+                                    gpu.fb_height,
+                                    fb.pitch,
+                                    fb.bpp
+                                );
+                                serial_println!("[TEST:gop-fb] PASS (linear-fb+flush)");
+                                drivers::compositor::init(gpu.fb_width, gpu.fb_height);
+                                if let Err(err) = drivers::compositor::self_test() {
+                                    serial_println!("[TEST:compositor] FAIL: {:?}", err);
+                                    qemu::exit(qemu::QemuExitCode::Failure);
+                                    arch::halt_loop();
+                                }
+                                serial_println!(
+                                    "[TEST:compositor] PASS (surfaces+zorder+cursor+hittest+drag+close)"
+                                );
+                                gop_ok = true;
+                                break;
+                            }
+                            Err(err) => {
+                                serial_println!("[BOOT] UEFI GOP framebuffer init failed: {:?}", err);
+                            }
+                        }
+                    }
+                }
+            }
+            if !gop_ok {
+                serial_println!(
+                    "[BOOT] VirtIO-gpu: device not present (install 'qemu-hw-display-virtio-gpu-pci')"
+                );
+            }
         }
         Err(err) => {
             serial_println!("[TEST:virtio-gpu] FAIL: {:?}", err);

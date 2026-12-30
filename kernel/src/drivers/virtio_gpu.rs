@@ -217,6 +217,18 @@ pub struct GpuInfo {
     pub fb_height: u32,
 }
 
+#[derive(Clone, Copy)]
+struct GopTarget {
+    mmio_virt: *mut u8,
+    pitch_bytes: usize,
+    bpp: u16,
+    red_shift: u8,
+    green_shift: u8,
+    blue_shift: u8,
+    display_width: u32,
+    display_height: u32,
+}
+
 struct VirtioGpuDevice {
     notify_addr: *mut u16,
     desc_virt: *mut VirtqDesc,
@@ -231,6 +243,7 @@ struct VirtioGpuDevice {
     fb_width: u32,
     fb_height: u32,
     fb_frames: Vec<PhysAddr>,
+    gop: Option<GopTarget>,
 }
 
 // SAFETY: `VirtioGpuDevice` is only accessed while holding `VIRTIO_GPU` spinlock.
@@ -441,6 +454,34 @@ impl VirtioGpuDevice {
             return Ok(());
         }
         let clamped_h = height.min(self.fb_height - y);
+
+        if let Some(gop) = self.gop {
+            let max_y = (y + clamped_h).min(gop.display_height) as usize;
+            let copy_w = (self.fb_width.min(gop.display_width)) as usize;
+            let standard_bgrx =
+                gop.bpp == 32 && gop.red_shift == 16 && gop.green_shift == 8 && gop.blue_shift == 0;
+            for py in (y as usize)..max_y {
+                let row_dst = unsafe { gop.mmio_virt.add(py * gop.pitch_bytes) as *mut u32 };
+                for px in 0..copy_w {
+                    let src = self.get_pixel_unchecked(px, py);
+                    let out = if standard_bgrx {
+                        src
+                    } else {
+                        let r = (src >> 16) & 0xFF;
+                        let g = (src >> 8) & 0xFF;
+                        let b = src & 0xFF;
+                        (r << gop.red_shift) | (g << gop.green_shift) | (b << gop.blue_shift)
+                    };
+                    // SAFETY: `gop.mmio_virt` covers `display_height * pitch_bytes` and
+                    // `py < display_height`, `px < copy_w <= display_width`.
+                    unsafe {
+                        ptr::write_volatile(row_dst.add(px), out);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         let rect = VirtioGpuRect {
             x: 0,
             y,
@@ -788,6 +829,79 @@ pub fn draw_rect_and_flush(x: u32, y: u32, w: u32, h: u32, color: u32) -> Result
     gpu.transfer_and_flush_lines(y, max_y - y)
 }
 
+/// Initializes a Limine UEFI GOP / VESA linear framebuffer fallback using an
+/// HHDM RAM shadow buffer so `/dev/fb0`, the console, and Wayland/GTK3 work
+/// identically on bare-metal laptops without `virtio-gpu-pci`.
+#[allow(clippy::too_many_arguments)]
+pub fn init_linear_framebuffer(
+    addr: *mut u8,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bpp: u16,
+    red_shift: u8,
+    green_shift: u8,
+    blue_shift: u8,
+) -> Result<GpuInfo, KernelError> {
+    if addr.is_null() || bpp != 32 || width < 320 || height < 200 || pitch < width.saturating_mul(4)
+    {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    let fb_width = width.min(1280);
+    let fb_height = height.min(800);
+    let fb_bytes = (fb_width as usize) * (fb_height as usize) * 4;
+    let fb_pages = fb_bytes.div_ceil(PAGE_SIZE);
+
+    let mut fb_frames = Vec::with_capacity(fb_pages);
+    for _ in 0..fb_pages {
+        fb_frames.push(frame::alloc_zeroed_frame()?);
+    }
+
+    let mut gpu = VirtioGpuDevice {
+        notify_addr: ptr::null_mut(),
+        desc_virt: ptr::null_mut(),
+        avail_virt: ptr::null_mut(),
+        used_virt: ptr::null(),
+        req_phys: PhysAddr(0),
+        req_virt: ptr::null_mut(),
+        resp_phys: PhysAddr(0),
+        resp_virt: ptr::null_mut(),
+        queue_size: 0,
+        last_used_idx: 0,
+        fb_width,
+        fb_height,
+        fb_frames,
+        gop: Some(GopTarget {
+            mmio_virt: addr,
+            pitch_bytes: pitch as usize,
+            bpp,
+            red_shift,
+            green_shift,
+            blue_shift,
+            display_width: width,
+            display_height: height,
+        }),
+    };
+
+    for py in 0..(fb_height as usize) {
+        for px in 0..(fb_width as usize) {
+            gpu.put_pixel_unchecked(px, py, 0x0010_1824);
+        }
+    }
+    gpu.transfer_and_flush()?;
+
+    *VIRTIO_GPU.lock_irqsave() = Some(gpu);
+
+    Ok(GpuInfo {
+        pci_device: 0xFF,
+        display_width: width,
+        display_height: height,
+        fb_width,
+        fb_height,
+    })
+}
+
 /// Discovers and initializes `virtio-gpu-pci`, queries display info, creates a
 /// 2D scanout resource, renders a test pattern, and flushes it to the host display.
 pub fn init() -> Result<GpuInfo, KernelError> {
@@ -898,6 +1012,7 @@ pub fn init() -> Result<GpuInfo, KernelError> {
         fb_width: 0,
         fb_height: 0,
         fb_frames: Vec::new(),
+        gop: None,
     };
 
     // 1. GET_DISPLAY_INFO

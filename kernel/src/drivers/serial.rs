@@ -10,6 +10,7 @@ const TX_SPIN_LIMIT: usize = 100_000;
 pub struct SerialPort {
     base: u16,
     initialized: bool,
+    present: bool,
 }
 
 impl SerialPort {
@@ -17,11 +18,28 @@ impl SerialPort {
         Self {
             base,
             initialized: false,
+            present: false,
         }
     }
 
     pub fn init(&mut self) {
-        // SAFETY: Configuring the standard PC COM1 16550 UART registers (base + 0..=4)
+        // SAFETY: Probing the standard 16550 scratchpad register (base + 7)
+        // in CPL0 detects whether a physical UART exists (laptops without COM1
+        // float the bus and read back 0xFF).
+        let present = unsafe {
+            outb(self.base + 7, 0xA5);
+            let r1 = inb(self.base + 7);
+            outb(self.base + 7, 0x5A);
+            let r2 = inb(self.base + 7);
+            r1 == 0xA5 && r2 == 0x5A
+        };
+        if !present {
+            self.present = false;
+            self.initialized = true;
+            return;
+        }
+
+        // SAFETY: Configuring the verified 16550 UART registers (base + 0..=4)
         // in CPL0 is valid on x86_64 platforms and QEMU q35/pc machines.
         unsafe {
             outb(self.base + 1, 0x00); // Disable interrupts
@@ -32,6 +50,7 @@ impl SerialPort {
             outb(self.base + 2, 0xC7); // Enable FIFO, clear them, 14-byte threshold
             outb(self.base + 4, 0x0B); // IRQs enabled, RTS/DSR set
         }
+        self.present = true;
         self.initialized = true;
     }
 
@@ -43,11 +62,17 @@ impl SerialPort {
 
     /// Non-destructive readiness check (LSR data-ready bit only).
     pub fn has_byte(&self) -> bool {
+        if !self.present {
+            return false;
+        }
         // SAFETY: Reading COM1 LSR (base + 5) is side-effect-free.
         unsafe { (inb(self.base + 5) & 0x01) != 0 }
     }
 
     pub fn try_read_byte(&self) -> Option<u8> {
+        if !self.present {
+            return None;
+        }
         // SAFETY: Reading COM1 LSR (base + 5) and RBR (base + 0) when DR (bit 0)
         // is set is valid in CPL0.
         unsafe {
@@ -62,6 +87,9 @@ impl SerialPort {
     pub fn write_byte(&mut self, byte: u8) {
         if !self.initialized {
             self.init();
+        }
+        if !self.present {
+            return;
         }
         for _ in 0..TX_SPIN_LIMIT {
             if self.is_transmit_empty() {
