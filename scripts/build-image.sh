@@ -57,6 +57,7 @@ USER_HEAD_ELF="$USER_LINUX_DIR/head.elf"
 USER_HEXDUMP_ELF="$USER_LINUX_DIR/hexdump.elf"
 USER_CURL_ELF="$USER_LINUX_DIR/curl.elf"
 USER_ROKET_BOX_ELF="$USER_LINUX_DIR/roket-box.elf"
+USER_POSIX_SH_ELF="$USER_LINUX_DIR/sh"
 USER_PTY_TEST_ELF="$USER_LINUX_DIR/pty_test.elf"
 USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
 EDIT_SRC="${EDIT_SRC:-$HOME/Projects/refs/edit/target/x86_64-unknown-linux-musl/release/edit}"
@@ -118,6 +119,8 @@ for util in grep wc head hexdump curl; do
 done
 rustc --edition 2024 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=symbols \
     "$ROOT_DIR/userland/utils/roket_box.rs" -o "$USER_ROKET_BOX_ELF"
+rustc --edition 2024 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=symbols \
+    "$ROOT_DIR/userland/utils/sh_posix.rs" -o "$USER_POSIX_SH_ELF"
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/linux/pty_test.c" -o "$USER_PTY_TEST_ELF"
@@ -278,7 +281,22 @@ mcopy -i "$UEFI_IMG" "$USER_HEAD_ELF" ::/bin/head.elf
 mcopy -i "$UEFI_IMG" "$USER_HEXDUMP_ELF" ::/bin/hexdump.elf
 mcopy -i "$UEFI_IMG" "$USER_CURL_ELF" ::/bin/curl.elf
 mcopy -i "$UEFI_IMG" "$USER_ROKET_BOX_ELF" ::/bin/roket-box.elf
+mcopy -i "$UEFI_IMG" "$USER_POSIX_SH_ELF" ::/bin/sh
 mcopy -i "$UEFI_IMG" "$USER_PTY_TEST_ELF" ::/bin/pty_test.elf
+cat > "$BUILD_DIR/demo.sh" << 'EOF'
+#!/bin/sh
+# Roket hybrid POSIX script demo
+GREET="demo-sh-ok"
+if [ -f /etc/os-release ]; then
+    LINES=$(wc -l < /etc/os-release)
+    echo "os-release lines=$LINES"
+fi
+for kind in linux windows macos; do
+    echo "abi=$kind"
+done
+echo "$GREET"
+EOF
+mcopy -i "$UEFI_IMG" "$BUILD_DIR/demo.sh" ::/home/roket/demo.sh
 if [[ -f "$USER_EDIT_ELF" ]]; then
     printf 'roket-edit-test\nsegunda linea\n' > "$BUILD_DIR/edit-test.txt"
     mcopy -i "$UEFI_IMG" "$USER_EDIT_ELF" ::/bin/edit.elf
@@ -356,7 +374,9 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_HEXDUMP_ELF" "$ISO_ROOT/bin/hexdump.elf"
         cp "$USER_CURL_ELF" "$ISO_ROOT/bin/curl.elf"
         cp "$USER_ROKET_BOX_ELF" "$ISO_ROOT/bin/roket-box.elf"
+        cp "$USER_POSIX_SH_ELF" "$ISO_ROOT/bin/sh"
         cp "$USER_PTY_TEST_ELF" "$ISO_ROOT/bin/pty_test.elf"
+        cp "$BUILD_DIR/demo.sh" "$ISO_ROOT/home/roket/demo.sh"
         if [[ -f "$USER_EDIT_ELF" ]]; then
             cp "$USER_EDIT_ELF" "$ISO_ROOT/bin/edit.elf"
             printf 'roket-edit-test\nsegunda linea\n' > "$ISO_ROOT/home/roket/edit-test.txt"
