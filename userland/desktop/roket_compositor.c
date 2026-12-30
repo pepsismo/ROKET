@@ -149,9 +149,8 @@ static void draw_rect(volatile uint32_t *fb, uint32_t x, uint32_t y, uint32_t w,
     }
 }
 
-static void blit_shm_to_fb(const uint32_t *pixels, int bw, int bh, int stride_bytes, uint32_t format) {
-    if (!g_state.fb_ptr || bw <= 0 || bh <= 0) return;
-
+static void draw_desktop_bg(void) {
+    if (!g_state.fb_ptr) return;
     volatile uint32_t *fb = g_state.fb_ptr;
     uint32_t bg = 0x001E293Bu;
 
@@ -164,6 +163,15 @@ static void blit_shm_to_fb(const uint32_t *pixels, int bw, int bh, int stride_by
     if (g_state.fb_w > 64) {
         draw_rect(fb, g_state.fb_w - 64, 4, 58, 16, 0x00334155u);
     }
+}
+
+static void blit_shm_to_fb(const uint32_t *pixels, int bw, int bh, int stride_bytes, uint32_t format) {
+    if (!g_state.fb_ptr || bw <= 0 || bh <= 0) return;
+
+    volatile uint32_t *fb = g_state.fb_ptr;
+    uint32_t bg = 0x001E293Bu;
+
+    draw_desktop_bg();
 
     int wx = ((int)g_state.fb_w - bw) / 2;
     if (wx < 0) wx = 0;
@@ -431,10 +439,16 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
             s->width = w;
             s->height = h;
             if (nonzero > 0) {
+                int first = (g_state.frames_committed == 0);
                 g_state.frames_committed++;
                 g_state.last_w = w;
                 g_state.last_h = h;
                 g_state.last_nonzero_px = nonzero;
+                if (g_state.demo_mode && first) {
+                    printf("[roket-compositor] GTK 3.24 window rendered (%dx%d, %zu px). Press Ctrl+C to exit.\n",
+                           w, h, nonzero);
+                    fflush(stdout);
+                }
                 if (g_state.test_mode) {
                     g_state.done = 1;
                 }
@@ -591,6 +605,75 @@ static void bind_seat(struct wl_client *c, void *data, uint32_t version, uint32_
     if (v >= 2) wl_seat_send_name(r, "seat0");
 }
 
+/* ---- wl_data_device_manager (required by GTK3 before binding wl_seat) ---- */
+static void data_source_offer(struct wl_client *c, struct wl_resource *r, const char *mime) {
+    (void)c; (void)r; (void)mime;
+}
+static void data_source_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static void data_source_set_actions(struct wl_client *c, struct wl_resource *r, uint32_t actions) {
+    (void)c; (void)r; (void)actions;
+}
+static const struct wl_data_source_interface g_data_source_impl = {
+    .offer = data_source_offer,
+    .destroy = data_source_destroy,
+    .set_actions = data_source_set_actions,
+};
+
+static void data_device_start_drag(struct wl_client *c, struct wl_resource *r,
+                                   struct wl_resource *src, struct wl_resource *origin,
+                                   struct wl_resource *icon, uint32_t serial) {
+    (void)c; (void)r; (void)src; (void)origin; (void)icon; (void)serial;
+}
+static void data_device_set_selection(struct wl_client *c, struct wl_resource *r,
+                                      struct wl_resource *src, uint32_t serial) {
+    (void)c; (void)r; (void)src; (void)serial;
+}
+static void data_device_release(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static const struct wl_data_device_interface g_data_device_impl = {
+    .start_drag = data_device_start_drag,
+    .set_selection = data_device_set_selection,
+    .release = data_device_release,
+};
+
+static void ddm_create_data_source(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct wl_resource *ds = wl_resource_create(c, &wl_data_source_interface, wl_resource_get_version(r), id);
+    if (!ds) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(ds, &g_data_source_impl, NULL, NULL);
+}
+static void ddm_get_data_device(struct wl_client *c, struct wl_resource *r, uint32_t id,
+                                struct wl_resource *seat) {
+    (void)seat;
+    struct wl_resource *dd = wl_resource_create(c, &wl_data_device_interface, wl_resource_get_version(r), id);
+    if (!dd) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(dd, &g_data_device_impl, NULL, NULL);
+}
+static const struct wl_data_device_manager_interface g_ddm_impl = {
+    .create_data_source = ddm_create_data_source,
+    .get_data_device = ddm_get_data_device,
+};
+static void bind_data_device_manager(struct wl_client *c, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    uint32_t v = (version > 3) ? 3 : version;
+    struct wl_resource *r = wl_resource_create(c, &wl_data_device_manager_interface, v, id);
+    if (!r) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(r, &g_ddm_impl, NULL, NULL);
+}
+
 int main(int argc, char **argv) {
     memset(&g_state, 0, sizeof(g_state));
     g_state.fb_fd = -1;
@@ -607,6 +690,15 @@ int main(int argc, char **argv) {
     unlink("/tmp/wayland-0");
 
     fb_open();
+    if (g_state.demo_mode) {
+        printf("[roket-compositor] Starting GTK 3.24 Wayland window (fb=%ux%u, mapped=%s)...\n",
+               g_state.fb_w, g_state.fb_h, g_state.fb_ptr ? "yes" : "no");
+        fflush(stdout);
+        if (g_state.fb_ptr) {
+            draw_desktop_bg();
+            (void)msync((void *)g_state.fb_ptr, g_state.fb_len, MS_SYNC);
+        }
+    }
 
     g_state.display = wl_display_create();
     if (!g_state.display) {
@@ -631,6 +723,7 @@ int main(int argc, char **argv) {
     }
 
     wl_global_create(g_state.display, &wl_compositor_interface, 4, NULL, bind_compositor);
+    wl_global_create(g_state.display, &wl_data_device_manager_interface, 3, NULL, bind_data_device_manager);
     wl_global_create(g_state.display, &wl_output_interface, 2, NULL, bind_output);
     wl_global_create(g_state.display, &wl_seat_interface, 4, NULL, bind_seat);
     wl_global_create(g_state.display, &xdg_wm_base_interface, 1, NULL, bind_wm_base);
