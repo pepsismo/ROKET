@@ -253,6 +253,17 @@ pub trait SyscallHost {
     fn poll_pointer_state(&self) -> (i32, i32, u8) {
         (320, 180, 0)
     }
+    fn fb_blit_rect(
+        &self,
+        _x: u32,
+        _y: u32,
+        _w: u32,
+        _h: u32,
+        _pixels: &[u32],
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn fb_flush_lines(&self, _y: u32, _h: u32) {}
     fn create_window_surface(
         &self,
         _x: i32,

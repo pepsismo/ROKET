@@ -337,3 +337,33 @@ pub fn inject_event(kind: PointerEventKind) {
     }
     st.push_event(ts, kind);
 }
+
+/// Sets the pointer position from absolute coordinates (e.g. `virtio-tablet-pci`).
+pub fn set_abs(x: i32, y: i32) {
+    let mut st = MOUSE_STATE.lock_irqsave();
+    let (max_x, max_y) = MouseState::clamp_bounds();
+    st.cursor.x = x.clamp(0, max_x);
+    st.cursor.y = y.clamp(0, max_y);
+}
+
+/// Adds relative pointer motion deltas (e.g. `virtio-mouse-pci`).
+pub fn add_rel(dx: i32, dy: i32) {
+    let mut st = MOUSE_STATE.lock_irqsave();
+    let (max_x, max_y) = MouseState::clamp_bounds();
+    st.cursor.x = (st.cursor.x + dx).clamp(0, max_x);
+    st.cursor.y = (st.cursor.y + dy).clamp(0, max_y);
+}
+
+/// Updates a pointer button bit (`0` = left, `1` = right, `2` = middle).
+pub fn set_button(button: u8, pressed: bool) {
+    if button >= 3 {
+        return;
+    }
+    let mut st = MOUSE_STATE.lock_irqsave();
+    let mask = 1u8 << button;
+    if pressed {
+        st.cursor.buttons |= mask;
+    } else {
+        st.cursor.buttons &= !mask;
+    }
+}

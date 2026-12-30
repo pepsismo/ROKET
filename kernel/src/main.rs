@@ -4570,8 +4570,73 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
     }
 
     fn poll_pointer_state(&self) -> (i32, i32, u8) {
+        let (fb_w, fb_h) = drivers::virtio_gpu::dimensions().unwrap_or((640, 360));
+        let dev_count = drivers::virtio_input::device_count();
+        for idx in 0..dev_count {
+            let Some((_, is_kbd)) = drivers::virtio_input::device_info(idx) else {
+                continue;
+            };
+            if is_kbd {
+                continue;
+            }
+            let mut cur = drivers::mouse::cursor_state();
+            let mut abs_dirty = false;
+            while let Some((ev, _)) = drivers::virtio_input::pop_event(idx) {
+                match ev.event_type {
+                    3 => {
+                        // EV_ABS (virtio-tablet-pci: 0..32767)
+                        if ev.code == 0 {
+                            cur.x = ((ev.value as i64 * fb_w as i64) / 32768) as i32;
+                            abs_dirty = true;
+                        } else if ev.code == 1 {
+                            cur.y = ((ev.value as i64 * fb_h as i64) / 32768) as i32;
+                            abs_dirty = true;
+                        }
+                    }
+                    2 => {
+                        // EV_REL (virtio-mouse-pci)
+                        let delta = ev.value as i32;
+                        if ev.code == 0 {
+                            drivers::mouse::add_rel(delta, 0);
+                            cur = drivers::mouse::cursor_state();
+                        } else if ev.code == 1 {
+                            drivers::mouse::add_rel(0, delta);
+                            cur = drivers::mouse::cursor_state();
+                        }
+                    }
+                    1 => {
+                        // EV_KEY (BTN_LEFT=0x110, BTN_RIGHT=0x111)
+                        if ev.code == 0x110 {
+                            drivers::mouse::set_button(0, ev.value != 0);
+                        } else if ev.code == 0x111 {
+                            drivers::mouse::set_button(1, ev.value != 0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if abs_dirty {
+                drivers::mouse::set_abs(cur.x, cur.y);
+            }
+        }
         let st = drivers::mouse::cursor_state();
         (st.x, st.y, st.buttons)
+    }
+
+    fn fb_blit_rect(
+        &self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        pixels: &[u32],
+    ) -> Result<(), roket_windows::HostError> {
+        drivers::virtio_gpu::blit_rect(x, y, w, h, pixels);
+        Ok(())
+    }
+
+    fn fb_flush_lines(&self, y: u32, h: u32) {
+        drivers::virtio_gpu::flush_lines(y, h);
     }
 
     fn create_window_surface(

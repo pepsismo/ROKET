@@ -1821,7 +1821,7 @@ pub fn gdi_bit_blt(
     };
     let w = cx as i32;
     let h = cy_raw as i32;
-    if w <= 0 || h <= 0 || w > 512 || h > 512 {
+    if w <= 0 || h <= 0 || w > 1280 || h > 1024 {
         return 0;
     }
     let dx = dst_x as i32;
@@ -1835,7 +1835,9 @@ pub fn gdi_bit_blt(
     let Some(src_dib) = src_dib_opt else {
         return 0;
     };
-    let Some(dst_sid) = resolve_hdc_surface_id(ops, dst_hdc) else {
+    let dst_sid = resolve_hdc_surface_id(ops, dst_hdc);
+    let dst_origin = resolve_hdc_origin(ops, dst_hdc);
+    if dst_sid.is_none() && dst_origin.is_none() {
         if let Some(dst_dib) = dst_dib_opt {
             let mut px = [0u8; 4];
             for r in 0..h {
@@ -1865,12 +1867,15 @@ pub fn gdi_bit_blt(
             return 1;
         }
         return 0;
-    };
+    }
 
-    // Blit row-by-row using a small stack buffer to stay strictly `#![no_std]`.
-    let mut row_px = [0u32; 512];
-    let mut row_bytes = [0u8; 512 * 4];
-    let uw = w as usize;
+    // Fast path: blit row-by-row from 32-bit DIB into framebuffer / compositor surface
+    // using a bounded stack buffer (`#![no_std]`) and flush once at the end.
+    let mut row_px = [0u32; 640];
+    let mut row_bytes = [0u8; 640 * 4];
+    let uw = (w as usize).min(row_px.len());
+    let (ox, oy) = dst_origin.unwrap_or((0, 0));
+    let mut flushed_fb = false;
     for r in 0..h {
         let srow = sy + r;
         if srow < 0 || srow >= src_dib.height as i32 {
@@ -1902,7 +1907,23 @@ pub fn gdi_bit_blt(
                 row_bytes[c * 4 + 3],
             ]);
         }
-        let _ = ops.surface_blit_rect(dst_sid, dx, dy + r, max_cols as u32, 1, &row_px[..max_cols]);
+        if let Some(sid) = dst_sid {
+            let _ = ops.surface_blit_rect(sid, dx, dy + r, max_cols as u32, 1, &row_px[..max_cols]);
+        }
+        let fx = ox + dx;
+        let fy = oy + dy + r;
+        if fx >= 0 && fy >= 0 {
+            if ops
+                .fb_blit_rect(fx as u32, fy as u32, max_cols as u32, 1, &row_px[..max_cols])
+                .is_ok()
+            {
+                flushed_fb = true;
+            }
+        }
+    }
+    if flushed_fb {
+        let fy0 = (oy + dy).max(0) as u32;
+        ops.fb_flush_lines(fy0, h as u32);
     }
     1
 }
