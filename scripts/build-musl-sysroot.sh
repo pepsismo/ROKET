@@ -682,8 +682,8 @@ if command -v meson >/dev/null 2>&1; then
             wayland-scanner server-header "$XDG_XML" "$XDG_GEN/xdg-shell-server-protocol.h"
             wayland-scanner private-code "$XDG_XML" "$XDG_GEN/xdg-shell-protocol.c"
 
-            WLS_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags wayland-server)
-            WLS_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --libs wayland-server)
+            WLS_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags wayland-server xkbcommon)
+            WLS_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --libs wayland-server xkbcommon)
             "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie -I"$XDG_GEN" $WLS_CFLAGS \
                 "$ROOT_DIR/userland/desktop/roket_compositor.c" \
                 "$XDG_GEN/xdg-shell-protocol.c" \

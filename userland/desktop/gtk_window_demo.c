@@ -31,6 +31,13 @@ static const char *ROKET_CSS =
     "button.roket-btn:hover {"
     "  background-color: #38bdf8;"
     "  color: #0f172a;"
+    "}"
+    "entry.roket-entry {"
+    "  background-color: #11111b;"
+    "  color: #cdd6f4;"
+    "  border: 1px solid #45475a;"
+    "  border-radius: 4px;"
+    "  padding: 4px 8px;"
     "}";
 
 static void on_button_clicked(GtkButton *btn, gpointer user_data) {
@@ -78,6 +85,11 @@ int main(int argc, char **argv) {
     gtk_style_context_add_class(gtk_widget_get_style_context(sub), "roket-sub");
     gtk_box_pack_start(GTK_BOX(box), sub, FALSE, FALSE, 0);
 
+    GtkWidget *entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Type here...");
+    gtk_style_context_add_class(gtk_widget_get_style_context(entry), "roket-entry");
+    gtk_box_pack_start(GTK_BOX(box), entry, FALSE, FALSE, 2);
+
     GtkWidget *btn = gtk_button_new_with_label("GTK3 Wayland OK");
     gtk_style_context_add_class(gtk_widget_get_style_context(btn), "roket-btn");
     gtk_widget_set_halign(btn, GTK_ALIGN_CENTER);
@@ -86,6 +98,7 @@ int main(int argc, char **argv) {
 
     gtk_container_add(GTK_CONTAINER(win), box);
     gtk_widget_show_all(win);
+    gtk_widget_grab_focus(entry);
 
     gtk_main();
     return 0;
