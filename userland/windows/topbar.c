@@ -143,6 +143,7 @@ __declspec(dllimport) int BitBlt(HDC hdc, int x, int y, int cx, int cy, HDC hdcS
 /* 32-bit top-down ARGB buffers */
 static HDC g_back_dc = (HDC)0;
 static uint32_t *g_back = (uint32_t *)0; /* clean scene without cursor */
+static uint32_t *g_wall = (uint32_t *)0; /* cached wallpaper DIB (rendered once) */
 static HDC g_cur_dc = (HDC)0;
 static uint32_t *g_cur = (uint32_t *)0;  /* 16x16 cursor composite patch */
 
@@ -304,7 +305,7 @@ static void draw_win11_logo(int x, int y, int sz) {
     fill_rrect(x + p + g, y + p + g, p, p, 2, 0x0284C7, 255);
 }
 
-static void draw_wallpaper(void) {
+static void draw_wallpaper_to(uint32_t *dst) {
     for (int y = 0; y < SCREEN_H; y++) {
         int vy = y - 165;
         int vy2 = y - 240;
@@ -345,8 +346,21 @@ static void draw_wallpaper(void) {
             if (r > 255) r = 255;
             if (g > 255) g = 255;
             if (b > 255) b = 255;
-            g_back[y * SCREEN_W + x] = (r << 16) | (g << 8) | b;
+            dst[y * SCREEN_W + x] = (r << 16) | (g << 8) | b;
         }
+    }
+}
+
+static void copy_wallpaper(void) {
+    if (!g_wall) {
+        draw_wallpaper_to(g_back);
+        return;
+    }
+    uint64_t *dst64 = (uint64_t *)g_back;
+    const uint64_t *src64 = (const uint64_t *)g_wall;
+    const uint32_t count64 = (SCREEN_W * SCREEN_H) / 2;
+    for (uint32_t i = 0; i < count64; i++) {
+        dst64[i] = src64[i];
     }
 }
 
@@ -386,7 +400,7 @@ static void draw_mica_window(int x, int y, int w, int h, const char *title) {
 }
 
 static void render_scene(void) {
-    draw_wallpaper();
+    copy_wallpaper();
 
     /* Subtle desktop icons on the left */
     draw_icon(14, 18, 0x0284C7, "PC", "This PC");
@@ -679,6 +693,13 @@ static int init_backbuffers(HWND hwnd) {
     g_back = (uint32_t *)bits;
     SelectObject(g_back_dc, bmp);
 
+    void *wbits = (void *)0;
+    HBITMAP wbmp = CreateDIBSection(g_back_dc, &bmi, DIB_RGB_COLORS, &wbits, (HANDLE)0, 0);
+    if (wbmp && wbits) {
+        g_wall = (uint32_t *)wbits;
+        draw_wallpaper_to(g_wall);
+    }
+
     bmi.bmiHeader.biWidth = 16;
     bmi.bmiHeader.biHeight = -16;
     void *cbits = (void *)0;
@@ -759,7 +780,7 @@ void _start(void) {
             update_clock_only(hwnd, now_sec);
         }
         if (!had) {
-            Sleep(16);
+            Sleep(4);
         }
     }
     if (!g_test_mode) {

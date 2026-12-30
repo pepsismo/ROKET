@@ -438,6 +438,24 @@ pub fn resolve_hdc_surface_id(ops: &dyn SyscallHost, hdc: u64) -> Option<u32> {
     None
 }
 
+/// Returns `true` when `hdc` refers to a borderless (`WS_POPUP`) window.
+fn is_hdc_borderless(ops: &dyn SyscallHost, hdc: u64) -> bool {
+    let low = hdc & 0xFFFF_FFFF;
+    if (low & 0xFFFF_0000) != WINDOW_HDC_PREFIX {
+        return false;
+    }
+    let slot = (low & 0xFFFF) as usize;
+    if slot >= MAX_WINDOWS {
+        return false;
+    }
+    let pid = ops.current_pid();
+    with_gui_table(|tbl| {
+        let p_idx = ensure_proc_slot(tbl, pid);
+        let win = &tbl.procs[p_idx].windows[slot];
+        win.in_use && win.borderless
+    })
+}
+
 /// Resolves an `HDC` (`SCREEN_HDC` or `WINDOW_HDC_PREFIX | slot`) into `(valid, origin_x, origin_y)`.
 pub fn resolve_hdc_origin(ops: &dyn SyscallHost, hdc: u64) -> Option<(i32, i32)> {
     let low = hdc & 0xFFFF_FFFF;
@@ -1871,6 +1889,9 @@ pub fn gdi_bit_blt(
 
     // Fast path: blit row-by-row from 32-bit DIB into framebuffer / compositor surface
     // using a bounded stack buffer (`#![no_std]`) and flush once at the end.
+    // Borderless (`WS_POPUP`) full-screen desktops write directly to the backing
+    // framebuffer and flush once to avoid triggering `composite_all()` on every row.
+    let dst_is_borderless = is_hdc_borderless(ops, dst_hdc);
     let mut row_px = [0u32; 640];
     let mut row_bytes = [0u8; 640 * 4];
     let uw = (w as usize).min(row_px.len());
@@ -1907,8 +1928,11 @@ pub fn gdi_bit_blt(
                 row_bytes[c * 4 + 3],
             ]);
         }
-        if let Some(sid) = dst_sid {
-            let _ = ops.surface_blit_rect(sid, dx, dy + r, max_cols as u32, 1, &row_px[..max_cols]);
+        if !dst_is_borderless {
+            if let Some(sid) = dst_sid {
+                let _ =
+                    ops.surface_blit_rect(sid, dx, dy + r, max_cols as u32, 1, &row_px[..max_cols]);
+            }
         }
         let fx = ox + dx;
         let fy = oy + dy + r;
