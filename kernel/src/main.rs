@@ -490,6 +490,9 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    let input_devs = drivers::virtio_input::init();
+    serial_println!("[BOOT] VirtIO-input initialized: devices={}", input_devs);
+
     match drivers::virtio_net::init() {
         Ok(nic) => {
             serial_println!(
@@ -2259,6 +2262,69 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
                 Ok(Some((wd, mask, n)))
             }
         }
+    }
+
+    fn drm_is_card(&self, handle: u32) -> bool {
+        let Some(proc) = task::current_process() else {
+            return false;
+        };
+        let Ok(obj) = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+        else {
+            return false;
+        };
+        obj.is_drm_card()
+    }
+
+    fn drm_create_dumb(
+        &self,
+        width: u32,
+        height: u32,
+        bpp: u32,
+    ) -> Result<(u32, u32, u64), roket_linux::HostError> {
+        drivers::drm::create_dumb(width, height, bpp).map_err(map_kernel_err)
+    }
+
+    fn drm_map_dumb(&self, handle: u32) -> Result<u64, roket_linux::HostError> {
+        drivers::drm::map_dumb_offset(handle).map_err(map_kernel_err)
+    }
+
+    fn drm_destroy_dumb(&self, handle: u32) -> Result<(), roket_linux::HostError> {
+        drivers::drm::destroy_dumb(handle).map_err(map_kernel_err)
+    }
+
+    fn drm_add_fb(
+        &self,
+        handle: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+    ) -> Result<u32, roket_linux::HostError> {
+        drivers::drm::add_fb(handle, width, height, pitch).map_err(map_kernel_err)
+    }
+
+    fn drm_present_fb(&self, fb_id: u32) -> Result<(), roket_linux::HostError> {
+        drivers::drm::present_fb(fb_id).map_err(map_kernel_err)
+    }
+
+    fn drm_active_fb(&self) -> u32 {
+        drivers::drm::active_fb_id()
+    }
+
+    fn input_device_info(&self, handle: u32, name_out: &mut [u8]) -> Option<(usize, bool)> {
+        let proc = task::current_process()?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .ok()?;
+        let (name, is_kbd) = obj.input_device_info()?;
+        let bytes = name.as_bytes();
+        let n = bytes.len().min(name_out.len());
+        name_out[..n].copy_from_slice(&bytes[..n]);
+        Some((n, is_kbd))
     }
 
     fn close_handle(&self, handle: u32) -> Result<(), roket_linux::HostError> {

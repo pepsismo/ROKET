@@ -289,6 +289,14 @@ pub trait KernelObject: Send + Sync {
     fn fswatch_pop(&self) -> Result<Option<(i32, u32, alloc::string::String)>, KernelError> {
         Err(KernelError::NotSupported)
     }
+
+    fn is_drm_card(&self) -> bool {
+        false
+    }
+
+    fn input_device_info(&self) -> Option<(alloc::string::String, bool)> {
+        None
+    }
 }
 
 /// Kernel console stream backed by `COM1`.

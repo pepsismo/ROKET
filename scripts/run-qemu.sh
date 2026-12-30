@@ -122,6 +122,14 @@ if grep -Fq '"virtio-net-pci"' <<<"$DEVICE_HELP"; then
     NET_ARGS=(-netdev "user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:$GUEST_HTTP_CMD" -device virtio-net-pci,netdev=net0)
 fi
 
+INPUT_ARGS=()
+if grep -Fq '"virtio-keyboard-pci"' <<<"$DEVICE_HELP"; then
+    INPUT_ARGS+=(-device virtio-keyboard-pci)
+fi
+if grep -Fq '"virtio-mouse-pci"' <<<"$DEVICE_HELP"; then
+    INPUT_ARGS+=(-device virtio-mouse-pci)
+fi
+
 BASE_ARGS=(
     -machine q35
     -smp 4
@@ -130,6 +138,7 @@ BASE_ARGS=(
     -monitor none
     -serial stdio
     "${GPU_ARGS[@]}"
+    "${INPUT_ARGS[@]}"
     "${NET_ARGS[@]}"
     "${PFLASH_ARGS[@]}"
     "${KVM_ARGS[@]}"

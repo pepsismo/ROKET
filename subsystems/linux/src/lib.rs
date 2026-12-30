@@ -340,6 +340,30 @@ pub trait SyscallHost {
     fn fswatch_pop(&self, _handle: u32, _name_out: &mut [u8]) -> Result<Option<(i32, u32, usize)>, HostError> {
         Err(HostError::NotSupported)
     }
+    fn drm_is_card(&self, _handle: u32) -> bool {
+        false
+    }
+    fn drm_create_dumb(&self, _width: u32, _height: u32, _bpp: u32) -> Result<(u32, u32, u64), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_map_dumb(&self, _handle: u32) -> Result<u64, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_destroy_dumb(&self, _handle: u32) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_add_fb(&self, _handle: u32, _width: u32, _height: u32, _pitch: u32) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_present_fb(&self, _fb_id: u32) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_active_fb(&self) -> u32 {
+        0
+    }
+    fn input_device_info(&self, _handle: u32, _name_out: &mut [u8]) -> Option<(usize, bool)> {
+        None
+    }
     fn close_handle(&self, handle: u32) -> Result<(), HostError>;
     fn map_anonymous(
         &self,

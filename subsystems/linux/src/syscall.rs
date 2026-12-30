@@ -2389,12 +2389,357 @@ fn sys_shutdown(ops: &dyn SyscallHost, fd_raw: u64, how: u64) -> i64 {
     }
 }
 
+fn sys_drm_ioctl(ops: &dyn SyscallHost, req: u64, arg_ptr: u64) -> i64 {
+    const DRM_IOCTL_VERSION: u64 = 0xc040_6400;
+    const DRM_IOCTL_GET_CAP: u64 = 0xc010_640c;
+    const DRM_IOCTL_MODE_GETRESOURCES: u64 = 0xc040_64a0;
+    const DRM_IOCTL_MODE_GETCRTC: u64 = 0xc068_64a1;
+    const DRM_IOCTL_MODE_SETCRTC: u64 = 0xc068_64a2;
+    const DRM_IOCTL_MODE_GETENCODER: u64 = 0xc014_64a6;
+    const DRM_IOCTL_MODE_GETCONNECTOR: u64 = 0xc050_64a7;
+    const DRM_IOCTL_MODE_ADDFB: u64 = 0xc01c_64ae;
+    const DRM_IOCTL_MODE_ADDFB2: u64 = 0xc068_64b8;
+    const DRM_IOCTL_MODE_PAGE_FLIP: u64 = 0xc018_64b0;
+    const DRM_IOCTL_MODE_CREATE_DUMB: u64 = 0xc020_64b2;
+    const DRM_IOCTL_MODE_MAP_DUMB: u64 = 0xc010_64b3;
+    const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = 0xc004_64b4;
+    const DRM_CAP_DUMB_BUFFER: u64 = 1;
+
+    let Some((w, h)) = ops.display_info() else {
+        return -ENOTTY;
+    };
+
+    match req {
+        DRM_IOCTL_VERSION => {
+            let mut raw = [0u8; 64];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            raw[0..4].copy_from_slice(&1u32.to_le_bytes()); // version_major
+            raw[4..8].copy_from_slice(&0u32.to_le_bytes()); // version_minor
+            raw[8..12].copy_from_slice(&0u32.to_le_bytes()); // version_patchlevel
+            let name = b"roket_drm";
+            let name_len = u64::from_le_bytes([
+                raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+            ]);
+            let name_ptr = u64::from_le_bytes([
+                raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+            ]);
+            if name_ptr != 0 && name_len > 0 {
+                let n = (name_len as usize).min(name.len());
+                let _ = ops.copy_to_user(name_ptr, &name[..n]);
+            }
+            raw[16..24].copy_from_slice(&(name.len() as u64).to_le_bytes());
+            match ops.copy_to_user(arg_ptr, &raw) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_GET_CAP => {
+            let mut raw = [0u8; 16];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let cap = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            let val = if cap == DRM_CAP_DUMB_BUFFER { 1u64 } else { 0u64 };
+            raw[8..16].copy_from_slice(&val.to_le_bytes());
+            match ops.copy_to_user(arg_ptr, &raw) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_GETRESOURCES => {
+            let mut raw = [0u8; 64];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let crtc_ptr = u64::from_le_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]);
+            let conn_ptr = u64::from_le_bytes([
+                raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+            ]);
+            let enc_ptr = u64::from_le_bytes([
+                raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+            ]);
+            let count_crtcs = u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]);
+            let count_conns = u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]);
+            let count_encs = u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
+            if crtc_ptr != 0 && count_crtcs >= 1 {
+                let _ = ops.copy_to_user(crtc_ptr, &1u32.to_le_bytes());
+            }
+            if enc_ptr != 0 && count_encs >= 1 {
+                let _ = ops.copy_to_user(enc_ptr, &2u32.to_le_bytes());
+            }
+            if conn_ptr != 0 && count_conns >= 1 {
+                let _ = ops.copy_to_user(conn_ptr, &3u32.to_le_bytes());
+            }
+            raw[32..36].copy_from_slice(&0u32.to_le_bytes()); // count_fbs
+            raw[36..40].copy_from_slice(&1u32.to_le_bytes()); // count_crtcs
+            raw[40..44].copy_from_slice(&1u32.to_le_bytes()); // count_connectors
+            raw[44..48].copy_from_slice(&1u32.to_le_bytes()); // count_encoders
+            raw[48..52].copy_from_slice(&1u32.to_le_bytes()); // min_width
+            raw[52..56].copy_from_slice(&4096u32.to_le_bytes()); // max_width
+            raw[56..60].copy_from_slice(&1u32.to_le_bytes()); // min_height
+            raw[60..64].copy_from_slice(&4096u32.to_le_bytes()); // max_height
+            match ops.copy_to_user(arg_ptr, &raw) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_GETENCODER => {
+            let mut raw = [0u8; 20];
+            raw[0..4].copy_from_slice(&2u32.to_le_bytes()); // encoder_id
+            raw[4..8].copy_from_slice(&0u32.to_le_bytes()); // DRM_MODE_ENCODER_NONE
+            raw[8..12].copy_from_slice(&1u32.to_le_bytes()); // crtc_id
+            raw[12..16].copy_from_slice(&1u32.to_le_bytes()); // possible_crtcs
+            raw[16..20].copy_from_slice(&0u32.to_le_bytes()); // possible_clones
+            match ops.copy_to_user(arg_ptr, &raw) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_GETCONNECTOR => {
+            let mut raw = [0u8; 80];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let encs_ptr = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            let modes_ptr = u64::from_le_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]);
+            let count_modes = u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]]);
+            let count_encs = u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]);
+            if encs_ptr != 0 && count_encs >= 1 {
+                let _ = ops.copy_to_user(encs_ptr, &2u32.to_le_bytes());
+            }
+            if modes_ptr != 0 && count_modes >= 1 {
+                let mut mode = [0u8; 68];
+                let clock = w.saturating_mul(h).saturating_mul(60) / 1000;
+                mode[0..4].copy_from_slice(&clock.to_le_bytes());
+                mode[4..6].copy_from_slice(&(w as u16).to_le_bytes()); // hdisplay
+                mode[12..14].copy_from_slice(&(h as u16).to_le_bytes()); // vdisplay
+                mode[28..32].copy_from_slice(&60u32.to_le_bytes()); // vrefresh
+                let _ = ops.copy_to_user(modes_ptr, &mode);
+            }
+            raw[32..36].copy_from_slice(&1u32.to_le_bytes()); // count_modes
+            raw[36..40].copy_from_slice(&0u32.to_le_bytes()); // count_props
+            raw[40..44].copy_from_slice(&1u32.to_le_bytes()); // count_encoders
+            raw[44..48].copy_from_slice(&2u32.to_le_bytes()); // encoder_id
+            raw[48..52].copy_from_slice(&3u32.to_le_bytes()); // connector_id
+            raw[52..56].copy_from_slice(&15u32.to_le_bytes()); // DRM_MODE_CONNECTOR_VIRTUAL
+            raw[56..60].copy_from_slice(&1u32.to_le_bytes()); // connector_type_id
+            raw[60..64].copy_from_slice(&1u32.to_le_bytes()); // DRM_MODE_CONNECTED
+            match ops.copy_to_user(arg_ptr, &raw) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_GETCRTC => {
+            let mut raw = [0u8; 104];
+            raw[8..12].copy_from_slice(&1u32.to_le_bytes()); // crtc_id
+            raw[12..16].copy_from_slice(&ops.drm_active_fb().to_le_bytes());
+            raw[28..32].copy_from_slice(&1u32.to_le_bytes()); // mode_valid
+            raw[36..38].copy_from_slice(&(w as u16).to_le_bytes());
+            raw[44..46].copy_from_slice(&(h as u16).to_le_bytes());
+            raw[60..64].copy_from_slice(&60u32.to_le_bytes());
+            match ops.copy_to_user(arg_ptr, &raw) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_SETCRTC => {
+            let mut raw = [0u8; 104];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let fb_id = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            match ops.drm_present_fb(fb_id) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_PAGE_FLIP => {
+            let mut raw = [0u8; 24];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let fb_id = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            match ops.drm_present_fb(fb_id) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_CREATE_DUMB => {
+            let mut raw = [0u8; 32];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let bh = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let bw = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let bpp = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            match ops.drm_create_dumb(bw, bh, bpp) {
+                Ok((handle, pitch, size)) => {
+                    raw[16..20].copy_from_slice(&handle.to_le_bytes());
+                    raw[20..24].copy_from_slice(&pitch.to_le_bytes());
+                    raw[24..32].copy_from_slice(&size.to_le_bytes());
+                    match ops.copy_to_user(arg_ptr, &raw) {
+                        Ok(()) => 0,
+                        Err(err) => to_neg_errno(err),
+                    }
+                }
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_MAP_DUMB => {
+            let mut raw = [0u8; 16];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let handle = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            match ops.drm_map_dumb(handle) {
+                Ok(off) => {
+                    raw[8..16].copy_from_slice(&off.to_le_bytes());
+                    match ops.copy_to_user(arg_ptr, &raw) {
+                        Ok(()) => 0,
+                        Err(err) => to_neg_errno(err),
+                    }
+                }
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_DESTROY_DUMB => {
+            let mut raw = [0u8; 4];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let handle = u32::from_le_bytes(raw);
+            match ops.drm_destroy_dumb(handle) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_ADDFB => {
+            let mut raw = [0u8; 28];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let bw = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let bh = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            let pitch = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            let handle = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]);
+            match ops.drm_add_fb(handle, bw, bh, pitch) {
+                Ok(fb_id) => {
+                    raw[0..4].copy_from_slice(&fb_id.to_le_bytes());
+                    match ops.copy_to_user(arg_ptr, &raw) {
+                        Ok(()) => 0,
+                        Err(err) => to_neg_errno(err),
+                    }
+                }
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        DRM_IOCTL_MODE_ADDFB2 => {
+            let mut raw = [0u8; 104];
+            if let Err(err) = ops.copy_from_user(&mut raw, arg_ptr) {
+                return to_neg_errno(err);
+            }
+            let bw = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let bh = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            let handle = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
+            let pitch = u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]);
+            match ops.drm_add_fb(handle, bw, bh, pitch) {
+                Ok(fb_id) => {
+                    raw[0..4].copy_from_slice(&fb_id.to_le_bytes());
+                    match ops.copy_to_user(arg_ptr, &raw) {
+                        Ok(()) => 0,
+                        Err(err) => to_neg_errno(err),
+                    }
+                }
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        _ => -ENOTTY,
+    }
+}
+
+fn try_evdev_ioctl(ops: &dyn SyscallHost, fd: u32, req: u64, arg_ptr: u64) -> Option<i64> {
+    let mut name_buf = [0u8; 64];
+    let (name_len, is_kbd) = ops.input_device_info(fd, &mut name_buf)?;
+    let dir = (req >> 30) & 0x3;
+    let size = ((req >> 16) & 0x3FFF) as usize;
+    let typ = (req >> 8) & 0xFF;
+    let nr = req & 0xFF;
+    if typ != b'E' as u64 {
+        return None;
+    }
+    match (dir, nr) {
+        (2, 0x01) => {
+            // EVIOCGVERSION
+            let ver: u32 = 0x0001_0001;
+            Some(match ops.copy_to_user(arg_ptr, &ver.to_le_bytes()) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            })
+        }
+        (2, 0x02) => {
+            // EVIOCGID (struct input_id: bustype, vendor, product, version)
+            let mut id = [0u8; 8];
+            id[0..2].copy_from_slice(&0x06u16.to_le_bytes()); // BUS_VIRTUAL
+            id[2..4].copy_from_slice(&0x1AF4u16.to_le_bytes()); // VirtIO
+            id[4..6].copy_from_slice(&(if is_kbd { 1u16 } else { 2u16 }).to_le_bytes());
+            id[6..8].copy_from_slice(&1u16.to_le_bytes());
+            Some(match ops.copy_to_user(arg_ptr, &id) {
+                Ok(()) => 0,
+                Err(err) => to_neg_errno(err),
+            })
+        }
+        (2, 0x06) => {
+            // EVIOCGNAME(len)
+            let cap = size.min(name_buf.len());
+            let mut out = [0u8; 64];
+            let n = name_len.min(cap.saturating_sub(1));
+            out[..n].copy_from_slice(&name_buf[..n]);
+            Some(match ops.copy_to_user(arg_ptr, &out[..cap]) {
+                Ok(()) => (n + 1).min(cap) as i64,
+                Err(err) => to_neg_errno(err),
+            })
+        }
+        (2, 0x20..=0x3F) => {
+            // EVIOCGBIT(ev, len)
+            let ev = nr - 0x20;
+            let mut bits = [0u8; 32];
+            if ev == 0 {
+                // EV_SYN (0), EV_KEY (1), EV_REL (2 for pointer)
+                bits[0] = if is_kbd { 0x03 } else { 0x07 };
+            }
+            let n = size.min(bits.len());
+            Some(match ops.copy_to_user(arg_ptr, &bits[..n]) {
+                Ok(()) => n as i64,
+                Err(err) => to_neg_errno(err),
+            })
+        }
+        (1, 0x90) => Some(0), // EVIOCGRAB
+        _ => Some(-ENOTTY),
+    }
+}
+
 fn sys_ioctl(ops: &dyn SyscallHost, fd_raw: u64, req: u64, arg_ptr: u64) -> i64 {
     let Some(fd) = parse_fd(fd_raw) else {
         return -EBADF;
     };
     if ops.stat_handle(fd).is_err() {
         return -EBADF;
+    }
+    if ops.drm_is_card(fd) {
+        return sys_drm_ioctl(ops, req, arg_ptr);
+    }
+    if let Some(rc) = try_evdev_ioctl(ops, fd, req, arg_ptr) {
+        return rc;
     }
     if req == FBIOGET_VSCREENINFO {
         let Some((w, h)) = ops.display_info() else {

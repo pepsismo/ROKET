@@ -1,4 +1,5 @@
 pub mod compositor;
+pub mod drm;
 pub mod fb_console;
 pub mod keyboard;
 pub mod mouse;
@@ -6,4 +7,5 @@ pub mod pci;
 pub mod serial;
 pub mod virtio_blk;
 pub mod virtio_gpu;
+pub mod virtio_input;
 pub mod virtio_net;

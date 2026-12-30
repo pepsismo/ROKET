@@ -338,7 +338,7 @@ pub fn read_all(path: &str) -> Result<Vec<u8>, KernelError> {
 
 fn open_devfs(rel: &str) -> Result<Arc<dyn KernelObject>, KernelError> {
     match rel {
-        "" | "input" | "pts" => Err(KernelError::InvalidArgument),
+        "" | "input" | "pts" | "dri" => Err(KernelError::InvalidArgument),
         "null" => Ok(Arc::new(NullDeviceObject)),
         "zero" => Ok(Arc::new(ZeroDeviceObject)),
         "ptmx" => crate::object::pty::allocate_pty(),
@@ -348,8 +348,21 @@ fn open_devfs(rel: &str) -> Result<Arc<dyn KernelObject>, KernelError> {
             }
             Ok(Arc::new(FramebufferObject::new()))
         }
+        "dri/card0" => {
+            if crate::drivers::drm::dimensions().is_none() {
+                return Err(KernelError::NotFound);
+            }
+            Ok(Arc::new(crate::drivers::drm::DrmCardObject))
+        }
         "input/event0" => Ok(Arc::new(InputEventDeviceObject)),
         other => {
+            if let Some(id_str) = other.strip_prefix("input/event") {
+                let id: usize = id_str.parse().map_err(|_| KernelError::NotFound)?;
+                if id >= 1 && id - 1 < crate::drivers::virtio_input::device_count() {
+                    return Ok(Arc::new(crate::drivers::virtio_input::VirtioInputNode::new(id - 1)));
+                }
+                return Err(KernelError::NotFound);
+            }
             if let Some(id_str) = other.strip_prefix("pts/") {
                 let id: u32 = id_str.parse().map_err(|_| KernelError::NotFound)?;
                 return crate::object::pty::open_pty_slave(id);
@@ -721,8 +734,16 @@ pub fn open_dir(path: &str) -> Result<Arc<DirObject>, KernelError> {
                 (String::from("ptmx"), false),
                 (String::from("pts"), true),
                 (String::from("input"), true),
+                (String::from("dri"), true),
             ],
-            "input" => vec![(String::from("event0"), false)],
+            "dri" => vec![(String::from("card0"), false)],
+            "input" => {
+                let mut v = vec![(String::from("event0"), false)];
+                for i in 0..crate::drivers::virtio_input::device_count() {
+                    v.push((format!("event{}", i + 1), false));
+                }
+                v
+            }
             "pts" => crate::object::pty::list_active_ptys()
                 .into_iter()
                 .map(|id| (format!("{}", id), false))
@@ -1208,5 +1229,9 @@ impl KernelObject for InputEventDeviceObject {
             crate::drivers::mouse::inject_event(kind);
         }
         Ok(buf.len())
+    }
+
+    fn input_device_info(&self) -> Option<(String, bool)> {
+        Some((String::from("PS/2 Mouse"), false))
     }
 }
