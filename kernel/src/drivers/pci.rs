@@ -58,6 +58,121 @@ pub fn read_u8(addr: PciAddress, offset: u8) -> u8 {
     ((read_u32(addr, offset) >> shift) & 0xFF) as u8
 }
 
+pub fn write_u16(addr: PciAddress, offset: u8, value: u16) {
+    let shift = (offset & 2) * 8;
+    let mask = !(0xFFFFu32 << shift);
+    let cur = read_u32(addr, offset);
+    write_u32(addr, offset, (cur & mask) | (u32::from(value) << shift));
+}
+
+pub fn write_u8(addr: PciAddress, offset: u8, value: u8) {
+    let shift = (offset & 3) * 8;
+    let mask = !(0xFFu32 << shift);
+    let cur = read_u32(addr, offset);
+    write_u32(addr, offset, (cur & mask) | (u32::from(value) << shift));
+}
+
+/// Returns `(phys_base, size_bytes)` for an MMIO BAR (`0..6`), restoring the BAR register.
+/// Returns `None` for I/O or unimplemented BARs.
+pub fn read_bar_info(addr: PciAddress, bar_index: u8) -> Option<(u64, u64)> {
+    if bar_index >= 6 {
+        return None;
+    }
+    let reg = 0x10 + bar_index * 4;
+    let rflags: u64;
+    // SAFETY: Reading/saving RFLAGS and masking interrupts briefly while probing PCI BAR sizing.
+    unsafe {
+        core::arch::asm!("pushfq; pop {}; cli", out(reg) rflags, options(nomem, preserves_flags));
+    }
+
+    let orig_low = read_u32(addr, reg);
+    let result = if (orig_low & 0x1) != 0 {
+        None
+    } else {
+        let bar_type = (orig_low >> 1) & 0x3;
+        if bar_type == 0x2 && bar_index + 1 < 6 {
+            let orig_high = read_u32(addr, reg + 4);
+            let phys = (u64::from(orig_high) << 32) | u64::from(orig_low & !0xF);
+            write_u32(addr, reg, 0xFFFF_FFFF);
+            write_u32(addr, reg + 4, 0xFFFF_FFFF);
+            let mask_low = read_u32(addr, reg) & !0xF;
+            let mask_high = read_u32(addr, reg + 4);
+            write_u32(addr, reg, orig_low);
+            write_u32(addr, reg + 4, orig_high);
+            let mask = (u64::from(mask_high) << 32) | u64::from(mask_low);
+            let size = if mask == 0 { 0 } else { (!mask).wrapping_add(1) };
+            if phys == 0 || size == 0 {
+                None
+            } else {
+                Some((phys, size))
+            }
+        } else {
+            let phys = u64::from(orig_low & !0xF);
+            write_u32(addr, reg, 0xFFFF_FFFF);
+            let mask = u64::from(read_u32(addr, reg) & !0xF);
+            write_u32(addr, reg, orig_low);
+            let size = if mask == 0 {
+                0
+            } else {
+                ((!mask) & 0xFFFF_FFFF).wrapping_add(1)
+            };
+            if phys == 0 || size == 0 {
+                None
+            } else {
+                Some((phys, size))
+            }
+        }
+    };
+
+    if (rflags & 0x200) != 0 {
+        // SAFETY: Restoring IF flag saved at entry.
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+        }
+    }
+    result
+}
+
+/// Enumerates all present PCI functions on bus 0.
+pub fn enumerate_all() -> alloc::vec::Vec<PciDevice> {
+    let mut out = alloc::vec::Vec::new();
+    for device in 0u8..32 {
+        let base_addr = PciAddress {
+            bus: 0,
+            device,
+            function: 0,
+        };
+        let v0 = read_u16(base_addr, 0x00);
+        if v0 == 0xFFFF {
+            continue;
+        }
+        let header_type = read_u8(base_addr, 0x0E);
+        let max_func = if (header_type & 0x80) != 0 { 8 } else { 1 };
+        for function in 0u8..max_func {
+            let addr = PciAddress {
+                bus: 0,
+                device,
+                function,
+            };
+            let vid = read_u16(addr, 0x00);
+            if vid == 0xFFFF {
+                continue;
+            }
+            let did = read_u16(addr, 0x02);
+            let cc = read_u8(addr, 0x0B);
+            let sc = read_u8(addr, 0x0A);
+            out.push(PciDevice {
+                addr,
+                vendor_id: vid,
+                device_id: did,
+                class_code: cc,
+                subclass: sc,
+            });
+        }
+    }
+    out
+}
+
 /// Enables I/O space, Memory space, and Bus Mastering on a PCI function.
 pub fn enable_bus_master(addr: PciAddress) {
     let mut cmd_status = read_u32(addr, 0x04);

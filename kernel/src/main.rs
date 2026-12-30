@@ -796,6 +796,13 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    let lkpi_rc = drivers::driver_host::init_linuxkpi();
+    if lkpi_rc != 0 {
+        serial_println!("[TEST:linuxkpi] FAIL: rc={}", lkpi_rc);
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
+    }
+
     // Load Linux ELF64, Windows PE32+, and macOS Mach-O 64-bit executables directly
     // from VirtIO-blk FAT32 disk and execute all five concurrently on the neutral scheduler.
     let disk_binaries = [

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "kernel",
     "subsystems/linux",
+    "subsystems/linuxkpi",
     "subsystems/windows",
     "subsystems/macos",
 ]

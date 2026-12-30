@@ -1,0 +1,8 @@
+[package]
+name = "roket-linuxkpi"
+version = "0.1.0"
+edition = "2024"
+description = "FreeBSD-style LinuxKPI kernel driver compatibility shim for roket"
+
+[lib]
+path = "src/lib.rs"

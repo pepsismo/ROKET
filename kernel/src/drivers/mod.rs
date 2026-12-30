@@ -2,6 +2,7 @@ pub mod acpi;
 pub mod ahci;
 pub mod block;
 pub mod compositor;
+pub mod driver_host;
 pub mod drm;
 pub mod e1000e;
 pub mod fb_console;

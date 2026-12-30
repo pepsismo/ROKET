@@ -13,5 +13,6 @@ bench = false
 [dependencies]
 limine = "0.6.5"
 roket-linux = { path = "../subsystems/linux" }
+roket-linuxkpi = { path = "../subsystems/linuxkpi" }
 roket-windows = { path = "../subsystems/windows" }
 roket-macos = { path = "../subsystems/macos" }
