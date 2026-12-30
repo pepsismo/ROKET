@@ -365,10 +365,12 @@ pub extern "C" fn _start() -> ! {
         RING3_EXIT_CODE.load(Ordering::Acquire)
     );
 
-    match drivers::virtio_blk::init() {
-        Ok(info) => {
+    match drivers::virtio_blk::init_all() {
+        Ok(infos) => {
+            let info = infos[0];
             serial_println!(
-                "[BOOT] VirtIO-blk initialized: pci_dev={} capacity={} sectors ({} MiB)",
+                "[BOOT] VirtIO-blk initialized: devices={} pci_dev={} capacity={} sectors ({} MiB)",
+                infos.len(),
                 info.pci_device,
                 info.sector_count,
                 (info.sector_count * drivers::virtio_blk::SECTOR_SIZE as u64) / (1024 * 1024)
@@ -416,6 +418,45 @@ pub extern "C" fn _start() -> ! {
             qemu::exit(qemu::QemuExitCode::Failure);
             arch::halt_loop();
         }
+    }
+
+    if drivers::virtio_blk::device_count() > 1 {
+        match fs::ext4::mount(1) {
+            Ok(info) => {
+                serial_println!(
+                    "[BOOT] ext4 mounted: dev=1 label={} block_size={}",
+                    info.label,
+                    info.block_size
+                );
+                let hello = fs::ext4::read_file("hello.txt");
+                let link_target = fs::ext4::readlink("latest.txt");
+                let sym = fs::ext4::read_file("latest.txt");
+                let wrote = fs::ext4::write_file("ktest.txt", b"kernel-ext4-ok\n");
+                let readback = fs::ext4::read_file("ktest.txt");
+                if hello.as_deref() == Ok(b"hello-from-ext4\n")
+                    && link_target.as_deref() == Ok("hello.txt")
+                    && sym.as_deref() == Ok(b"hello-from-ext4\n")
+                    && wrote.is_ok()
+                    && readback.as_deref() == Ok(b"kernel-ext4-ok\n")
+                {
+                    serial_println!("[TEST:vfs-ext4] PASS (read+symlink+write)");
+                } else {
+                    serial_println!("[TEST:vfs-ext4] FAIL");
+                    qemu::exit(qemu::QemuExitCode::Failure);
+                    arch::halt_loop();
+                }
+            }
+            Err(err) => {
+                serial_println!("[BOOT] ext4 mount skipped on dev=1: {:?}", err);
+            }
+        }
+    }
+    if fs::btrfs::self_test().is_ok() {
+        serial_println!("[TEST:btrfs-probe] PASS (magic=_BHRfS_M)");
+    } else {
+        serial_println!("[TEST:btrfs-probe] FAIL");
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
     }
 
     match drivers::virtio_gpu::init() {

@@ -93,6 +93,12 @@ elif [[ -f "$BUILD_DIR/roket-uefi.img" ]]; then
         -drive "if=none,id=bootdisk,format=raw,file=$BUILD_DIR/roket-uefi.img"
         -device "virtio-blk-pci,drive=bootdisk"
     )
+    if [[ -f "$BUILD_DIR/roket-ext4.img" ]]; then
+        DRIVE_ARGS+=(
+            -drive "if=none,id=ext4disk,format=raw,file=$BUILD_DIR/roket-ext4.img"
+            -device "virtio-blk-pci,drive=ext4disk"
+        )
+    fi
 else
     echo "[QEMU] ERROR: no existe imagen en $BUILD_DIR/. Ejecutá ./scripts/build-image.sh primero." >&2
     exit 1

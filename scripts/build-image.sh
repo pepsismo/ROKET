@@ -301,7 +301,21 @@ mcopy -i "$UEFI_IMG" "$USER_WIN_SYSINFO_EXE" ::/c/Windows/System32/sysinfo.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_REG_EXE" ::/c/Windows/System32/reg.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_FINDSTR_EXE" ::/c/Windows/System32/findstr.exe
 
-# 2. Imagen ISO híbrida UEFI+BIOS (si xorriso está disponible o se pidió explícitamente)
+# 2. Disco secundario ext4 (16 MiB) montado en /mnt/ext4
+if command -v mkfs.ext4 >/dev/null 2>&1; then
+    EXT4_IMG="$BUILD_DIR/roket-ext4.img"
+    EXT4_STAGE="$BUILD_DIR/ext4_root"
+    echo "[BUILD] Generando imagen secundaria ext4 en $EXT4_IMG..."
+    rm -rf "$EXT4_STAGE" "$EXT4_IMG"
+    mkdir -p "$EXT4_STAGE/docs"
+    printf 'hello-from-ext4\n' > "$EXT4_STAGE/hello.txt"
+    printf 'roket ext4 extent filesystem\n' > "$EXT4_STAGE/docs/info.txt"
+    ln -s hello.txt "$EXT4_STAGE/latest.txt"
+    truncate -s 16M "$EXT4_IMG"
+    mkfs.ext4 -q -F -b 4096 -O extent,^metadata_csum,^64bit -L ROKET_EXT4 -d "$EXT4_STAGE" "$EXT4_IMG"
+fi
+
+# 3. Imagen ISO híbrida UEFI+BIOS (si xorriso está disponible o se pidió explícitamente)
 if [[ "$BUILD_ISO" != "no" ]]; then
     if command -v xorriso >/dev/null 2>&1; then
         ISO_ROOT="$BUILD_DIR/iso_root"

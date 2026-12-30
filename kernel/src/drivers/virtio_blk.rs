@@ -124,7 +124,10 @@ struct VirtioBlkDevice {
 // SAFETY: `VirtioBlkDevice` is only accessed through `VIRTIO_BLK` spinlock.
 unsafe impl Send for VirtioBlkDevice {}
 
-static VIRTIO_BLK: SpinLock<Option<VirtioBlkDevice>> = SpinLock::new(None);
+const MAX_BLK_DEVS: usize = 4;
+const NONE_BLK: Option<VirtioBlkDevice> = None;
+static VIRTIO_BLKS: SpinLock<[Option<VirtioBlkDevice>; MAX_BLK_DEVS]> =
+    SpinLock::new([NONE_BLK; MAX_BLK_DEVS]);
 
 fn map_mmio(phys: u64, len: u64) -> Result<u64, KernelError> {
     let page_phys = phys & !PAGE_MASK;
@@ -222,11 +225,7 @@ fn find_virtio_caps(
     (common, notify, device)
 }
 
-/// Discovers and initializes the first VirtIO-blk Modern PCI device.
-pub fn init() -> Result<BlockDeviceInfo, KernelError> {
-    let dev = pci::find_device(VIRTIO_VENDOR_ID, &VIRTIO_BLK_DEVICE_IDS)
-        .ok_or(KernelError::NotFound)?;
-
+fn init_one(dev: pci::PciDevice) -> Result<(VirtioBlkDevice, BlockDeviceInfo), KernelError> {
     pci::enable_bus_master(dev.addr);
 
     let (common_cap, notify_cap, device_cap) = find_virtio_caps(dev.addr);
@@ -337,7 +336,7 @@ pub fn init() -> Result<BlockDeviceInfo, KernelError> {
     let notify_addr =
         (notify_va + u64::from(queue_notify_off) * u64::from(notify_cap.notify_mult)) as *mut u16;
 
-    *VIRTIO_BLK.lock_irqsave() = Some(VirtioBlkDevice {
+    let blk = VirtioBlkDevice {
         notify_addr,
         desc_virt,
         avail_virt,
@@ -349,25 +348,62 @@ pub fn init() -> Result<BlockDeviceInfo, KernelError> {
         queue_size,
         last_used_idx: 0,
         sector_count,
-    });
-
-    Ok(BlockDeviceInfo {
+    };
+    let info = BlockDeviceInfo {
         sector_count,
         pci_device: dev.addr.device,
-    })
+    };
+    Ok((blk, info))
 }
 
-/// Reads `buf.len()` bytes (must be a multiple of 512 bytes) starting at `start_sector`.
-pub fn read_sectors(start_sector: u64, buf: &mut [u8]) -> Result<(), KernelError> {
+/// Discovers and initializes all VirtIO-blk Modern PCI devices on bus 0 (up to 4).
+pub fn init_all() -> Result<alloc::vec::Vec<BlockDeviceInfo>, KernelError> {
+    let found = pci::find_all_devices(VIRTIO_VENDOR_ID, &VIRTIO_BLK_DEVICE_IDS);
+    if found.is_empty() {
+        return Err(KernelError::NotFound);
+    }
+    let mut infos = alloc::vec::Vec::new();
+    let mut slots = VIRTIO_BLKS.lock_irqsave();
+    for (idx, pci_dev) in found.into_iter().take(MAX_BLK_DEVS).enumerate() {
+        let (blk, info) = init_one(pci_dev)?;
+        slots[idx] = Some(blk);
+        infos.push(info);
+    }
+    Ok(infos)
+}
+
+/// Discovers and initializes the first VirtIO-blk Modern PCI device.
+#[allow(dead_code)]
+pub fn init() -> Result<BlockDeviceInfo, KernelError> {
+    let infos = init_all()?;
+    infos.into_iter().next().ok_or(KernelError::NotFound)
+}
+
+/// Returns the number of initialized VirtIO-blk devices.
+#[allow(dead_code)]
+pub fn device_count() -> usize {
+    let slots = VIRTIO_BLKS.lock_irqsave();
+    slots.iter().filter(|s| s.is_some()).count()
+}
+
+/// Reads `buf.len()` bytes (multiple of 512) starting at `start_sector` from device `dev_idx`.
+pub fn read_sectors_dev(
+    dev_idx: usize,
+    start_sector: u64,
+    buf: &mut [u8],
+) -> Result<(), KernelError> {
     if buf.is_empty() {
         return Ok(());
     }
     if (buf.len() % SECTOR_SIZE) != 0 {
         return Err(KernelError::InvalidArgument);
     }
+    if dev_idx >= MAX_BLK_DEVS {
+        return Err(KernelError::NotFound);
+    }
 
-    let mut guard = VIRTIO_BLK.lock_irqsave();
-    let dev = guard.as_mut().ok_or(KernelError::NotFound)?;
+    let mut guard = VIRTIO_BLKS.lock_irqsave();
+    let dev = guard[dev_idx].as_mut().ok_or(KernelError::NotFound)?;
 
     let total_sectors = (buf.len() / SECTOR_SIZE) as u64;
     if start_sector
@@ -471,17 +507,29 @@ pub fn read_sectors(start_sector: u64, buf: &mut [u8]) -> Result<(), KernelError
     Ok(())
 }
 
-/// Writes `buf.len()` bytes (must be a multiple of 512 bytes) starting at `start_sector`.
-pub fn write_sectors(start_sector: u64, buf: &[u8]) -> Result<(), KernelError> {
+/// Reads `buf.len()` bytes (must be a multiple of 512 bytes) starting at `start_sector` from device 0.
+pub fn read_sectors(start_sector: u64, buf: &mut [u8]) -> Result<(), KernelError> {
+    read_sectors_dev(0, start_sector, buf)
+}
+
+/// Writes `buf.len()` bytes (multiple of 512) starting at `start_sector` to device `dev_idx`.
+pub fn write_sectors_dev(
+    dev_idx: usize,
+    start_sector: u64,
+    buf: &[u8],
+) -> Result<(), KernelError> {
     if buf.is_empty() {
         return Ok(());
     }
     if (buf.len() % SECTOR_SIZE) != 0 {
         return Err(KernelError::InvalidArgument);
     }
+    if dev_idx >= MAX_BLK_DEVS {
+        return Err(KernelError::NotFound);
+    }
 
-    let mut guard = VIRTIO_BLK.lock_irqsave();
-    let dev = guard.as_mut().ok_or(KernelError::NotFound)?;
+    let mut guard = VIRTIO_BLKS.lock_irqsave();
+    let dev = guard[dev_idx].as_mut().ok_or(KernelError::NotFound)?;
 
     let total_sectors = (buf.len() / SECTOR_SIZE) as u64;
     if start_sector
@@ -583,4 +631,9 @@ pub fn write_sectors(start_sector: u64, buf: &[u8]) -> Result<(), KernelError> {
     }
 
     Ok(())
+}
+
+/// Writes `buf.len()` bytes (must be a multiple of 512 bytes) starting at `start_sector` to device 0.
+pub fn write_sectors(start_sector: u64, buf: &[u8]) -> Result<(), KernelError> {
+    write_sectors_dev(0, start_sector, buf)
 }

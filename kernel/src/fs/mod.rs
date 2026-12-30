@@ -1,3 +1,5 @@
+pub mod btrfs;
+pub mod ext4;
 pub mod fat32;
 
 use alloc::format;
@@ -17,6 +19,7 @@ enum MountBackend {
     DevFs,
     ProcFs,
     TmpFs,
+    Ext4,
     Fat32Subtree,
     Fat32Root,
 }
@@ -27,7 +30,11 @@ struct MountPoint {
 }
 
 /// Neutral VFS mount table ordered by longest prefix first.
-const MOUNTS: [MountPoint; 5] = [
+const MOUNTS: [MountPoint; 6] = [
+    MountPoint {
+        prefix: "/mnt/ext4",
+        backend: MountBackend::Ext4,
+    },
     MountPoint {
         prefix: "/dev",
         backend: MountBackend::DevFs,
@@ -186,12 +193,17 @@ fn generate_procfs_bytes(rel: &str) -> Result<Vec<u8>, KernelError> {
             ));
         }
         "mounts" => {
-            let s = "fat32 / vfat rw 0 0\n\
-                     devfs /dev devtmpfs rw 0 0\n\
-                     proc /proc proc rw 0 0\n\
-                     tmpfs /tmp tmpfs rw 0 0\n\
-                     fat32 /c vfat rw 0 0\n";
-            return Ok(Vec::from(s.as_bytes()));
+            let mut s = String::from(
+                "fat32 / vfat rw 0 0\n\
+                 devfs /dev devtmpfs rw 0 0\n\
+                 proc /proc proc rw 0 0\n\
+                 tmpfs /tmp tmpfs rw 0 0\n\
+                 fat32 /c vfat rw 0 0\n",
+            );
+            if ext4::is_mounted() {
+                s.push_str("ext4 /mnt/ext4 ext4 rw 0 0\n");
+            }
+            return Ok(s.into_bytes());
         }
         _ => {}
     }
@@ -293,7 +305,10 @@ pub fn is_dir(path: &str) -> bool {
         (MountBackend::DevFs, rel) => rel.is_empty() || rel == "input" || rel == "pts",
         (MountBackend::ProcFs, rel) => is_procfs_dir(rel),
         (MountBackend::TmpFs, rel) => TMPFS.lock_irqsave().is_dir(rel),
-        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::list_dir(&norm).is_ok(),
+        (MountBackend::Ext4, rel) => ext4::is_dir(rel),
+        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => {
+            (norm == "/mnt" && ext4::is_mounted()) || fat32::list_dir(&norm).is_ok()
+        }
     }
 }
 
@@ -316,6 +331,7 @@ pub fn read_all(path: &str) -> Result<Vec<u8>, KernelError> {
             let bytes = backing.lock_irqsave().clone();
             Ok(bytes)
         }
+        (MountBackend::Ext4, rel) => ext4::read_file(rel),
         (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::read_file(&norm),
     }
 }
@@ -373,6 +389,14 @@ fn open_tmpfs(
     Err(KernelError::NotFound)
 }
 
+fn flush_persist_file(path: &str, data: &[u8]) -> Result<(), KernelError> {
+    if let Some(rel) = path.strip_prefix("/mnt/ext4/") {
+        ext4::write_file(rel, data)
+    } else {
+        fat32::write_file(path, data)
+    }
+}
+
 fn open_fat32(
     norm: String,
     create: bool,
@@ -422,6 +446,26 @@ pub fn open_file(
             Ok(Arc::new(FileObject::new(bytes)))
         }
         (MountBackend::TmpFs, rel) => open_tmpfs(rel, create, truncate, writable),
+        (MountBackend::Ext4, rel) => {
+            match ext4::read_file(rel) {
+                Ok(disk_bytes) => {
+                    if writable {
+                        let initial = if truncate { Vec::new() } else { disk_bytes };
+                        if truncate {
+                            ext4::write_file(rel, &initial)?;
+                        }
+                        Ok(Arc::new(FileObject::new_persistent(norm, initial)))
+                    } else {
+                        Ok(Arc::new(FileObject::new(disk_bytes)))
+                    }
+                }
+                Err(KernelError::NotFound) if create && writable => {
+                    ext4::write_file(rel, &[])?;
+                    Ok(Arc::new(FileObject::new_persistent(norm, Vec::new())))
+                }
+                Err(err) => Err(err),
+            }
+        }
         (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => {
             open_fat32(norm, create, truncate, writable)
         }
@@ -435,7 +479,9 @@ pub fn create_dir(path: &str) -> Result<(), KernelError> {
         return Err(KernelError::AlreadyExists);
     }
     match resolve_mount(&norm) {
-        (MountBackend::DevFs | MountBackend::ProcFs, _) => Err(KernelError::PermissionDenied),
+        (MountBackend::DevFs | MountBackend::ProcFs | MountBackend::Ext4, _) => {
+            Err(KernelError::PermissionDenied)
+        }
         (MountBackend::TmpFs, rel) => {
             let mut tmp = TMPFS.lock_irqsave();
             if tmp.is_dir(rel) || tmp.files.iter().any(|(p, _)| p == rel) {
@@ -458,7 +504,9 @@ pub fn remove(path: &str) -> Result<(), KernelError> {
         return Err(KernelError::PermissionDenied);
     }
     match resolve_mount(&norm) {
-        (MountBackend::DevFs | MountBackend::ProcFs, _) => Err(KernelError::PermissionDenied),
+        (MountBackend::DevFs | MountBackend::ProcFs | MountBackend::Ext4, _) => {
+            Err(KernelError::PermissionDenied)
+        }
         (MountBackend::TmpFs, rel) => {
             let mut tmp = TMPFS.lock_irqsave();
             if let Some(idx) = tmp.files.iter().position(|(p, _)| p == rel) {
@@ -581,7 +629,9 @@ pub fn truncate_path(path: &str, new_len: u64) -> Result<(), KernelError> {
     let norm = normalize_path(path);
     let target_len = usize::try_from(new_len).map_err(|_| KernelError::OutOfMemory)?;
     match resolve_mount(&norm) {
-        (MountBackend::DevFs | MountBackend::ProcFs, _) => Err(KernelError::InvalidArgument),
+        (MountBackend::DevFs | MountBackend::ProcFs | MountBackend::Ext4, _) => {
+            Err(KernelError::InvalidArgument)
+        }
         (MountBackend::TmpFs, rel) => {
             let tmp = TMPFS.lock_irqsave();
             if tmp.is_dir(rel) {
@@ -679,20 +729,30 @@ pub fn open_dir(path: &str) -> Result<Arc<DirObject>, KernelError> {
             }
         }
         (MountBackend::TmpFs, rel) => list_tmpfs_dir(rel)?,
+        (MountBackend::Ext4, rel) => ext4::list_dir(rel)?,
         (MountBackend::Fat32Subtree, _) => fat32::list_dir(&norm)?,
         (MountBackend::Fat32Root, _) => {
-            let mut list = fat32::list_dir(&norm)?;
-            if norm == "/" {
-                for synthetic in ["dev", "proc", "tmp", "c"] {
-                    let exists = list
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case(synthetic));
-                    if !exists {
-                        list.push((String::from(synthetic), true));
+            if norm == "/mnt" && ext4::is_mounted() {
+                vec![(String::from("ext4"), true)]
+            } else {
+                let mut list = fat32::list_dir(&norm)?;
+                if norm == "/" {
+                    for synthetic in ["dev", "proc", "tmp", "c"] {
+                        let exists = list
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case(synthetic));
+                        if !exists {
+                            list.push((String::from(synthetic), true));
+                        }
+                    }
+                    if ext4::is_mounted()
+                        && !list.iter().any(|(name, _)| name.eq_ignore_ascii_case("mnt"))
+                    {
+                        list.push((String::from("mnt"), true));
                     }
                 }
+                list
             }
-            list
         }
     };
     Ok(Arc::new(DirObject {
@@ -797,7 +857,7 @@ impl KernelObject for FileObject {
         data[*pos..end].copy_from_slice(buf);
         *pos = end;
         if let Some(ref path) = self.persist_path {
-            fat32::write_file(path, &data)?;
+            flush_persist_file(path, &data)?;
         }
         Ok(buf.len())
     }
@@ -852,7 +912,7 @@ impl KernelObject for FileObject {
         }
         data[off..end].copy_from_slice(buf);
         if let Some(ref path) = self.persist_path {
-            fat32::write_file(path, &data)?;
+            flush_persist_file(path, &data)?;
         }
         Ok(buf.len())
     }
@@ -870,7 +930,7 @@ impl KernelObject for FileObject {
         if let Some(ref path) = self.persist_path {
             let _ = u32::try_from(target_len).map_err(|_| KernelError::OutOfMemory)?;
             data.resize(target_len, 0);
-            fat32::write_file(path, &data)?;
+            flush_persist_file(path, &data)?;
         } else {
             data.resize(target_len, 0);
         }
