@@ -1439,8 +1439,22 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
     }
 
     (void)syscall3(80, (long)(uintptr_t)"/home/roket", 0, 0);
+    {
+        long sd_pid = syscall3(57, 0, 0, 0);
+        if (sd_pid == 0) {
+            long null_fd = syscall6(257, -100, (long)(uintptr_t)"/dev/null", 0, 0, 0, 0);
+            if (null_fd >= 0) {
+                syscall3(33, null_fd, 0, 0);
+                if (null_fd != 0) syscall3(3, null_fd, 0, 0);
+            }
+            char *sd_argv[2] = { "/bin/roket-systemd.elf", NULL };
+            char *sd_envp[2] = { "PATH=/bin:/c/Windows/System32", NULL };
+            syscall3(59, (long)(uintptr_t)"/bin/roket-systemd.elf", (long)(uintptr_t)sd_argv, (long)(uintptr_t)sd_envp);
+            sys_exit(127);
+        }
+    }
     puts_raw("Welcome to roket hybrid shell (Linux ELF64 + Windows PE32+ + macOS Mach-O)\n");
-    puts_raw("Try: ls /, ls /bin, dir /c/Windows/System32, cat /etc/os-release, fb_demo, win_gfx, help\n\n");
+    puts_raw("Try: ls /, ls /bin, dir /c/Windows/System32, cat /etc/os-release, systemctl list-units, sc query RoketWinSvc, launchd --list, roket-wayland --demo, help\n\n");
     char line[128];
     char cwd[128];
     for (;;) {
