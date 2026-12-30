@@ -1508,6 +1508,7 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         }
     }
     puts_raw("Welcome to roket hybrid shell (Linux ELF64 + Windows PE32+ + macOS Mach-O)\n");
+    puts_raw("Default Windows shell launched at boot: rs-shell.exe (see cat /c/Users/roket/AppData/Local/rs-shell/log.txt, rs-shell --dry-run)\n");
     puts_raw("Try: ls /, ls /bin, dir /c/Windows/System32, cat /etc/os-release, systemctl list-units, sc query RoketWinSvc, launchd --list, roket-session --demo, roket-compositor --demo, help\n\n");
     char line[128];
     char cwd[128];

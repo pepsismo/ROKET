@@ -126,12 +126,14 @@ pub fn set_teb_tls_slot0(
     Ok(())
 }
 
-const DEFAULT_WIN_ENV: [&str; 6] = [
+const DEFAULT_WIN_ENV: [&str; 8] = [
     "PATH=C:\\Windows\\System32;Z:\\bin",
     "SYSTEMROOT=C:\\Windows",
     "WINDIR=C:\\Windows",
     "PROGRAMFILES=C:\\Program Files",
     "USERPROFILE=C:\\Users\\roket",
+    "APPDATA=C:\\Users\\roket\\AppData\\Roaming",
+    "LOCALAPPDATA=C:\\Users\\roket\\AppData\\Local",
     "TEMP=C:\\Temp",
 ];
 

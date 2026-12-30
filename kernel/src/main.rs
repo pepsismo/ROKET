@@ -1048,13 +1048,34 @@ pub extern "C" fn _start() -> ! {
     qemu::exit(qemu::QemuExitCode::Success);
 
     // If `isa-debug-exit` is not attached (--gui or --interactive mode), switch the
-    // VirtIO-gpu scanout into the interactive text console and launch `/bin/roket-sh.elf`.
+    // VirtIO-gpu scanout into the interactive text console, launch WinRust's
+    // `rs-shell.exe` by default, and keep `/bin/roket-sh.elf` available alongside it.
     drivers::fb_console::init();
+    let mut winrust_shell_pid: Option<task::ProcessId> = None;
+    if let Ok(rs_bytes) = fs::read_all("/c/Windows/System32/rs-shell.exe") {
+        if let Ok(rs_pid) =
+            spawn_user_binary_module(&rs_bytes, &["/c/Windows/System32/rs-shell.exe"])
+        {
+            serial_println!(
+                "[BOOT] WinRust shell started: /c/Windows/System32/rs-shell.exe (pid={})",
+                rs_pid.0
+            );
+            drivers::fb_console::write_bytes(
+                b"[BOOT] WinRust shell started: /c/Windows/System32/rs-shell.exe\n",
+            );
+            winrust_shell_pid = Some(rs_pid);
+        }
+    }
     if let Ok(sh_bytes) = fs::read_all("/bin/roket-sh.elf") {
         if let Ok(sh_pid) = spawn_user_binary_module(&sh_bytes, &["/bin/roket-sh.elf"]) {
             task::set_preemption(true);
             arch::x86_64::enable_interrupts();
             loop {
+                if let Some(rs_pid) = winrust_shell_pid {
+                    if task::reap_process(rs_pid).is_some() {
+                        winrust_shell_pid = None;
+                    }
+                }
                 if task::reap_process(sh_pid).is_some() {
                     break;
                 }
@@ -1063,6 +1084,9 @@ pub extern "C" fn _start() -> ! {
             arch::x86_64::disable_interrupts();
             task::set_preemption(false);
         }
+    }
+    if let Some(rs_pid) = winrust_shell_pid {
+        let _ = task::reap_process(rs_pid);
     }
     drivers::fb_console::write_bytes(b"\n[roket] Session ended. Close window to exit.\n");
     arch::halt_loop();
