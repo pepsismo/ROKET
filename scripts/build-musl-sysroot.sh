@@ -153,6 +153,10 @@ ar = 'ar'
 strip = 'strip'
 pkg-config = 'pkg-config'
 exe_wrapper = '$ROOT_DIR/scripts/roket-musl-run'
+xdt-gen-visibility = '$ROOT_DIR/scripts/xdt-gen-visibility'
+glib-genmarshal = '$SYSROOT/usr/bin/glib-genmarshal'
+glib-mkenums = '$SYSROOT/usr/bin/glib-mkenums'
+gdbus-codegen = '$SYSROOT/usr/bin/gdbus-codegen'
 
 [built-in options]
 c_args = ['-fno-stack-protector']
@@ -206,7 +210,101 @@ if command -v meson >/dev/null 2>&1 && [[ -d "$GLIB_SRC" ]]; then
     fi
 fi
 
-# 6. Compilar test dinámico libseat_test.elf
+# 6. Compilar dbus upstream desde ../refs/dbus con Meson
+DBUS_SRC="/home/pep/Projects/refs/dbus"
+DBUS_BUILD="$BUILD_DIR/dbus-build"
+if command -v meson >/dev/null 2>&1 && [[ -d "$DBUS_SRC" ]]; then
+    if [[ ! -f "$SYSROOT/usr/lib/libdbus-1.so.3" ]]; then
+        echo "[SYSROOT] Configurando y compilando dbus upstream desde $DBUS_SRC..."
+        meson setup "$DBUS_BUILD" "$DBUS_SRC" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dmodular_tests=disabled -Dtools=false \
+            -Ddoxygen_docs=disabled -Dxml_docs=disabled \
+            -Dqt_help=disabled -Dducktype_docs=disabled \
+            -Dselinux=disabled -Dapparmor=disabled \
+            -Dsystemd=disabled -Delogind=disabled \
+            -Dlibaudit=disabled -Dx11_autolaunch=disabled \
+            -Dforce_fallback_for=expat
+        ninja -C "$DBUS_BUILD"
+        DESTDIR="$SYSROOT" ninja -C "$DBUS_BUILD" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libdbus-1.so.3" ]]; then
+        mkdir -p "$USER_DIR/libs"
+        for so in "$SYSROOT"/usr/lib/libdbus-1.so.3 "$SYSROOT"/usr/lib/libexpat.so.1; do
+            [[ -f "$so" ]] || continue
+            base="$(basename "$so")"
+            cp -L "$so" "$USER_DIR/libs/$base"
+            strip --strip-unneeded "$USER_DIR/libs/$base" 2>/dev/null || true
+        done
+        if [[ -f "$SYSROOT/usr/bin/dbus-daemon" ]]; then
+            cp -f "$SYSROOT/usr/bin/dbus-daemon" "$USER_DIR/dbus-daemon-upstream.elf"
+            strip --strip-unneeded "$USER_DIR/dbus-daemon-upstream.elf" 2>/dev/null || true
+        fi
+    fi
+fi
+
+# 7. Compilar libxfce4util upstream desde ../refs/libxfce4util con Meson
+XFCE4UTIL_SRC="/home/pep/Projects/refs/libxfce4util"
+XFCE4UTIL_BUILD="$BUILD_DIR/libxfce4util-build"
+if command -v meson >/dev/null 2>&1 && [[ -d "$XFCE4UTIL_SRC" ]]; then
+    if [[ ! -f "$SYSROOT/usr/lib/libxfce4util.so.7" ]]; then
+        echo "[SYSROOT] Configurando y compilando libxfce4util upstream desde $XFCE4UTIL_SRC..."
+        meson setup "$XFCE4UTIL_BUILD" "$XFCE4UTIL_SRC" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dintrospection=false -Dvala=disabled -Dgtk-doc=false -Dvisibility=false
+        ninja -C "$XFCE4UTIL_BUILD"
+        DESTDIR="$SYSROOT" ninja -C "$XFCE4UTIL_BUILD" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libxfce4util.so.7" ]]; then
+        mkdir -p "$USER_DIR/libs"
+        cp -L "$SYSROOT/usr/lib/libxfce4util.so.7" "$USER_DIR/libs/libxfce4util.so.7"
+        strip --strip-unneeded "$USER_DIR/libs/libxfce4util.so.7" 2>/dev/null || true
+    fi
+fi
+
+# 8. Compilar xfconf upstream desde ../refs/xfconf con Meson
+XFCONF_SRC="/home/pep/Projects/refs/xfconf"
+XFCONF_BUILD="$BUILD_DIR/xfconf-build"
+if command -v meson >/dev/null 2>&1 && [[ -d "$XFCONF_SRC" && -f "$SYSROOT/usr/lib/libxfce4util.so.7" ]]; then
+    if [[ ! -f "$SYSROOT/usr/lib/libxfconf-0.so.3" ]]; then
+        echo "[SYSROOT] Configurando y compilando xfconf upstream desde $XFCONF_SRC..."
+        meson setup "$XFCONF_BUILD" "$XFCONF_SRC" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dintrospection=false -Dvala=disabled -Dgtk-doc=false -Dvisibility=false \
+            -Dtests=false -Dgsettings-backend=false
+        ninja -C "$XFCONF_BUILD"
+        DESTDIR="$SYSROOT" ninja -C "$XFCONF_BUILD" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libxfconf-0.so.3" ]]; then
+        mkdir -p "$USER_DIR/libs"
+        for so in "$SYSROOT"/usr/lib/libxfconf-0.so.3 "$SYSROOT"/usr/lib/libgio-2.0.so.0 "$SYSROOT"/usr/lib/libgthread-2.0.so.0; do
+            [[ -f "$so" ]] || continue
+            base="$(basename "$so")"
+            cp -L "$so" "$USER_DIR/libs/$base"
+            strip --strip-unneeded "$USER_DIR/libs/$base" 2>/dev/null || true
+        done
+        if [[ -f "$SYSROOT/usr/bin/xfconf-query" ]]; then
+            cp -f "$SYSROOT/usr/bin/xfconf-query" "$USER_DIR/xfconf-query.elf"
+            strip --strip-unneeded "$USER_DIR/xfconf-query.elf" 2>/dev/null || true
+        fi
+    fi
+fi
+
+if [[ -f "$SYSROOT/usr/lib/libxfce4util.so.7" && -f "$SYSROOT/usr/lib/libdbus-1.so.3" ]]; then
+    echo "[SYSROOT] Compilando xfce_core_test.elf..."
+    XC_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig" pkg-config --cflags libxfce4util-1.0 dbus-1 glib-2.0)
+    XC_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig" pkg-config --libs libxfce4util-1.0 dbus-1 glib-2.0)
+    "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $XC_CFLAGS \
+        "$ROOT_DIR/userland/tests/linux/xfce_core_test.c" \
+        -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+        $XC_LIBS -lc \
+        -o "$USER_DIR/xfce_core_test.elf"
+fi
+
+# 9. Compilar test dinámico libseat_test.elf
 echo "[SYSROOT] Compilando libseat_test.elf..."
 gcc "${MUSL_CFLAGS[@]}" -fPIE -pie \
     "${MUSL_LDFLAGS[@]}" \

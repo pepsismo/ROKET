@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Minimal xdt-gen-visibility stub for `-Dvisibility=false` cross-builds.
+set -euo pipefail
+kind=""
+out=""
+for arg in "$@"; do
+    case "$arg" in
+        --kind=*) kind="${arg#--kind=}" ;;
+        -*) ;;
+        *) out="$arg" ;;
+    esac
+done
+if [[ -n "$out" ]]; then
+    if [[ "$kind" == "header" ]]; then
+        printf '#pragma once\n' > "$out"
+    else
+        printf '/* generated with -Dvisibility=false */\n' > "$out"
+    fi
+fi
