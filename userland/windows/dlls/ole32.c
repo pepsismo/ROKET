@@ -78,6 +78,12 @@ __declspec(dllexport) int StringFromGUID2(const uint8_t *guid, WCHAR *lpsz, int 
     return (int)pos;
 }
 
+__declspec(dllexport) HRESULT GetErrorInfo(DWORD dwReserved, LPVOID *pperrinfo) {
+    (void)dwReserved;
+    if (pperrinfo) *pperrinfo = NULL;
+    return 1; /* S_FALSE */
+}
+
 BOOL __stdcall DllMain(HANDLE hInst, DWORD reason, LPVOID reserved) {
     (void)hInst; (void)reason; (void)reserved;
     return 1;

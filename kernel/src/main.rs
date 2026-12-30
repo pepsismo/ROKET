@@ -3828,15 +3828,16 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
             let sbase = space
                 .reserve_demand_paged(None, stack_size, rw_user, VmaBacking::Anonymous)
                 .map_err(map_kernel_err_win)?;
-            let teb_va = match space.reserve(None, mm::PAGE_SIZE, rw_user, VmaBacking::Anonymous) {
-                Ok(va) => va,
-                Err(e) => {
-                    let _ = space.unmap(sbase, stack_size);
-                    return Err(map_kernel_err_win(e));
-                }
-            };
-            if let Err(e) = space.commit(teb_va, mm::PAGE_SIZE) {
-                let _ = space.unmap(teb_va, mm::PAGE_SIZE);
+            let teb_va =
+                match space.reserve(None, mm::PAGE_SIZE * 2, rw_user, VmaBacking::Anonymous) {
+                    Ok(va) => va,
+                    Err(e) => {
+                        let _ = space.unmap(sbase, stack_size);
+                        return Err(map_kernel_err_win(e));
+                    }
+                };
+            if let Err(e) = space.commit(teb_va, mm::PAGE_SIZE * 2) {
+                let _ = space.unmap(teb_va, mm::PAGE_SIZE * 2);
                 let _ = space.unmap(sbase, stack_size);
                 return Err(map_kernel_err_win(e));
             }
@@ -3866,10 +3867,41 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
         )?;
         if let Err(e) = mm::uaccess::copy_to_user(teb_vaddr.as_u64(), &teb_buf) {
             let mut space = proc.address_space.lock_irqsave();
-            let _ = space.unmap(teb_vaddr, mm::PAGE_SIZE);
+            let _ = space.unmap(teb_vaddr, mm::PAGE_SIZE * 2);
             let _ = space.unmap(stack_base, stack_size);
             return Err(map_kernel_err_win(e));
         }
+        // Populate the worker thread's `TEB.ThreadLocalStoragePointer` (`gs:0x58`)
+        // and give it a dedicated 4 KiB TLS block initialized from the clean
+        // snapshot saved at `main_tls_va + 0x800` (never from the main thread's
+        // already-mutated runtime TLS at `main_tls_va + 0x0`).
+        let thread_tls_block_va = teb_vaddr.as_u64() + mm::PAGE_SIZE as u64;
+        let main_tls_va: u64 = 0x0000_7FFF_E000_2000;
+        let mut raw_len_bytes = [0u8; 8];
+        if mm::uaccess::copy_from_user(&mut raw_len_bytes, main_tls_va + 0xFF8).is_ok() {
+            let snap_len = (u64::from_le_bytes(raw_len_bytes) as usize).min(0x7F8);
+            if snap_len > 0 {
+                let mut snap = [0u8; 256];
+                let mut off = 0usize;
+                while off < snap_len {
+                    let chunk = (snap_len - off).min(snap.len());
+                    if mm::uaccess::copy_from_user(
+                        &mut snap[..chunk],
+                        main_tls_va + 0x800 + off as u64,
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    let _ =
+                        mm::uaccess::copy_to_user(thread_tls_block_va + off as u64, &snap[..chunk]);
+                    off += chunk;
+                }
+            }
+        }
+        let tls_array_va = teb_vaddr.as_u64() + roket_windows::TEB_TLS_ARRAY_OFFSET as u64;
+        let _ = mm::uaccess::copy_to_user(teb_vaddr.as_u64() + 0x58, &tls_array_va.to_le_bytes());
+        let _ = mm::uaccess::copy_to_user(tls_array_va, &thread_tls_block_va.to_le_bytes());
 
         let tobj: Arc<dyn object::KernelObject> =
             Arc::new(object::ThreadObject { tid: new_tid.0 });
@@ -5715,16 +5747,17 @@ fn dll_name_matches(dll_name: &str, query: &str) -> bool {
     if dll_name.eq_ignore_ascii_case(qbase) {
         return true;
     }
-    let d_stem = if dll_name.len() > 4 && dll_name[dll_name.len() - 4..].eq_ignore_ascii_case(".dll")
-    {
-        &dll_name[..dll_name.len() - 4]
+    let db = dll_name.as_bytes();
+    let qb = qbase.as_bytes();
+    let d_stem = if db.len() > 4 && db[db.len() - 4..].eq_ignore_ascii_case(b".dll") {
+        &db[..db.len() - 4]
     } else {
-        dll_name
+        db
     };
-    let q_stem = if qbase.len() > 4 && qbase[qbase.len() - 4..].eq_ignore_ascii_case(".dll") {
-        &qbase[..qbase.len() - 4]
+    let q_stem = if qb.len() > 4 && qb[qb.len() - 4..].eq_ignore_ascii_case(b".dll") {
+        &qb[..qb.len() - 4]
     } else {
-        qbase
+        qb
     };
     d_stem.eq_ignore_ascii_case(q_stem)
 }
@@ -6454,6 +6487,32 @@ fn load_binary_image(
                         if let Ok(hhdm) = mm::phys_to_virt(pa) {
                             // SAFETY: `pa` is a freshly allocated writable TLS frame in `user_pml4`.
                             unsafe { core::ptr::write_volatile(hhdm.as_mut_ptr::<u8>(), b[0]) };
+                        }
+                    }
+                    // Save a clean snapshot copy at `+0x800` for worker threads spawned later.
+                    if i < 0x7F8 {
+                        if let Some(pa) = mm::paging::translate_in(
+                            user_pml4,
+                            mm::VirtAddr(tls_block_vaddr + 0x800 + i as u64),
+                        ) {
+                            if let Ok(hhdm) = mm::phys_to_virt(pa) {
+                                // SAFETY: `pa` is within the freshly allocated 4 KiB TLS frame.
+                                unsafe {
+                                    core::ptr::write_volatile(hhdm.as_mut_ptr::<u8>(), b[0])
+                                };
+                            }
+                        }
+                    }
+                }
+                let snap_len = (tls_info.raw_len.min(0x7F8) as u64).to_le_bytes();
+                for (j, &byte) in snap_len.iter().enumerate() {
+                    if let Some(pa) = mm::paging::translate_in(
+                        user_pml4,
+                        mm::VirtAddr(tls_block_vaddr + 0xFF8 + j as u64),
+                    ) {
+                        if let Ok(hhdm) = mm::phys_to_virt(pa) {
+                            // SAFETY: `pa` is within the freshly allocated 4 KiB TLS frame.
+                            unsafe { core::ptr::write_volatile(hhdm.as_mut_ptr::<u8>(), byte) };
                         }
                     }
                 }

@@ -1461,6 +1461,22 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
             puts_raw("[TEST:winrust-reshell] FAIL\n");
             sys_exit(93);
         }
+        char l_rsshell_dry[] = "rs-shell --dry-run";
+        int rsdry_rc = run_line(l_rsshell_dry);
+        if (rsdry_rc == 0) {
+            puts_raw("[TEST:winrust-rs-shell-dryrun] PASS (rs-shell.exe+dry-run+exit=0)\n");
+        } else {
+            puts_raw("[TEST:winrust-rs-shell-dryrun] FAIL\n");
+            sys_exit(94);
+        }
+        char l_rsshell_init[] = "rs-shell";
+        int rsinit_rc = run_line(l_rsshell_init);
+        if (rsinit_rc == 0) {
+            puts_raw("[TEST:winrust-rs-shell-init] PASS (rs-shell.exe+run_shell+exit=0)\n");
+        } else {
+            puts_raw("[TEST:winrust-rs-shell-init] FAIL\n");
+            sys_exit(95);
+        }
         if (run_line(l93) != 0) sys_exit(93);
         long ext4_probe_fd = syscall6(257, -100, (long)(uintptr_t)"/mnt/ext4/hello.txt", 0, 0, 0, 0);
         if (ext4_probe_fd >= 0) {

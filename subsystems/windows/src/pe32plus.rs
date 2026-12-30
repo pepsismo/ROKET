@@ -416,7 +416,7 @@ pub fn read_tls_directory(
     }))
 }
 
-const NTDLL_EXPORTS: [(&str, u32, u64); 10] = [
+const NTDLL_EXPORTS: [(&str, u32, u64); 12] = [
     ("NtReadFile", 0x0006, 0x00),
     ("NtWriteFile", 0x0008, 0x10),
     ("NtClose", 0x000F, 0x20),
@@ -427,6 +427,8 @@ const NTDLL_EXPORTS: [(&str, u32, u64); 10] = [
     ("RtlNtStatusToDosError", 0x10CD, 0x1000),
     ("NtCreateNamedPipeFile", 0x10CE, 0x1010),
     ("NtQueryVolumeInformationFile", 0x10CF, 0x1020),
+    ("NtQueryInformationProcess", 0x1107, 0x13A0),
+    ("RtlGetVersion", 0x1108, 0x13B0),
 ];
 
 /// `ws2_32.dll` exports: `(name, SSN, stub offset)`.
@@ -450,8 +452,8 @@ const WS2_EXPORTS: [(&str, u32, u64); 13] = [
 /// launches newly created Win64 threads (`R12 = lpStartAddress, R13 = lpParameter`).
 pub const NTDLL_THREAD_START_OFFSET: u64 = 0x720;
 
-/// `advapi32.dll` Registry exports: `(name, SSN, stub offset)`.
-const ADVAPI32_EXPORTS: [(&str, u32, u64); 11] = [
+/// `advapi32.dll` Registry & Token exports: `(name, SSN, stub offset)`.
+const ADVAPI32_EXPORTS: [(&str, u32, u64); 28] = [
     ("RegCreateKeyExA", 0x1050, 0x760),
     ("RegOpenKeyExA", 0x1051, 0x770),
     ("RegSetValueExA", 0x1052, 0x780),
@@ -463,10 +465,27 @@ const ADVAPI32_EXPORTS: [(&str, u32, u64); 11] = [
     ("RegSetValueExW", 0x1073, 0xA80),
     ("RegQueryValueExW", 0x1074, 0xA90),
     ("RegDeleteValueW", 0x1075, 0xAA0),
+    ("AdjustTokenPrivileges", 0x1109, 0x13C0),
+    ("CreateProcessAsUserW", 0x110A, 0x13D0),
+    ("CreateProcessWithTokenW", 0x110B, 0x13E0),
+    ("DuplicateTokenEx", 0x110C, 0x13F0),
+    ("GetKernelObjectSecurity", 0x110D, 0x1400),
+    ("GetTokenInformation", 0x110E, 0x1410),
+    ("ImpersonateLoggedOnUser", 0x110F, 0x1420),
+    ("LookupPrivilegeValueW", 0x1110, 0x1430),
+    ("OpenProcessToken", 0x1111, 0x1440),
+    ("RegDeleteKeyValueW", 0x1112, 0x1450),
+    ("RegEnumKeyExW", 0x1113, 0x1460),
+    ("RegEnumValueW", 0x1114, 0x1470),
+    ("RegGetValueW", 0x1115, 0x1480),
+    ("RegNotifyChangeKeyValue", 0x1116, 0x1490),
+    ("RegSetKeyValueW", 0x1117, 0x14A0),
+    ("RevertToSelf", 0x1118, 0x14B0),
+    ("SetKernelObjectSecurity", 0x1119, 0x14C0),
 ];
 
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 153] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 178] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
@@ -620,9 +639,34 @@ const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 153] = [
     ("SleepEx", 0x1104, 0x1370),
     ("WriteFileEx", 0x1105, 0x1380),
     ("__C_specific_handler", 0x1106, 0x1390),
+    ("CopyFileExW", 0x111A, 0x14D0),
+    ("GetFinalPathNameByHandleW", 0x111B, 0x14E0),
+    ("GetLogicalDrives", 0x111C, 0x14F0),
+    ("GetTempPathW", 0x111D, 0x1500),
+    ("QueryDosDeviceW", 0x111E, 0x1510),
+    ("DeleteProcThreadAttributeList", 0x111F, 0x1520),
+    ("FindResourceW", 0x1120, 0x1530),
+    ("GetApplicationUserModelId", 0x1121, 0x1540),
+    ("InitializeProcThreadAttributeList", 0x1122, 0x1550),
+    ("IsProcessInJob", 0x1123, 0x1560),
+    ("LoadLibraryExW", 0x1124, 0x1570),
+    ("LoadResource", 0x1125, 0x1580),
+    ("LockResource", 0x1126, 0x1590),
+    ("OpenEventW", 0x1127, 0x15A0),
+    ("OpenMutexW", 0x1128, 0x15B0),
+    ("Process32FirstW", 0x1129, 0x15C0),
+    ("Process32NextW", 0x112A, 0x15D0),
+    ("ProcessIdToSessionId", 0x112B, 0x15E0),
+    ("QueryInformationJobObject", 0x112C, 0x15F0),
+    ("ReadProcessMemory", 0x112D, 0x1600),
+    ("ReleaseMutex", 0x112E, 0x1610),
+    ("ResumeThread", 0x112F, 0x1620),
+    ("SizeofResource", 0x1130, 0x1630),
+    ("UpdateProcThreadAttribute", 0x1131, 0x1640),
+    ("WTSGetActiveConsoleSessionId", 0x1132, 0x1650),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 173] = [
+const KERNEL32_EXPORTS: [(&str, u64); 198] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -796,9 +840,34 @@ const KERNEL32_EXPORTS: [(&str, u64); 173] = [
     ("SleepEx", 0x1370),
     ("WriteFileEx", 0x1380),
     ("__C_specific_handler", 0x1390),
+    ("CopyFileExW", 0x14D0),
+    ("GetFinalPathNameByHandleW", 0x14E0),
+    ("GetLogicalDrives", 0x14F0),
+    ("GetTempPathW", 0x1500),
+    ("QueryDosDeviceW", 0x1510),
+    ("DeleteProcThreadAttributeList", 0x1520),
+    ("FindResourceW", 0x1530),
+    ("GetApplicationUserModelId", 0x1540),
+    ("InitializeProcThreadAttributeList", 0x1550),
+    ("IsProcessInJob", 0x1560),
+    ("LoadLibraryExW", 0x1570),
+    ("LoadResource", 0x1580),
+    ("LockResource", 0x1590),
+    ("OpenEventW", 0x15A0),
+    ("OpenMutexW", 0x15B0),
+    ("Process32FirstW", 0x15C0),
+    ("Process32NextW", 0x15D0),
+    ("ProcessIdToSessionId", 0x15E0),
+    ("QueryInformationJobObject", 0x15F0),
+    ("ReadProcessMemory", 0x1600),
+    ("ReleaseMutex", 0x1610),
+    ("ResumeThread", 0x1620),
+    ("SizeofResource", 0x1630),
+    ("UpdateProcThreadAttribute", 0x1640),
+    ("WTSGetActiveConsoleSessionId", 0x1650),
 ];
 
-const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 25] = [
+const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 55] = [
     ("GetDC", 0x1091, 0x300),
     ("RegisterClassExA", 0x1080, 0xAB0),
     ("CreateWindowExA", 0x1081, 0xAC0),
@@ -824,9 +893,39 @@ const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 25] = [
     ("IsWindowVisible", 0x10D4, 0x1070),
     ("ChangeDisplaySettingsW", 0x10D5, 0x1080),
     ("EnumDisplaySettingsW", 0x10D6, 0x1090),
+    ("ChangeWindowMessageFilterEx", 0x1133, 0x1660),
+    ("CreateWindowExW", 0x1134, 0x1670),
+    ("DefWindowProcW", 0x1135, 0x1680),
+    ("DispatchMessageW", 0x1136, 0x1690),
+    ("EnumWindows", 0x1137, 0x16A0),
+    ("GetAncestor", 0x1138, 0x16B0),
+    ("GetClassNameW", 0x1139, 0x16C0),
+    ("GetMessageW", 0x113A, 0x16D0),
+    ("GetMonitorInfoW", 0x113B, 0x16E0),
+    ("GetSystemMetrics", 0x113C, 0x16F0),
+    ("GetWindow", 0x113D, 0x1700),
+    ("GetWindowLongW", 0x113E, 0x1710),
+    ("GetWindowRect", 0x113F, 0x1720),
+    ("GetWindowTextLengthW", 0x1140, 0x1730),
+    ("IsHungAppWindow", 0x1141, 0x1740),
+    ("IsIconic", 0x1142, 0x1750),
+    ("IsWindow", 0x1143, 0x1760),
+    ("IsZoomed", 0x1144, 0x1770),
+    ("MonitorFromWindow", 0x1145, 0x1780),
+    ("RegisterClassW", 0x1146, 0x1790),
+    ("RegisterHotKey", 0x1147, 0x17A0),
+    ("RegisterWindowMessageW", 0x1148, 0x17B0),
+    ("SendMessageTimeoutW", 0x1149, 0x17C0),
+    ("SetTimer", 0x114A, 0x17D0),
+    ("SetWinEventHook", 0x114B, 0x17E0),
+    ("SetWindowPos", 0x114C, 0x17F0),
+    ("ShowWindowAsync", 0x114D, 0x1800),
+    ("SystemParametersInfoW", 0x114E, 0x1810),
+    ("UnhookWinEvent", 0x114F, 0x1820),
+    ("UnregisterHotKey", 0x1150, 0x1830),
 ];
 
-const USER32_EXPORTS: [(&str, u64); 28] = [
+const USER32_EXPORTS: [(&str, u64); 58] = [
     ("GetDC", 0x300),
     ("ReleaseDC", 0x310),
     ("FillRect", 0x320),
@@ -855,6 +954,36 @@ const USER32_EXPORTS: [(&str, u64); 28] = [
     ("IsWindowVisible", 0x1070),
     ("ChangeDisplaySettingsW", 0x1080),
     ("EnumDisplaySettingsW", 0x1090),
+    ("ChangeWindowMessageFilterEx", 0x1660),
+    ("CreateWindowExW", 0x1670),
+    ("DefWindowProcW", 0x1680),
+    ("DispatchMessageW", 0x1690),
+    ("EnumWindows", 0x16A0),
+    ("GetAncestor", 0x16B0),
+    ("GetClassNameW", 0x16C0),
+    ("GetMessageW", 0x16D0),
+    ("GetMonitorInfoW", 0x16E0),
+    ("GetSystemMetrics", 0x16F0),
+    ("GetWindow", 0x1700),
+    ("GetWindowLongW", 0x1710),
+    ("GetWindowRect", 0x1720),
+    ("GetWindowTextLengthW", 0x1730),
+    ("IsHungAppWindow", 0x1740),
+    ("IsIconic", 0x1750),
+    ("IsWindow", 0x1760),
+    ("IsZoomed", 0x1770),
+    ("MonitorFromWindow", 0x1780),
+    ("RegisterClassW", 0x1790),
+    ("RegisterHotKey", 0x17A0),
+    ("RegisterWindowMessageW", 0x17B0),
+    ("SendMessageTimeoutW", 0x17C0),
+    ("SetTimer", 0x17D0),
+    ("SetWinEventHook", 0x17E0),
+    ("SetWindowPos", 0x17F0),
+    ("ShowWindowAsync", 0x1800),
+    ("SystemParametersInfoW", 0x1810),
+    ("UnhookWinEvent", 0x1820),
+    ("UnregisterHotKey", 0x1830),
 ];
 
 const GDI32_SYSCALL_EXPORTS: [(&str, u32, u64); 15] = [
@@ -1422,23 +1551,25 @@ pub fn resolve_dll_export_by_name(
 /// Redirects Windows API Set contracts and CRT aliases onto their concrete DLLs.
 pub fn canonicalize_dll_name(dll_name: &str) -> &str {
     let base = dll_name.rsplit(['\\', '/']).next().unwrap_or(dll_name);
-    if base.len() >= 16 && base[..16].eq_ignore_ascii_case("api-ms-win-core-") {
+    let b = base.as_bytes();
+    let starts_ic = |prefix: &[u8]| b.len() >= prefix.len() && b[..prefix.len()].eq_ignore_ascii_case(prefix);
+    if starts_ic(b"api-ms-win-core-") {
         "kernel32.dll"
-    } else if (base.len() >= 20 && base[..20].eq_ignore_ascii_case("api-ms-win-security-"))
-        || (base.len() >= 19 && base[..19].eq_ignore_ascii_case("api-ms-win-service-"))
-    {
+    } else if starts_ic(b"api-ms-win-security-") || starts_ic(b"api-ms-win-service-") {
         "advapi32.dll"
-    } else if (base.len() >= 15 && base[..15].eq_ignore_ascii_case("api-ms-win-crt-"))
+    } else if starts_ic(b"api-ms-win-crt-")
         || base.eq_ignore_ascii_case("ucrtbase.dll")
         || base.eq_ignore_ascii_case("vcruntime140.dll")
         || base.eq_ignore_ascii_case("msvcr120.dll")
     {
         "msvcrt.dll"
-    } else if base.eq_ignore_ascii_case("combase.dll") {
+    } else if base.eq_ignore_ascii_case("combase.dll")
+        || base.eq_ignore_ascii_case("oleaut32.dll")
+    {
         "ole32.dll"
-    } else if base.len() >= 18 && base[..18].eq_ignore_ascii_case("ext-ms-win-ntuser-") {
+    } else if starts_ic(b"ext-ms-win-ntuser-") {
         "user32.dll"
-    } else if base.len() >= 15 && base[..15].eq_ignore_ascii_case("ext-ms-win-gdi-") {
+    } else if starts_ic(b"ext-ms-win-gdi-") {
         "gdi32.dll"
     } else {
         dll_name
@@ -1640,6 +1771,10 @@ mod tests {
             "gdi32.dll"
         );
         assert_eq!(canonicalize_dll_name("roket_ext.dll"), "roket_ext.dll");
+        assert_eq!(canonicalize_dll_name("oleaut32.dll"), "ole32.dll");
+        // Multibyte UTF-8 must never panic on byte-boundary slicing.
+        let non_ascii = "abcdefghijklmno\u{3024}.dll";
+        assert_eq!(canonicalize_dll_name(non_ascii), non_ascii);
     }
 
     struct VecMem {

@@ -226,7 +226,7 @@ echo "[BUILD] Compilando binarios de prueba Windows PE32+ (hello_win.exe, win32_
     -Wl,--dynamicbase \
     -o "$USER_MSVCRT_DLL" "$ROOT_DIR/userland/tests/windows/msvcrt.c" \
     "$USER_LINUX_DIR/libkernel32.a"
-for sysdll in shlwapi shell32 ole32 dwmapi comctl32; do
+for sysdll in shlwapi shell32 ole32 dwmapi comctl32 gdiplus userenv wtsapi32 bcryptprimitives; do
     "$MINGW_CC" -O2 -shared -nostdlib -fno-builtin -fno-stack-protector -e DllMain \
         -Wl,--dynamicbase \
         -o "$USER_LINUX_DIR/${sysdll}.dll" \
@@ -701,12 +701,16 @@ mcopy -i "$UEFI_IMG" "$SYSTEM_INI" ::/c/Windows/system.ini
 mcopy -i "$UEFI_IMG" "$USER_ROKET_EXT_DLL" ::/c/Windows/System32/roket_ext.dll
 mcopy -i "$UEFI_IMG" "$USER_MSVCRT_DLL" ::/c/Windows/System32/msvcrt.dll
 mcopy -i "$UEFI_IMG" "$USER_MSVCRT_DLL" ::/c/Windows/System32/ucrtbase.dll
-for sysdll in shlwapi shell32 ole32 dwmapi comctl32; do
+for sysdll in shlwapi shell32 ole32 dwmapi comctl32 gdiplus userenv wtsapi32 bcryptprimitives; do
     mcopy -i "$UEFI_IMG" "$USER_LINUX_DIR/${sysdll}.dll" "::/c/Windows/System32/${sysdll}.dll"
 done
 RESHELL_EXE="/home/pep/Projects/refs/WinRust/target/x86_64-pc-windows-gnu/release/reshell.exe"
 if [ -f "$RESHELL_EXE" ]; then
     mcopy -i "$UEFI_IMG" "$RESHELL_EXE" ::/c/Windows/System32/reshell.exe
+fi
+RS_SHELL_EXE="/home/pep/Projects/refs/WinRust/target/x86_64-pc-windows-gnu/release/rs-shell.exe"
+if [ -f "$RS_SHELL_EXE" ]; then
+    mcopy -i "$UEFI_IMG" "$RS_SHELL_EXE" ::/c/Windows/System32/rs-shell.exe
 fi
 mcopy -i "$UEFI_IMG" "$USER_WIN_EXE" ::/c/Windows/System32/hello_win.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN32_EXE" ::/c/Windows/System32/win32_app.exe
@@ -965,11 +969,14 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_ROKET_EXT_DLL" "$ISO_ROOT/c/Windows/System32/roket_ext.dll"
         cp "$USER_MSVCRT_DLL" "$ISO_ROOT/c/Windows/System32/msvcrt.dll"
         cp "$USER_MSVCRT_DLL" "$ISO_ROOT/c/Windows/System32/ucrtbase.dll"
-        for sysdll in shlwapi shell32 ole32 dwmapi comctl32; do
+        for sysdll in shlwapi shell32 ole32 dwmapi comctl32 gdiplus userenv wtsapi32 bcryptprimitives; do
             cp "$USER_LINUX_DIR/${sysdll}.dll" "$ISO_ROOT/c/Windows/System32/${sysdll}.dll"
         done
         if [ -f "$RESHELL_EXE" ]; then
             cp "$RESHELL_EXE" "$ISO_ROOT/c/Windows/System32/reshell.exe"
+        fi
+        if [ -f "$RS_SHELL_EXE" ]; then
+            cp "$RS_SHELL_EXE" "$ISO_ROOT/c/Windows/System32/rs-shell.exe"
         fi
         cp "$USER_WIN_EXE" "$ISO_ROOT/c/Windows/System32/hello_win.exe"
         cp "$USER_WIN32_EXE" "$ISO_ROOT/c/Windows/System32/win32_app.exe"

@@ -115,6 +115,15 @@ __declspec(dllexport) HINSTANCE ShellExecuteW(HWND hwnd, const WCHAR *op, const 
     return CreateProcessW(file, NULL, NULL, NULL, 0, 0, NULL, dir, si, pi) ? (HINSTANCE)33 : (HINSTANCE)2;
 }
 
+__declspec(dllexport) BOOL IsUserAnAdmin(void) {
+    return 0;
+}
+
+__declspec(dllexport) BOOL ShellExecuteExW(void *pExecInfo) {
+    (void)pExecInfo;
+    return 0;
+}
+
 BOOL __stdcall DllMain(HANDLE hInst, DWORD reason, LPVOID reserved) {
     (void)hInst; (void)reason; (void)reserved;
     return 1;

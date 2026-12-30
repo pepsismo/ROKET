@@ -243,6 +243,82 @@ const SSN_K32_SLEEP_EX: u64 = 0x1104;
 const SSN_K32_WRITE_FILE_EX: u64 = 0x1105;
 const SSN_K32_C_SPECIFIC_HANDLER: u64 = 0x1106;
 
+// WinRust `rs-shell.exe` compatibility imports (SSNs 0x1107..0x1150)
+const SSN_NT_QUERY_INFO_PROCESS: u64 = 0x1107;
+const SSN_NT_RTL_GET_VERSION: u64 = 0x1108;
+const SSN_ADV_ADJUST_TOKEN_PRIV: u64 = 0x1109;
+const SSN_ADV_CREATE_PROC_AS_USER_W: u64 = 0x110A;
+const SSN_ADV_CREATE_PROC_TOKEN_W: u64 = 0x110B;
+const SSN_ADV_DUP_TOKEN_EX: u64 = 0x110C;
+const SSN_ADV_GET_KERNEL_OBJ_SEC: u64 = 0x110D;
+const SSN_ADV_GET_TOKEN_INFO: u64 = 0x110E;
+const SSN_ADV_IMPERSONATE_LOGGED: u64 = 0x110F;
+const SSN_ADV_LOOKUP_PRIV_VAL_W: u64 = 0x1110;
+const SSN_ADV_OPEN_PROC_TOKEN: u64 = 0x1111;
+const SSN_ADV_REG_DEL_KEY_VAL_W: u64 = 0x1112;
+const SSN_ADV_REG_ENUM_KEY_EX_W: u64 = 0x1113;
+const SSN_ADV_REG_ENUM_VALUE_W: u64 = 0x1114;
+const SSN_ADV_REG_GET_VALUE_W: u64 = 0x1115;
+const SSN_ADV_REG_NOTIFY_CHANGE: u64 = 0x1116;
+const SSN_ADV_REG_SET_KEY_VAL_W: u64 = 0x1117;
+const SSN_ADV_REVERT_TO_SELF: u64 = 0x1118;
+const SSN_ADV_SET_KERNEL_OBJ_SEC: u64 = 0x1119;
+const SSN_K32_COPY_FILE_EX_W: u64 = 0x111A;
+const SSN_K32_GET_FINAL_PATH_BY_H: u64 = 0x111B;
+const SSN_K32_GET_LOGICAL_DRIVES: u64 = 0x111C;
+const SSN_K32_GET_TEMP_PATH_W: u64 = 0x111D;
+const SSN_K32_QUERY_DOS_DEVICE_W: u64 = 0x111E;
+const SSN_K32_DEL_PROC_ATTR_LIST: u64 = 0x111F;
+const SSN_K32_FIND_RESOURCE_W: u64 = 0x1120;
+const SSN_K32_GET_APP_USER_MODEL_ID: u64 = 0x1121;
+const SSN_K32_INIT_PROC_ATTR_LIST: u64 = 0x1122;
+const SSN_K32_IS_PROC_IN_JOB: u64 = 0x1123;
+const SSN_K32_LOAD_LIBRARY_EX_W: u64 = 0x1124;
+const SSN_K32_LOAD_RESOURCE: u64 = 0x1125;
+const SSN_K32_LOCK_RESOURCE: u64 = 0x1126;
+const SSN_K32_OPEN_EVENT_W: u64 = 0x1127;
+const SSN_K32_OPEN_MUTEX_W: u64 = 0x1128;
+const SSN_K32_PROC32_FIRST_W: u64 = 0x1129;
+const SSN_K32_PROC32_NEXT_W: u64 = 0x112A;
+const SSN_K32_PROC_ID_TO_SESS_ID: u64 = 0x112B;
+const SSN_K32_QUERY_INFO_JOB_OBJ: u64 = 0x112C;
+const SSN_K32_READ_PROC_MEM: u64 = 0x112D;
+const SSN_K32_RELEASE_MUTEX: u64 = 0x112E;
+const SSN_K32_RESUME_THREAD: u64 = 0x112F;
+const SSN_K32_SIZEOF_RESOURCE: u64 = 0x1130;
+const SSN_K32_UPDATE_PROC_ATTR: u64 = 0x1131;
+const SSN_K32_WTS_ACTIVE_CONSOLE: u64 = 0x1132;
+const SSN_U32_CHG_WIN_MSG_FILTER_EX: u64 = 0x1133;
+const SSN_U32_CREATE_WINDOW_EX_W: u64 = 0x1134;
+const SSN_U32_DEF_WINDOW_PROC_W: u64 = 0x1135;
+const SSN_U32_DISPATCH_MSG_W: u64 = 0x1136;
+const SSN_U32_ENUM_WINDOWS: u64 = 0x1137;
+const SSN_U32_GET_ANCESTOR: u64 = 0x1138;
+const SSN_U32_GET_CLASS_NAME_W: u64 = 0x1139;
+const SSN_U32_GET_MESSAGE_W: u64 = 0x113A;
+const SSN_U32_GET_MONITOR_INFO_W: u64 = 0x113B;
+const SSN_U32_GET_SYS_METRICS: u64 = 0x113C;
+const SSN_U32_GET_WINDOW: u64 = 0x113D;
+const SSN_U32_GET_WINDOW_LONG_W: u64 = 0x113E;
+const SSN_U32_GET_WINDOW_RECT: u64 = 0x113F;
+const SSN_U32_GET_WIN_TEXT_LEN_W: u64 = 0x1140;
+const SSN_U32_IS_HUNG_APP_WIN: u64 = 0x1141;
+const SSN_U32_IS_ICONIC: u64 = 0x1142;
+const SSN_U32_IS_WINDOW: u64 = 0x1143;
+const SSN_U32_IS_ZOOMED: u64 = 0x1144;
+const SSN_U32_MONITOR_FROM_WIN: u64 = 0x1145;
+const SSN_U32_REGISTER_CLASS_W: u64 = 0x1146;
+const SSN_U32_REGISTER_HOTKEY: u64 = 0x1147;
+const SSN_U32_REGISTER_WIN_MSG_W: u64 = 0x1148;
+const SSN_U32_SEND_MSG_TIMEOUT_W: u64 = 0x1149;
+const SSN_U32_SET_TIMER: u64 = 0x114A;
+const SSN_U32_SET_WIN_EVENT_HOOK: u64 = 0x114B;
+const SSN_U32_SET_WINDOW_POS: u64 = 0x114C;
+const SSN_U32_SHOW_WINDOW_ASYNC: u64 = 0x114D;
+const SSN_U32_SYS_PARAMS_INFO_W: u64 = 0x114E;
+const SSN_U32_UNHOOK_WIN_EVENT: u64 = 0x114F;
+const SSN_U32_UNREGISTER_HOTKEY: u64 = 0x1150;
+
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
@@ -4428,6 +4504,97 @@ pub fn dispatch64(
             0
         }
         SSN_K32_C_SPECIFIC_HANDLER => 1,
+        SSN_NT_QUERY_INFO_PROCESS => 0xC000_0002, // STATUS_NOT_IMPLEMENTED
+        SSN_NT_RTL_GET_VERSION => rs_rtl_get_version(ops, r10),
+        SSN_ADV_ADJUST_TOKEN_PRIV => 1,
+        SSN_ADV_CREATE_PROC_AS_USER_W => 0,
+        SSN_ADV_CREATE_PROC_TOKEN_W => 0,
+        SSN_ADV_DUP_TOKEN_EX => 0,
+        SSN_ADV_GET_KERNEL_OBJ_SEC => 0,
+        SSN_ADV_GET_TOKEN_INFO => 0,
+        SSN_ADV_IMPERSONATE_LOGGED => 1,
+        SSN_ADV_LOOKUP_PRIV_VAL_W => 0,
+        SSN_ADV_OPEN_PROC_TOKEN => 0,
+        SSN_ADV_REG_DEL_KEY_VAL_W => 2, // ERROR_FILE_NOT_FOUND
+        SSN_ADV_REG_ENUM_KEY_EX_W => 259, // ERROR_NO_MORE_ITEMS
+        SSN_ADV_REG_ENUM_VALUE_W => 259, // ERROR_NO_MORE_ITEMS
+        SSN_ADV_REG_GET_VALUE_W => rs_reg_get_value_w(ops, r10, rdx, r8, r9, user_rsp),
+        SSN_ADV_REG_NOTIFY_CHANGE => 0,
+        SSN_ADV_REG_SET_KEY_VAL_W => 0,
+        SSN_ADV_REVERT_TO_SELF => 1,
+        SSN_ADV_SET_KERNEL_OBJ_SEC => 1,
+        SSN_K32_COPY_FILE_EX_W => 0,
+        SSN_K32_GET_FINAL_PATH_BY_H => 0,
+        SSN_K32_GET_LOGICAL_DRIVES => (1 << 2) | (1 << 25), // C: and Z:
+        SSN_K32_GET_TEMP_PATH_W => rs_write_fixed_dir_w(ops, rdx, r10, "C:\\Temp\\"),
+        SSN_K32_QUERY_DOS_DEVICE_W => 0,
+        SSN_K32_DEL_PROC_ATTR_LIST => 0,
+        SSN_K32_FIND_RESOURCE_W => 0,
+        SSN_K32_GET_APP_USER_MODEL_ID => 15703, // APPMODEL_ERROR_NO_APPLICATION
+        SSN_K32_INIT_PROC_ATTR_LIST => 1,
+        SSN_K32_IS_PROC_IN_JOB => rs_is_proc_in_job(ops, r8),
+        SSN_K32_LOAD_LIBRARY_EX_W => k32_load_library_w(ops, r10),
+        SSN_K32_LOAD_RESOURCE => 0,
+        SSN_K32_LOCK_RESOURCE => 0,
+        SSN_K32_OPEN_EVENT_W => {
+            set_teb_last_error(ops, 2); // ERROR_FILE_NOT_FOUND
+            0
+        }
+        SSN_K32_OPEN_MUTEX_W => {
+            set_teb_last_error(ops, 2); // ERROR_FILE_NOT_FOUND
+            0
+        }
+        SSN_K32_PROC32_FIRST_W => {
+            set_teb_last_error(ops, 18); // ERROR_NO_MORE_FILES
+            0
+        }
+        SSN_K32_PROC32_NEXT_W => {
+            set_teb_last_error(ops, 18);
+            0
+        }
+        SSN_K32_PROC_ID_TO_SESS_ID => {
+            if rdx != 0 {
+                let _ = write_user_u32(ops, rdx, 1);
+            }
+            1
+        }
+        SSN_K32_QUERY_INFO_JOB_OBJ => 0,
+        SSN_K32_READ_PROC_MEM => 0,
+        SSN_K32_RELEASE_MUTEX => 1,
+        SSN_K32_RESUME_THREAD => 1,
+        SSN_K32_SIZEOF_RESOURCE => 0,
+        SSN_K32_UPDATE_PROC_ATTR => 1,
+        SSN_K32_WTS_ACTIVE_CONSOLE => 1,
+        SSN_U32_CHG_WIN_MSG_FILTER_EX => 1,
+        SSN_U32_CREATE_WINDOW_EX_W => 0x0001_0001, // synthetic top-level HWND
+        SSN_U32_DEF_WINDOW_PROC_W => 0,
+        SSN_U32_DISPATCH_MSG_W => 0,
+        SSN_U32_ENUM_WINDOWS => 1,
+        SSN_U32_GET_ANCESTOR => r10,
+        SSN_U32_GET_CLASS_NAME_W => 0,
+        SSN_U32_GET_MESSAGE_W => 0, // WM_QUIT -> clean exit of message loops
+        SSN_U32_GET_MONITOR_INFO_W => rs_get_monitor_info_w(ops, rdx),
+        SSN_U32_GET_SYS_METRICS => rs_get_system_metrics(r10),
+        SSN_U32_GET_WINDOW => 0,
+        SSN_U32_GET_WINDOW_LONG_W => 0,
+        SSN_U32_GET_WINDOW_RECT => rs_get_window_rect(ops, rdx),
+        SSN_U32_GET_WIN_TEXT_LEN_W => 0,
+        SSN_U32_IS_HUNG_APP_WIN => 0,
+        SSN_U32_IS_ICONIC => 0,
+        SSN_U32_IS_WINDOW => if r10 != 0 { 1 } else { 0 },
+        SSN_U32_IS_ZOOMED => 0,
+        SSN_U32_MONITOR_FROM_WIN => 1,
+        SSN_U32_REGISTER_CLASS_W => 0xC001,
+        SSN_U32_REGISTER_HOTKEY => 1,
+        SSN_U32_REGISTER_WIN_MSG_W => 0xC002,
+        SSN_U32_SEND_MSG_TIMEOUT_W => 1,
+        SSN_U32_SET_TIMER => 1,
+        SSN_U32_SET_WIN_EVENT_HOOK => 0,
+        SSN_U32_SET_WINDOW_POS => 1,
+        SSN_U32_SHOW_WINDOW_ASYNC => 1,
+        SSN_U32_SYS_PARAMS_INFO_W => 1,
+        SSN_U32_UNHOOK_WIN_EVENT => 1,
+        SSN_U32_UNREGISTER_HOTKEY => 1,
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }
@@ -6216,6 +6383,75 @@ fn rs_get_file_info_by_handle_ex(
         };
     }
     0
+}
+
+fn rs_rtl_get_version(ops: &dyn SyscallHost, out_ptr: u64) -> u64 {
+    if out_ptr == 0 {
+        return 0xC000_000D; // STATUS_INVALID_PARAMETER
+    }
+    // Report Windows 10.0.19045 (`dwMajorVersion=10, dwMinorVersion=0, dwBuildNumber=19045`).
+    let _ = write_user_u32(ops, out_ptr + 4, 10);
+    let _ = write_user_u32(ops, out_ptr + 8, 0);
+    let _ = write_user_u32(ops, out_ptr + 12, 19045);
+    let _ = write_user_u32(ops, out_ptr + 16, 2); // VER_PLATFORM_WIN32_NT
+    0 // STATUS_SUCCESS
+}
+
+fn rs_reg_get_value_w(
+    ops: &dyn SyscallHost,
+    _hkey: u64,
+    _subkey_wptr: u64,
+    _val_wptr: u64,
+    _flags: u64,
+    _user_rsp: u64,
+) -> u64 {
+    let _ = ops;
+    2 // ERROR_FILE_NOT_FOUND
+}
+
+fn rs_is_proc_in_job(ops: &dyn SyscallHost, result_ptr: u64) -> u64 {
+    if result_ptr != 0 {
+        let _ = write_user_u32(ops, result_ptr, 0);
+    }
+    1
+}
+
+fn rs_get_system_metrics(index: u64) -> u64 {
+    match index as i32 {
+        0 | 78 => 640,  // SM_CXSCREEN / SM_CXVIRTUALSCREEN
+        1 | 79 => 360,  // SM_CYSCREEN / SM_CYVIRTUALSCREEN
+        67 => 0,        // SM_CLEANBOOT = normal boot
+        80 => 1,        // SM_CMONITORS = 1
+        _ => 0,
+    }
+}
+
+fn rs_get_monitor_info_w(ops: &dyn SyscallHost, out_ptr: u64) -> u64 {
+    if out_ptr == 0 {
+        return 0;
+    }
+    // `MONITORINFO`: cbSize(0), rcMonitor(4..20), rcWork(20..36), dwFlags(36..40)
+    let _ = write_user_u32(ops, out_ptr + 4, 0);
+    let _ = write_user_u32(ops, out_ptr + 8, 0);
+    let _ = write_user_u32(ops, out_ptr + 12, 640);
+    let _ = write_user_u32(ops, out_ptr + 16, 360);
+    let _ = write_user_u32(ops, out_ptr + 20, 0);
+    let _ = write_user_u32(ops, out_ptr + 24, 0);
+    let _ = write_user_u32(ops, out_ptr + 28, 640);
+    let _ = write_user_u32(ops, out_ptr + 32, 336);
+    let _ = write_user_u32(ops, out_ptr + 36, 1); // MONITORINFOF_PRIMARY
+    1
+}
+
+fn rs_get_window_rect(ops: &dyn SyscallHost, out_ptr: u64) -> u64 {
+    if out_ptr == 0 {
+        return 0;
+    }
+    let _ = write_user_u32(ops, out_ptr, 0);
+    let _ = write_user_u32(ops, out_ptr + 4, 0);
+    let _ = write_user_u32(ops, out_ptr + 8, 640);
+    let _ = write_user_u32(ops, out_ptr + 12, 360);
+    1
 }
 
 fn rs_set_std_handle(ops: &dyn SyscallHost, std_id: u64, handle: u64) -> u64 {
