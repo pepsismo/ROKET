@@ -80,6 +80,8 @@ USER_TEXT_STACK_TEST_ELF="$USER_LINUX_DIR/text_stack_test.elf"
 USER_PANGO_TEST_ELF="$USER_LINUX_DIR/pango_test.elf"
 USER_GTK_PREREQS_TEST_ELF="$USER_LINUX_DIR/gtk_prereqs_test.elf"
 USER_GTK3_TEST_ELF="$USER_LINUX_DIR/gtk3_test.elf"
+USER_ROKET_COMPOSITOR_ELF="$USER_LINUX_DIR/roket-compositor.elf"
+USER_GTK_WINDOW_DEMO_ELF="$USER_LINUX_DIR/gtk_window_demo.elf"
 SYSROOT_MUSL="$BUILD_DIR/sysroot-musl"
 MUSL_SRC_DIR="/home/pep/Projects/refs/musl"
 MUSL_BUILD_DIR="$BUILD_DIR/musl-build"
@@ -345,6 +347,10 @@ dd if=/dev/zero of="$UEFI_IMG" bs=1M count=64 status=none
 mkfs.fat -F 32 -n ROKET "$UEFI_IMG" >/dev/null
 mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
     ::/bin ::/lib ::/usr ::/usr/lib ::/usr/share ::/usr/share/fonts \
+    ::/usr/share/icons ::/usr/share/icons/default ::/usr/share/icons/default/cursors \
+    ::/usr/share/X11 ::/usr/share/X11/xkb \
+    ::/usr/share/X11/xkb/rules ::/usr/share/X11/xkb/keycodes \
+    ::/usr/share/X11/xkb/types ::/usr/share/X11/xkb/compat ::/usr/share/X11/xkb/symbols \
     ::/etc ::/etc/fonts ::/etc/systemd ::/etc/systemd/system \
     ::/run ::/run/dbus \
     ::/Library ::/Library/LaunchDaemons ::/home ::/home/roket \
@@ -457,6 +463,32 @@ if [[ -f "$USER_GLIB_TEST_ELF" ]]; then
     if [[ -f "$USER_GTK3_TEST_ELF" ]]; then
         mcopy -i "$UEFI_IMG" "$USER_GTK3_TEST_ELF" ::/bin/gtk3_test.elf
     fi
+    if [[ -f "$USER_ROKET_COMPOSITOR_ELF" ]]; then
+        mcopy -i "$UEFI_IMG" "$USER_ROKET_COMPOSITOR_ELF" ::/bin/roket-compositor.elf
+    fi
+    if [[ -f "$USER_GTK_WINDOW_DEMO_ELF" ]]; then
+        mcopy -i "$UEFI_IMG" "$USER_GTK_WINDOW_DEMO_ELF" ::/bin/gtk_window_demo.elf
+    fi
+fi
+if [[ -f /usr/share/fonts/liberation/LiberationSans-Regular.ttf ]]; then
+    mcopy -i "$UEFI_IMG" /usr/share/fonts/liberation/LiberationSans-Regular.ttf ::/usr/share/fonts/LiberationSans-Regular.ttf
+fi
+if [[ -f /usr/share/icons/Adwaita/cursors/default ]]; then
+    mcopy -i "$UEFI_IMG" /usr/share/icons/Adwaita/cursors/default ::/usr/share/icons/default/cursors/default
+    mcopy -i "$UEFI_IMG" /usr/share/icons/Adwaita/cursors/default ::/usr/share/icons/default/cursors/left_ptr
+fi
+XKB_ROOT="/usr/share/X11/xkb"
+if [[ -d "$XKB_ROOT/rules" ]]; then
+    for rel in \
+        rules/evdev \
+        keycodes/evdev keycodes/aliases \
+        types/complete types/basic types/mousekeys types/pc types/iso9995 types/level5 types/numpad types/extra types/cancel \
+        compat/complete compat/basic compat/iso9995 compat/mousekeys compat/accessx compat/misc compat/xfree86 compat/caps compat/ledcaps compat/lednum compat/ledscroll compat/level5 compat/ledcompose compat/mod_led compat/xtest compat/grab compat/japan compat/olpc compat/pc compat/pc98 compat/grp_led \
+        symbols/pc symbols/us symbols/inet symbols/srvr_ctrl symbols/ctrl symbols/altwin symbols/capslock symbols/compose symbols/nbsp symbols/keypad symbols/level3 symbols/group symbols/kpdl symbols/eurosign symbols/latin symbols/shift symbols/terminate symbols/scrolllock symbols/numpad symbols/fkeys; do
+        if [[ -f "$XKB_ROOT/$rel" ]]; then
+            mcopy -i "$UEFI_IMG" "$XKB_ROOT/$rel" "::/usr/share/X11/xkb/$rel"
+        fi
+    done
 fi
 cat > "$BUILD_DIR/fonts.conf" << 'EOF'
 <?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd"><fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fc-cache</cachedir></fontconfig>
@@ -563,7 +595,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         echo "[BUILD] Generando ISO híbrida en $ISO_OUT..."
         rm -rf "$ISO_ROOT" "$ISO_OUT"
         mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT" \
-            "$ISO_ROOT/bin" "$ISO_ROOT/lib" "$ISO_ROOT/usr/lib" "$ISO_ROOT/usr/share/fonts" \
+            "$ISO_ROOT/bin" "$ISO_ROOT/lib" "$ISO_ROOT/usr/lib" "$ISO_ROOT/usr/share/fonts" "$ISO_ROOT/usr/share/X11/xkb" \
             "$ISO_ROOT/etc" "$ISO_ROOT/etc/fonts" "$ISO_ROOT/etc/systemd/system" \
             "$ISO_ROOT/run" "$ISO_ROOT/run/dbus" \
             "$ISO_ROOT/Library/LaunchDaemons" "$ISO_ROOT/home/roket" \
@@ -678,6 +710,35 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             if [[ -f "$USER_GTK3_TEST_ELF" ]]; then
                 cp "$USER_GTK3_TEST_ELF" "$ISO_ROOT/bin/gtk3_test.elf"
             fi
+            if [[ -f "$USER_ROKET_COMPOSITOR_ELF" ]]; then
+                cp "$USER_ROKET_COMPOSITOR_ELF" "$ISO_ROOT/bin/roket-compositor.elf"
+            fi
+            if [[ -f "$USER_GTK_WINDOW_DEMO_ELF" ]]; then
+                cp "$USER_GTK_WINDOW_DEMO_ELF" "$ISO_ROOT/bin/gtk_window_demo.elf"
+            fi
+        fi
+        if [[ -f /usr/share/fonts/liberation/LiberationSans-Regular.ttf ]]; then
+            cp /usr/share/fonts/liberation/LiberationSans-Regular.ttf "$ISO_ROOT/usr/share/fonts/LiberationSans-Regular.ttf"
+        fi
+        if [[ -f /usr/share/icons/Adwaita/cursors/default ]]; then
+            mkdir -p "$ISO_ROOT/usr/share/icons/default/cursors"
+            cp -L /usr/share/icons/Adwaita/cursors/default "$ISO_ROOT/usr/share/icons/default/cursors/default"
+            cp -L /usr/share/icons/Adwaita/cursors/default "$ISO_ROOT/usr/share/icons/default/cursors/left_ptr"
+        fi
+        if [[ -d "$XKB_ROOT/rules" ]]; then
+            for sub in rules keycodes types compat symbols; do
+                mkdir -p "$ISO_ROOT/usr/share/X11/xkb/$sub"
+            done
+            for rel in \
+                rules/evdev \
+                keycodes/evdev keycodes/aliases \
+                types/complete types/basic types/mousekeys types/pc types/iso9995 types/level5 types/numpad types/extra types/cancel \
+                compat/complete compat/basic compat/iso9995 compat/mousekeys compat/accessx compat/misc compat/xfree86 compat/caps compat/ledcaps compat/lednum compat/ledscroll compat/level5 compat/ledcompose compat/mod_led compat/xtest compat/grab compat/japan compat/olpc compat/pc compat/pc98 compat/grp_led \
+                symbols/pc symbols/us symbols/inet symbols/srvr_ctrl symbols/ctrl symbols/altwin symbols/capslock symbols/compose symbols/nbsp symbols/keypad symbols/level3 symbols/group symbols/kpdl symbols/eurosign symbols/latin symbols/shift symbols/terminate symbols/scrolllock symbols/numpad symbols/fkeys; do
+                if [[ -f "$XKB_ROOT/$rel" ]]; then
+                    cp "$XKB_ROOT/$rel" "$ISO_ROOT/usr/share/X11/xkb/$rel"
+                fi
+            done
         fi
         cp "$BUILD_DIR/fonts.conf" "$ISO_ROOT/etc/fonts/fonts.conf"
         cp "$BUILD_DIR/roket-motd.service" "$ISO_ROOT/etc/systemd/system/roket-motd.service"

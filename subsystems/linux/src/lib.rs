@@ -426,6 +426,11 @@ pub trait SyscallHost {
     fn wait_process_ex(&self, pid: u64) -> Result<(u64, i32, u8), HostError> {
         self.wait_process(pid).map(|(p, code)| (p, code, 0))
     }
+    /// Non-blocking wait (`WNOHANG`). Returns `Ok(None)` when `pid` is still running.
+    fn try_wait_process_ex(&self, pid: u64) -> Result<Option<(u64, i32, u8)>, HostError> {
+        let _ = pid;
+        Ok(None)
+    }
     fn set_tls_base(&self, addr: u64) -> Result<(), HostError>;
     fn get_tls_base(&self) -> u64;
     fn monotonic_ns(&self) -> u64;

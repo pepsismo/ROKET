@@ -674,6 +674,28 @@ if command -v meson >/dev/null 2>&1; then
                 -Wl,-rpath-link,"$SYSROOT/usr/lib" \
                 $GTK3_LIBS -lc \
                 -o "$USER_DIR/gtk3_test.elf"
+
+            echo "[SYSROOT] Compilando roket-compositor.elf y gtk_window_demo.elf..."
+            XDG_GEN="$BUILD_DIR/xdg-shell-gen"
+            mkdir -p "$XDG_GEN"
+            XDG_XML="$SYSROOT/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"
+            wayland-scanner server-header "$XDG_XML" "$XDG_GEN/xdg-shell-server-protocol.h"
+            wayland-scanner private-code "$XDG_XML" "$XDG_GEN/xdg-shell-protocol.c"
+
+            WLS_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags wayland-server)
+            WLS_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --libs wayland-server)
+            "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie -I"$XDG_GEN" $WLS_CFLAGS \
+                "$ROOT_DIR/userland/desktop/roket_compositor.c" \
+                "$XDG_GEN/xdg-shell-protocol.c" \
+                -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+                $WLS_LIBS -lc \
+                -o "$USER_DIR/roket-compositor.elf"
+
+            "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $GTK3_CFLAGS \
+                "$ROOT_DIR/userland/desktop/gtk_window_demo.c" \
+                -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+                $GTK3_LIBS -lc \
+                -o "$USER_DIR/gtk_window_demo.elf"
         fi
     fi
 

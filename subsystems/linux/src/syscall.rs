@@ -59,6 +59,7 @@ const SYS_WAIT4: u64 = 61;
 const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
+const SYS_FLOCK: u64 = 73;
 const SYS_FSYNC: u64 = 74;
 const SYS_TRUNCATE: u64 = 76;
 const SYS_FTRUNCATE: u64 = 77;
@@ -107,6 +108,7 @@ const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_EVENTFD: u64 = 284;
 const SYS_TIMERFD_CREATE: u64 = 283;
+const SYS_FALLOCATE: u64 = 285;
 const SYS_TIMERFD_SETTIME: u64 = 286;
 const SYS_TIMERFD_GETTIME: u64 = 287;
 const SYS_INOTIFY_INIT: u64 = 253;
@@ -1709,12 +1711,22 @@ fn sys_execve(ops: &dyn SyscallHost, path_ptr: u64, argv_ptr: u64, envp_ptr: u64
     }
 }
 
-fn sys_wait4(ops: &dyn SyscallHost, pid_raw: u64, wstatus_ptr: u64) -> i64 {
+fn sys_wait4(ops: &dyn SyscallHost, pid_raw: u64, wstatus_ptr: u64, options_raw: u64) -> i64 {
     let pid = pid_raw as i64;
     if pid <= 0 {
         return -EINVAL;
     }
-    match ops.wait_process_ex(pid as u64) {
+    let wnohang = (options_raw & 1 /* WNOHANG */) != 0;
+    let res = if wnohang {
+        match ops.try_wait_process_ex(pid as u64) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => return 0,
+            Err(e) => Err(e),
+        }
+    } else {
+        ops.wait_process_ex(pid as u64)
+    };
+    match res {
         Ok((waited_pid, exit_code, term_sig)) => {
             if wstatus_ptr != 0 {
                 let wstatus: i32 = if term_sig != 0 {
@@ -2137,7 +2149,7 @@ fn sys_sendmsg(ops: &dyn SyscallHost, fd_raw: u64, msg_ptr: u64, _flags: u64) ->
     // SAFETY: `raw_hdr` is 56 bytes (`MsgHdr64`).
     let mh = unsafe { core::ptr::read_unaligned(raw_hdr.as_ptr() as *const MsgHdr64) };
 
-    let mut data = [0u8; 1024];
+    let mut data = [0u8; 4096];
     let mut data_len = 0usize;
     let iov_count = (mh.msg_iovlen as usize).min(16);
     for i in 0..iov_count {
@@ -2219,25 +2231,10 @@ fn sys_recvmsg(ops: &dyn SyscallHost, fd_raw: u64, msg_ptr: u64, flags: u64) -> 
     let mh = unsafe { core::ptr::read_unaligned(raw_hdr.as_ptr() as *const MsgHdr64) };
     let nonblock = (flags & 0x40 /* MSG_DONTWAIT */) != 0;
 
-    let mut data = [0u8; 1024];
-    let mut fds = [0u32; 8];
-    let max_fds = if mh.msg_control != 0 && mh.msg_controllen >= 20 {
-        (((mh.msg_controllen as usize) - size_of::<CMsgHdr64>()) / 4).min(fds.len())
-    } else {
-        0
-    };
-
-    let (got_bytes, got_fds) = match ops.unix_recvmsg(fd, &mut data, &mut fds[..max_fds], nonblock) {
-        Ok(v) => v,
-        Err(err) => return to_neg_errno(err),
-    };
-
-    let mut copied = 0usize;
+    let mut iovs = [(0u64, 0usize); 16];
     let iov_count = (mh.msg_iovlen as usize).min(16);
+    let mut total_iov_len = 0usize;
     for i in 0..iov_count {
-        if copied >= got_bytes {
-            break;
-        }
         let mut iov = [0u8; 16];
         if ops
             .copy_from_user(&mut iov, mh.msg_iov.wrapping_add((i * 16) as u64))
@@ -2247,6 +2244,29 @@ fn sys_recvmsg(ops: &dyn SyscallHost, fd_raw: u64, msg_ptr: u64, flags: u64) -> 
         }
         let base = u64::from_le_bytes([iov[0], iov[1], iov[2], iov[3], iov[4], iov[5], iov[6], iov[7]]);
         let len = u64::from_le_bytes([iov[8], iov[9], iov[10], iov[11], iov[12], iov[13], iov[14], iov[15]]) as usize;
+        iovs[i] = (base, len);
+        total_iov_len = total_iov_len.saturating_add(len);
+    }
+
+    let mut data = [0u8; 4096];
+    let read_cap = total_iov_len.min(data.len());
+    let mut fds = [0u32; 8];
+    let max_fds = if mh.msg_control != 0 && mh.msg_controllen >= 20 {
+        (((mh.msg_controllen as usize) - size_of::<CMsgHdr64>()) / 4).min(fds.len())
+    } else {
+        0
+    };
+
+    let (got_bytes, got_fds) = match ops.unix_recvmsg(fd, &mut data[..read_cap], &mut fds[..max_fds], nonblock) {
+        Ok(v) => v,
+        Err(err) => return to_neg_errno(err),
+    };
+
+    let mut copied = 0usize;
+    for &(base, len) in &iovs[..iov_count] {
+        if copied >= got_bytes {
+            break;
+        }
         let step = len.min(got_bytes - copied);
         if step > 0 {
             if ops.copy_to_user(base, &data[copied..copied + step]).is_err() {
@@ -4408,12 +4428,19 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_CLONE => sys_clone(ops, args[0], args[1], args[2], args[3], args[4]),
         SYS_FORK => sys_fork(ops),
         SYS_EXECVE => sys_execve(ops, args[0], args[1], args[2]),
-        SYS_WAIT4 => sys_wait4(ops, args[0], args[1]),
+        SYS_WAIT4 => sys_wait4(ops, args[0], args[1], args[2]),
         SYS_KILL => sys_kill(ops, args[0], args[1]),
         SYS_TKILL => sys_tkill(ops, args[0], args[1]),
         SYS_TGKILL => sys_tgkill(ops, args[0], args[1], args[2]),
         SYS_UNAME => sys_uname(ops, args[0]),
         SYS_FCNTL => sys_fcntl(ops, args[0], args[1], args[2]),
+        SYS_FLOCK => {
+            if (args[0] as i64) < 0 {
+                -EBADF
+            } else {
+                0
+            }
+        }
         SYS_FSYNC => sys_fsync(ops, args[0]),
         SYS_TRUNCATE => sys_truncate(ops, args[0], args[1]),
         SYS_FTRUNCATE => sys_ftruncate(ops, args[0], args[1]),
@@ -4446,6 +4473,21 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         }
         SYS_FUTEX => sys_futex(ops, args[0], args[1], args[2], args[3], args[4], args[5]),
         SYS_TIMERFD_CREATE => sys_timerfd_create(ops, args[0], args[1]),
+        SYS_FALLOCATE => {
+            // fallocate(fd, mode, offset, len): for mode == 0, ensure backing size >= offset + len.
+            let mode = args[1];
+            if mode != 0 && (mode & 1 /* FALLOC_FL_KEEP_SIZE */) == 0 {
+                return -95; // -EOPNOTSUPP
+            }
+            let Some(new_size) = args[2].checked_add(args[3]) else {
+                return -EINVAL;
+            };
+            if (mode & 1) != 0 {
+                0
+            } else {
+                sys_ftruncate(ops, args[0], new_size)
+            }
+        }
         SYS_TIMERFD_SETTIME => sys_timerfd_settime(ops, args[0], args[1], args[2], args[3]),
         SYS_TIMERFD_GETTIME => sys_timerfd_gettime(ops, args[0], args[1]),
         SYS_INOTIFY_INIT => sys_inotify_init1(ops, 0),

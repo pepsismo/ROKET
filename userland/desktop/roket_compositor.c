@@ -1,0 +1,713 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <wayland-server.h>
+#include "xdg-shell-server-protocol.h"
+
+struct roket_fb_fix_screeninfo {
+    char id[16];
+    uint64_t smem_start;
+    uint32_t smem_len;
+    uint32_t type;
+    uint32_t type_aux;
+    uint32_t visual;
+    uint16_t xpanstep;
+    uint16_t ypanstep;
+    uint16_t ywrapstep;
+    uint16_t _pad0;
+    uint32_t line_length;
+    uint32_t _pad1;
+    uint64_t mmio_start;
+    uint32_t mmio_len;
+    uint32_t accel;
+    uint16_t capabilities;
+    uint16_t reserved[2];
+    uint16_t _pad2;
+};
+
+struct compositor_surface {
+    struct wl_resource *surface_res;
+    struct wl_resource *xdg_surface_res;
+    struct wl_resource *xdg_toplevel_res;
+    struct wl_resource *pending_buffer;
+    struct wl_resource *pending_frame_cb;
+    int configured;
+    int width;
+    int height;
+};
+
+struct compositor_state {
+    struct wl_display *display;
+    struct wl_event_loop *loop;
+
+    int fb_fd;
+    volatile uint32_t *fb_ptr;
+    size_t fb_len;
+    uint32_t fb_w;
+    uint32_t fb_h;
+    uint32_t fb_stride_px;
+
+    int test_mode;
+    int demo_mode;
+    int frames_committed;
+    int last_w;
+    int last_h;
+    size_t last_nonzero_px;
+    int done;
+    uint32_t serial;
+
+    struct compositor_surface surface;
+};
+
+static struct compositor_state g_state;
+static volatile sig_atomic_t g_sigterm = 0;
+
+static void handle_sig(int sig) {
+    (void)sig;
+    g_sigterm = 1;
+}
+
+static uint32_t next_serial(void) {
+    return ++g_state.serial;
+}
+
+static uint32_t now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+}
+
+static void fb_open(void) {
+    g_state.fb_fd = -1;
+    g_state.fb_ptr = NULL;
+    g_state.fb_w = 640;
+    g_state.fb_h = 360;
+    g_state.fb_stride_px = 640;
+
+    int fd = open("/dev/fb0", O_RDWR);
+    if (fd < 0) return;
+
+    uint32_t vinfo[40];
+    memset(vinfo, 0, sizeof(vinfo));
+    struct roket_fb_fix_screeninfo finfo;
+    memset(&finfo, 0, sizeof(finfo));
+
+    if (ioctl(fd, 0x4600, vinfo) != 0 || ioctl(fd, 0x4602, &finfo) != 0) {
+        close(fd);
+        return;
+    }
+
+    uint32_t xres = vinfo[0];
+    uint32_t yres = vinfo[1];
+    uint32_t bpp  = vinfo[6];
+    if (xres < 320 || yres < 200 || bpp != 32 || finfo.smem_len == 0) {
+        close(fd);
+        return;
+    }
+
+    void *p = mmap(NULL, finfo.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) {
+        close(fd);
+        return;
+    }
+
+    g_state.fb_fd = fd;
+    g_state.fb_ptr = (volatile uint32_t *)p;
+    g_state.fb_len = finfo.smem_len;
+    g_state.fb_w = xres;
+    g_state.fb_h = yres;
+    g_state.fb_stride_px = (finfo.line_length >= xres * 4u) ? (finfo.line_length / 4u) : xres;
+}
+
+static void fb_close(void) {
+    if (g_state.fb_ptr) {
+        munmap((void *)g_state.fb_ptr, g_state.fb_len);
+        g_state.fb_ptr = NULL;
+    }
+    if (g_state.fb_fd >= 0) {
+        close(g_state.fb_fd);
+        g_state.fb_fd = -1;
+    }
+}
+
+static void draw_rect(volatile uint32_t *fb, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
+    for (uint32_t dy = 0; dy < h && y + dy < g_state.fb_h; dy++) {
+        for (uint32_t dx = 0; dx < w && x + dx < g_state.fb_w; dx++) {
+            fb[(y + dy) * g_state.fb_stride_px + (x + dx)] = color;
+        }
+    }
+}
+
+static void blit_shm_to_fb(const uint32_t *pixels, int bw, int bh, int stride_bytes, uint32_t format) {
+    if (!g_state.fb_ptr || bw <= 0 || bh <= 0) return;
+
+    volatile uint32_t *fb = g_state.fb_ptr;
+    uint32_t bg = 0x001E293Bu;
+
+    /* XFCE-style background + 24px top panel */
+    draw_rect(fb, 0, 24, g_state.fb_w, g_state.fb_h - 24, bg);
+    draw_rect(fb, 0, 0, g_state.fb_w, 24, 0x00232A34u);
+    draw_rect(fb, 0, 23, g_state.fb_w, 1, 0x0038BDF8u);
+    draw_rect(fb, 6, 4, 72, 16, 0x00334155u);
+    draw_rect(fb, 10, 8, 8, 8, 0x0038BDF8u);
+    if (g_state.fb_w > 64) {
+        draw_rect(fb, g_state.fb_w - 64, 4, 58, 16, 0x00334155u);
+    }
+
+    int wx = ((int)g_state.fb_w - bw) / 2;
+    if (wx < 0) wx = 0;
+    int wy = 36;
+    if (wy + bh > (int)g_state.fb_h && (int)g_state.fb_h > bh) {
+        wy = (int)g_state.fb_h - bh;
+    }
+
+    int stride_px = stride_bytes / 4;
+    int is_argb = (format == WL_SHM_FORMAT_ARGB8888);
+
+    for (int y = 0; y < bh && wy + y < (int)g_state.fb_h; y++) {
+        for (int x = 0; x < bw && wx + x < (int)g_state.fb_w; x++) {
+            uint32_t src = pixels[y * stride_px + x];
+            if (is_argb) {
+                uint32_t a = (src >> 24) & 0xFFu;
+                if (a == 0) continue;
+                if (a < 255) {
+                    uint32_t sr = (src >> 16) & 0xFFu;
+                    uint32_t sg = (src >> 8) & 0xFFu;
+                    uint32_t sb = src & 0xFFu;
+                    uint32_t br = (bg >> 16) & 0xFFu;
+                    uint32_t bgc = (bg >> 8) & 0xFFu;
+                    uint32_t bb = bg & 0xFFu;
+                    uint32_t ia = 255u - a;
+                    uint32_t rr = sr + (br * ia) / 255u;
+                    uint32_t rg = sg + (bgc * ia) / 255u;
+                    uint32_t rb = sb + (bb * ia) / 255u;
+                    if (rr > 255) rr = 255;
+                    if (rg > 255) rg = 255;
+                    if (rb > 255) rb = 255;
+                    src = (rr << 16) | (rg << 8) | rb;
+                } else {
+                    src &= 0x00FFFFFFu;
+                }
+            } else {
+                src &= 0x00FFFFFFu;
+            }
+            fb[(wy + y) * g_state.fb_stride_px + (wx + x)] = src;
+        }
+    }
+
+    (void)msync((void *)g_state.fb_ptr, g_state.fb_len, MS_SYNC);
+}
+
+/* ---- wl_region ---- */
+static void region_destroy(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+static void region_noop(struct wl_client *client, struct wl_resource *resource,
+                        int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)client; (void)resource; (void)x; (void)y; (void)w; (void)h;
+}
+static const struct wl_region_interface g_region_impl = {
+    .destroy = region_destroy,
+    .add = region_noop,
+    .subtract = region_noop,
+};
+
+/* ---- xdg_toplevel ---- */
+static void send_toplevel_configure(struct compositor_surface *s) {
+    if (!s->xdg_surface_res || !s->xdg_toplevel_res) return;
+    struct wl_array states;
+    wl_array_init(&states);
+    uint32_t *st = wl_array_add(&states, sizeof(uint32_t));
+    if (st) *st = XDG_TOPLEVEL_STATE_ACTIVATED;
+    xdg_toplevel_send_configure(s->xdg_toplevel_res, 0, 0, &states);
+    wl_array_release(&states);
+    xdg_surface_send_configure(s->xdg_surface_res, next_serial());
+    s->configured = 1;
+}
+
+static void toplevel_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static void toplevel_set_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *p) {
+    (void)c; (void)r; (void)p;
+}
+static void toplevel_set_title(struct wl_client *c, struct wl_resource *r, const char *t) {
+    (void)c; (void)r; (void)t;
+}
+static void toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, const char *id) {
+    (void)c; (void)r; (void)id;
+}
+static void toplevel_show_window_menu(struct wl_client *c, struct wl_resource *r,
+                                      struct wl_resource *seat, uint32_t serial, int32_t x, int32_t y) {
+    (void)c; (void)r; (void)seat; (void)serial; (void)x; (void)y;
+}
+static void toplevel_move(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t s) {
+    (void)c; (void)r; (void)seat; (void)s;
+}
+static void toplevel_resize(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t s, uint32_t e) {
+    (void)c; (void)r; (void)seat; (void)s; (void)e;
+}
+static void toplevel_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)w; (void)h;
+}
+static void toplevel_noop(struct wl_client *c, struct wl_resource *r) {
+    (void)c; (void)r;
+}
+static void toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r, struct wl_resource *o) {
+    (void)c; (void)r; (void)o;
+}
+
+static const struct xdg_toplevel_interface g_toplevel_impl = {
+    .destroy = toplevel_destroy,
+    .set_parent = toplevel_set_parent,
+    .set_title = toplevel_set_title,
+    .set_app_id = toplevel_set_app_id,
+    .show_window_menu = toplevel_show_window_menu,
+    .move = toplevel_move,
+    .resize = toplevel_resize,
+    .set_max_size = toplevel_set_size,
+    .set_min_size = toplevel_set_size,
+    .set_maximized = toplevel_noop,
+    .unset_maximized = toplevel_noop,
+    .set_fullscreen = toplevel_set_fullscreen,
+    .unset_fullscreen = toplevel_noop,
+    .set_minimized = toplevel_noop,
+};
+
+/* ---- xdg_surface ---- */
+static void xdg_surface_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static void xdg_surface_get_toplevel(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    struct wl_resource *tl = wl_resource_create(c, &xdg_toplevel_interface, wl_resource_get_version(r), id);
+    if (!tl) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(tl, &g_toplevel_impl, s, NULL);
+    if (s) {
+        s->xdg_toplevel_res = tl;
+        send_toplevel_configure(s);
+    }
+}
+static void xdg_surface_get_popup(struct wl_client *c, struct wl_resource *r, uint32_t id,
+                                  struct wl_resource *parent, struct wl_resource *pos) {
+    (void)c; (void)r; (void)id; (void)parent; (void)pos;
+}
+static void xdg_surface_set_window_geometry(struct wl_client *c, struct wl_resource *r,
+                                            int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+}
+static void xdg_surface_ack_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial) {
+    (void)c; (void)r; (void)serial;
+}
+
+static const struct xdg_surface_interface g_xdg_surface_impl = {
+    .destroy = xdg_surface_destroy,
+    .get_toplevel = xdg_surface_get_toplevel,
+    .get_popup = xdg_surface_get_popup,
+    .set_window_geometry = xdg_surface_set_window_geometry,
+    .ack_configure = xdg_surface_ack_configure,
+};
+
+/* ---- xdg_wm_base ---- */
+static void wm_base_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static void wm_base_create_positioner(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct wl_resource *p = wl_resource_create(c, &xdg_positioner_interface, wl_resource_get_version(r), id);
+    if (!p) wl_client_post_no_memory(c);
+}
+static void wm_base_get_xdg_surface(struct wl_client *c, struct wl_resource *r, uint32_t id,
+                                    struct wl_resource *surface_res) {
+    struct compositor_surface *s = wl_resource_get_user_data(surface_res);
+    struct wl_resource *xs = wl_resource_create(c, &xdg_surface_interface, wl_resource_get_version(r), id);
+    if (!xs) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(xs, &g_xdg_surface_impl, s, NULL);
+    if (s) s->xdg_surface_res = xs;
+}
+static void wm_base_pong(struct wl_client *c, struct wl_resource *r, uint32_t serial) {
+    (void)c; (void)r; (void)serial;
+}
+
+static const struct xdg_wm_base_interface g_wm_base_impl = {
+    .destroy = wm_base_destroy,
+    .create_positioner = wm_base_create_positioner,
+    .get_xdg_surface = wm_base_get_xdg_surface,
+    .pong = wm_base_pong,
+};
+
+static void bind_wm_base(struct wl_client *c, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    uint32_t v = (version < 1) ? 1 : 1;
+    struct wl_resource *r = wl_resource_create(c, &xdg_wm_base_interface, v, id);
+    if (!r) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(r, &g_wm_base_impl, NULL, NULL);
+}
+
+/* ---- wl_surface ---- */
+static void surface_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static void surface_attach(struct wl_client *c, struct wl_resource *r,
+                           struct wl_resource *buf, int32_t x, int32_t y) {
+    (void)c; (void)x; (void)y;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s) s->pending_buffer = buf;
+}
+static void surface_damage(struct wl_client *c, struct wl_resource *r,
+                           int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+}
+static void surface_frame(struct wl_client *c, struct wl_resource *r, uint32_t cb_id) {
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    struct wl_resource *cb = wl_resource_create(c, &wl_callback_interface, 1, cb_id);
+    if (!cb) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    if (s) s->pending_frame_cb = cb;
+}
+static void surface_set_region(struct wl_client *c, struct wl_resource *r, struct wl_resource *reg) {
+    (void)c; (void)r; (void)reg;
+}
+static void surface_commit(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (!s) return;
+
+    if (!s->pending_buffer) {
+        if (s->xdg_toplevel_res && !s->configured) {
+            send_toplevel_configure(s);
+        }
+    } else {
+        struct wl_resource *buf = s->pending_buffer;
+        s->pending_buffer = NULL;
+        struct wl_shm_buffer *shm = wl_shm_buffer_get(buf);
+        if (shm) {
+            int w = wl_shm_buffer_get_width(shm);
+            int h = wl_shm_buffer_get_height(shm);
+            int stride = wl_shm_buffer_get_stride(shm);
+            uint32_t fmt = wl_shm_buffer_get_format(shm);
+            wl_shm_buffer_begin_access(shm);
+            const uint32_t *pixels = wl_shm_buffer_get_data(shm);
+            size_t nonzero = 0;
+            int stride_px = stride / 4;
+            if (pixels && w > 0 && h > 0) {
+                for (int y = 0; y < h; y++) {
+                    for (int x = 0; x < w; x++) {
+                        if ((pixels[y * stride_px + x] & 0x00FFFFFFu) != 0) {
+                            nonzero++;
+                        }
+                    }
+                }
+                blit_shm_to_fb(pixels, w, h, stride, fmt);
+            }
+            wl_shm_buffer_end_access(shm);
+
+            s->width = w;
+            s->height = h;
+            if (nonzero > 0) {
+                g_state.frames_committed++;
+                g_state.last_w = w;
+                g_state.last_h = h;
+                g_state.last_nonzero_px = nonzero;
+                if (g_state.test_mode) {
+                    g_state.done = 1;
+                }
+            }
+        }
+        wl_buffer_send_release(buf);
+    }
+
+    if (s->pending_frame_cb) {
+        struct wl_resource *cb = s->pending_frame_cb;
+        s->pending_frame_cb = NULL;
+        wl_callback_send_done(cb, now_ms());
+        wl_resource_destroy(cb);
+    }
+}
+static void surface_set_buffer_transform(struct wl_client *c, struct wl_resource *r, int32_t t) {
+    (void)c; (void)r; (void)t;
+}
+static void surface_set_buffer_scale(struct wl_client *c, struct wl_resource *r, int32_t s) {
+    (void)c; (void)r; (void)s;
+}
+static void surface_damage_buffer(struct wl_client *c, struct wl_resource *r,
+                                  int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+}
+
+static const struct wl_surface_interface g_surface_impl = {
+    .destroy = surface_destroy,
+    .attach = surface_attach,
+    .damage = surface_damage,
+    .frame = surface_frame,
+    .set_opaque_region = surface_set_region,
+    .set_input_region = surface_set_region,
+    .commit = surface_commit,
+    .set_buffer_transform = surface_set_buffer_transform,
+    .set_buffer_scale = surface_set_buffer_scale,
+    .damage_buffer = surface_damage_buffer,
+};
+
+/* ---- wl_compositor ---- */
+static void comp_create_surface(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct wl_resource *sr = wl_resource_create(c, &wl_surface_interface, wl_resource_get_version(r), id);
+    if (!sr) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    struct compositor_surface *s = &g_state.surface;
+    s->surface_res = sr;
+    s->xdg_surface_res = NULL;
+    s->xdg_toplevel_res = NULL;
+    s->pending_buffer = NULL;
+    s->pending_frame_cb = NULL;
+    s->configured = 0;
+    wl_resource_set_implementation(sr, &g_surface_impl, s, NULL);
+}
+static void comp_create_region(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct wl_resource *rr = wl_resource_create(c, &wl_region_interface, wl_resource_get_version(r), id);
+    if (!rr) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(rr, &g_region_impl, NULL, NULL);
+}
+static const struct wl_compositor_interface g_comp_impl = {
+    .create_surface = comp_create_surface,
+    .create_region = comp_create_region,
+};
+static void bind_compositor(struct wl_client *c, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    uint32_t v = (version > 4) ? 4 : version;
+    struct wl_resource *r = wl_resource_create(c, &wl_compositor_interface, v, id);
+    if (!r) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(r, &g_comp_impl, NULL, NULL);
+}
+
+/* ---- wl_output ---- */
+static void output_release(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static const struct wl_output_interface g_output_impl = {
+    .release = output_release,
+};
+static void bind_output(struct wl_client *c, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    uint32_t v = (version > 2) ? 2 : version;
+    struct wl_resource *r = wl_resource_create(c, &wl_output_interface, v, id);
+    if (!r) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(r, &g_output_impl, NULL, NULL);
+    wl_output_send_geometry(r, 0, 0, 300, 170, WL_OUTPUT_SUBPIXEL_UNKNOWN,
+                            "roket", "virtio-gpu", WL_OUTPUT_TRANSFORM_NORMAL);
+    wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+                        (int32_t)g_state.fb_w, (int32_t)g_state.fb_h, 60000);
+    if (v >= 2) {
+        wl_output_send_scale(r, 1);
+        wl_output_send_done(r);
+    }
+}
+
+/* ---- wl_pointer & wl_seat ---- */
+static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r,
+                               uint32_t serial, struct wl_resource *surf, int32_t hx, int32_t hy) {
+    (void)c; (void)r; (void)serial; (void)surf; (void)hx; (void)hy;
+}
+static void pointer_release(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static const struct wl_pointer_interface g_pointer_impl = {
+    .set_cursor = pointer_set_cursor,
+    .release = pointer_release,
+};
+
+static void seat_get_pointer(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct wl_resource *pr = wl_resource_create(c, &wl_pointer_interface, wl_resource_get_version(r), id);
+    if (!pr) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(pr, &g_pointer_impl, NULL, NULL);
+}
+static void seat_get_keyboard(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    (void)c; (void)r; (void)id;
+}
+static void seat_get_touch(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    (void)c; (void)r; (void)id;
+}
+static void seat_release(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static const struct wl_seat_interface g_seat_impl = {
+    .get_pointer = seat_get_pointer,
+    .get_keyboard = seat_get_keyboard,
+    .get_touch = seat_get_touch,
+    .release = seat_release,
+};
+static void bind_seat(struct wl_client *c, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    uint32_t v = (version > 4) ? 4 : version;
+    struct wl_resource *r = wl_resource_create(c, &wl_seat_interface, v, id);
+    if (!r) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(r, &g_seat_impl, NULL, NULL);
+    wl_seat_send_capabilities(r, WL_SEAT_CAPABILITY_POINTER);
+    if (v >= 2) wl_seat_send_name(r, "seat0");
+}
+
+int main(int argc, char **argv) {
+    memset(&g_state, 0, sizeof(g_state));
+    g_state.fb_fd = -1;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--test") == 0) g_state.test_mode = 1;
+        else if (strcmp(argv[i], "--demo") == 0) g_state.demo_mode = 1;
+    }
+
+    signal(SIGTERM, handle_sig);
+    signal(SIGINT, handle_sig);
+
+    setenv("XDG_RUNTIME_DIR", "/tmp", 1);
+    unlink("/tmp/wayland-0");
+
+    fb_open();
+
+    g_state.display = wl_display_create();
+    if (!g_state.display) {
+        fprintf(stderr, "roket-compositor: wl_display_create failed\n");
+        fb_close();
+        return 1;
+    }
+    g_state.loop = wl_display_get_event_loop(g_state.display);
+
+    if (wl_display_add_socket(g_state.display, "wayland-0") != 0) {
+        fprintf(stderr, "roket-compositor: wl_display_add_socket failed\n");
+        wl_display_destroy(g_state.display);
+        fb_close();
+        return 2;
+    }
+
+    if (wl_display_init_shm(g_state.display) != 0) {
+        fprintf(stderr, "roket-compositor: wl_display_init_shm failed\n");
+        wl_display_destroy(g_state.display);
+        fb_close();
+        return 3;
+    }
+
+    wl_global_create(g_state.display, &wl_compositor_interface, 4, NULL, bind_compositor);
+    wl_global_create(g_state.display, &wl_output_interface, 2, NULL, bind_output);
+    wl_global_create(g_state.display, &wl_seat_interface, 4, NULL, bind_seat);
+    wl_global_create(g_state.display, &xdg_wm_base_interface, 1, NULL, bind_wm_base);
+
+    pid_t child = -1;
+    if (g_state.test_mode || g_state.demo_mode) {
+        const char *demo_bin = getenv("ROKET_GTK_DEMO_BIN");
+        if (!demo_bin || !demo_bin[0]) demo_bin = "/bin/gtk_window_demo.elf";
+
+        child = fork();
+        if (child < 0) {
+            fprintf(stderr, "roket-compositor: fork failed\n");
+            wl_display_destroy(g_state.display);
+            fb_close();
+            return 4;
+        }
+        if (child == 0) {
+            setenv("XDG_RUNTIME_DIR", "/tmp", 1);
+            setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+            setenv("GDK_BACKEND", "wayland", 1);
+            setenv("XCURSOR_PATH", "/usr/share/icons", 1);
+            setenv("XCURSOR_THEME", "default", 1);
+            char *const cargv[] = { (char *)demo_bin, NULL };
+            execv(demo_bin, cargv);
+            _exit(127);
+        }
+    }
+
+    uint32_t start_ms = now_ms();
+    int rc = 0;
+
+    while (!g_sigterm && !g_state.done) {
+        wl_display_flush_clients(g_state.display);
+        int timeout_ms = g_state.test_mode ? 200 : 100;
+        if (wl_event_loop_dispatch(g_state.loop, timeout_ms) < 0) {
+            rc = 5;
+            break;
+        }
+        if (g_state.test_mode && (now_ms() - start_ms) > 15000u) {
+            fprintf(stderr, "roket-compositor: timeout waiting for GTK3 wl_shm frame\n");
+            rc = 6;
+            break;
+        }
+        if (child > 0) {
+            int status = 0;
+            pid_t w = waitpid(child, &status, WNOHANG);
+            if (w == child) {
+                child = -1;
+                if (g_state.demo_mode || (g_state.test_mode && !g_state.done)) {
+                    if (g_state.test_mode && !g_state.done) {
+                        fprintf(stderr, "roket-compositor: client exited early (status=%d)\n", status);
+                        rc = 7;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (child > 0) {
+        kill(child, SIGTERM);
+        int status = 0;
+        waitpid(child, &status, 0);
+    }
+
+    wl_display_destroy(g_state.display);
+    unlink("/tmp/wayland-0");
+    fb_close();
+
+    if (g_state.test_mode) {
+        if (rc == 0 && g_state.frames_committed >= 1 && g_state.last_nonzero_px > 0) {
+            printf("[TEST:gtk3-wayland-window] PASS (frames=%d, size=%dx%d, non_zero_px=%zu)\n",
+                   g_state.frames_committed, g_state.last_w, g_state.last_h, g_state.last_nonzero_px);
+            return 0;
+        }
+        return rc ? rc : 8;
+    }
+
+    return rc;
+}

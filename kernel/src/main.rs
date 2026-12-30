@@ -1691,6 +1691,7 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         fds_out: &mut [u32],
         nonblock: bool,
     ) -> Result<(usize, usize), roket_linux::HostError> {
+        let handle_nonblock = self.get_handle_flags(handle)?.nonblock;
         let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
         let ep_obj = proc
             .objects
@@ -1701,7 +1702,7 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
             .as_local_endpoint()
             .ok_or(roket_linux::HostError::InvalidArgument)?;
         let (n, handles) = ep
-            .recv_with_handles(buf, fds_out.len(), nonblock)
+            .recv_with_handles(buf, fds_out.len(), nonblock || handle_nonblock)
             .map_err(map_kernel_err)?;
         let rights = object::Rights::READ
             | object::Rights::WRITE
@@ -2906,6 +2907,17 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
     fn wait_process_ex(&self, pid: u64) -> Result<(u64, i32, u8), roket_linux::HostError> {
         match task::wait_for_process_exit_ex(task::ProcessId(pid), None) {
             Ok((exit_code, term_sig)) => Ok((pid, exit_code as i32, term_sig)),
+            Err(_) => Err(roket_linux::HostError::NoChild),
+        }
+    }
+
+    fn try_wait_process_ex(
+        &self,
+        pid: u64,
+    ) -> Result<Option<(u64, i32, u8)>, roket_linux::HostError> {
+        match task::wait_for_process_exit_ex(task::ProcessId(pid), Some(0)) {
+            Ok((exit_code, term_sig)) => Ok(Some((pid, exit_code as i32, term_sig))),
+            Err(error::KernelError::TimedOut) => Ok(None),
             Err(_) => Err(roket_linux::HostError::NoChild),
         }
     }
