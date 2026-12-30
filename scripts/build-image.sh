@@ -77,6 +77,7 @@ USER_GLIB_TEST_ELF="$USER_LINUX_DIR/glib_test.elf"
 USER_XFCE_CORE_TEST_ELF="$USER_LINUX_DIR/xfce_core_test.elf"
 USER_GFX_STACK_TEST_ELF="$USER_LINUX_DIR/gfx_stack_test.elf"
 USER_TEXT_STACK_TEST_ELF="$USER_LINUX_DIR/text_stack_test.elf"
+USER_PANGO_TEST_ELF="$USER_LINUX_DIR/pango_test.elf"
 SYSROOT_MUSL="$BUILD_DIR/sysroot-musl"
 MUSL_SRC_DIR="/home/pep/Projects/refs/musl"
 MUSL_BUILD_DIR="$BUILD_DIR/musl-build"
@@ -341,7 +342,8 @@ rm -f "$UEFI_IMG"
 dd if=/dev/zero of="$UEFI_IMG" bs=1M count=64 status=none
 mkfs.fat -F 32 -n ROKET "$UEFI_IMG" >/dev/null
 mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
-    ::/bin ::/lib ::/usr ::/usr/lib ::/etc ::/etc/systemd ::/etc/systemd/system \
+    ::/bin ::/lib ::/usr ::/usr/lib ::/usr/share ::/usr/share/fonts \
+    ::/etc ::/etc/fonts ::/etc/systemd ::/etc/systemd/system \
     ::/run ::/run/dbus \
     ::/Library ::/Library/LaunchDaemons ::/home ::/home/roket \
     ::/c ::/c/Windows ::/c/Windows/System32 ::/c/Windows/System32/config "::/c/Program Files" ::/c/Users ::/c/Users/roket ::/c/Temp
@@ -429,7 +431,19 @@ if [[ -f "$USER_GLIB_TEST_ELF" ]]; then
     if [[ -f "$USER_TEXT_STACK_TEST_ELF" ]]; then
         mcopy -i "$UEFI_IMG" "$USER_TEXT_STACK_TEST_ELF" ::/bin/text_stack_test.elf
     fi
+    for libname in libfontconfig.so.1 libexpat.so.1 libpango-1.0.so.0 libpangoft2-1.0.so.0 libpangocairo-1.0.so.0; do
+        if [[ -f "$USER_LINUX_DIR/libs/$libname" ]]; then
+            mcopy -i "$UEFI_IMG" "$USER_LINUX_DIR/libs/$libname" "::/usr/lib/$libname"
+        fi
+    done
+    if [[ -f "$USER_PANGO_TEST_ELF" ]]; then
+        mcopy -i "$UEFI_IMG" "$USER_PANGO_TEST_ELF" ::/bin/pango_test.elf
+    fi
 fi
+cat > "$BUILD_DIR/fonts.conf" << 'EOF'
+<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd"><fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fc-cache</cachedir></fontconfig>
+EOF
+mcopy -i "$UEFI_IMG" "$BUILD_DIR/fonts.conf" ::/etc/fonts/fonts.conf
 cat > "$BUILD_DIR/seatd.service" << 'EOF'
 [Unit]
 Description=Roket Seat Management Daemon
@@ -531,8 +545,8 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         echo "[BUILD] Generando ISO híbrida en $ISO_OUT..."
         rm -rf "$ISO_ROOT" "$ISO_OUT"
         mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT" \
-            "$ISO_ROOT/bin" "$ISO_ROOT/lib" "$ISO_ROOT/usr/lib" \
-            "$ISO_ROOT/etc" "$ISO_ROOT/etc/systemd/system" \
+            "$ISO_ROOT/bin" "$ISO_ROOT/lib" "$ISO_ROOT/usr/lib" "$ISO_ROOT/usr/share/fonts" \
+            "$ISO_ROOT/etc" "$ISO_ROOT/etc/fonts" "$ISO_ROOT/etc/systemd/system" \
             "$ISO_ROOT/run" "$ISO_ROOT/run/dbus" \
             "$ISO_ROOT/Library/LaunchDaemons" "$ISO_ROOT/home/roket" \
             "$ISO_ROOT/c/Windows/System32/config" "$ISO_ROOT/c/Program Files" \
@@ -622,7 +636,16 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             if [[ -f "$USER_TEXT_STACK_TEST_ELF" ]]; then
                 cp "$USER_TEXT_STACK_TEST_ELF" "$ISO_ROOT/bin/text_stack_test.elf"
             fi
+            for libname in libfontconfig.so.1 libexpat.so.1 libpango-1.0.so.0 libpangoft2-1.0.so.0 libpangocairo-1.0.so.0; do
+                if [[ -f "$USER_LINUX_DIR/libs/$libname" ]]; then
+                    cp "$USER_LINUX_DIR/libs/$libname" "$ISO_ROOT/usr/lib/$libname"
+                fi
+            done
+            if [[ -f "$USER_PANGO_TEST_ELF" ]]; then
+                cp "$USER_PANGO_TEST_ELF" "$ISO_ROOT/bin/pango_test.elf"
+            fi
         fi
+        cp "$BUILD_DIR/fonts.conf" "$ISO_ROOT/etc/fonts/fonts.conf"
         cp "$BUILD_DIR/roket-motd.service" "$ISO_ROOT/etc/systemd/system/roket-motd.service"
         cp "$BUILD_DIR/roket-wayland.service" "$ISO_ROOT/etc/systemd/system/roket-wayland.service"
         cp "$BUILD_DIR/com.roket.agent.plist" "$ISO_ROOT/Library/LaunchDaemons/com.roket.agent.plist"

@@ -162,6 +162,8 @@ wayland-scanner = '/usr/bin/wayland-scanner'
 
 [built-in options]
 c_args = ['-fno-stack-protector']
+c_link_args = ['-Wl,-rpath-link,$SYSROOT/usr/lib']
+cpp_link_args = ['-Wl,-rpath-link,$SYSROOT/usr/lib']
 pkg_config_path = '$SYSROOT/usr/lib/pkgconfig'
 
 [properties]
@@ -449,18 +451,41 @@ if command -v meson >/dev/null 2>&1; then
         strip --strip-unneeded "$USER_DIR/libs/libharfbuzz.so.0" 2>/dev/null || true
     fi
 
-    # cairo 1.18.4 (with FreeType + PNG enabled)
-    if [[ ! -f "$SYSROOT/usr/lib/libcairo.so.2" || ! -f "$SYSROOT/usr/include/cairo/cairo-ft.h" ]]; then
+    # fontconfig 2.16.0 (gperf 3.3 compatible)
+    if [[ ! -f "$SYSROOT/usr/lib/libfontconfig.so.1" ]]; then
+        fetch_and_extract \
+            "https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.16.0/fontconfig-2.16.0.tar.xz" \
+            "fontconfig-2.16.0.tar.xz" \
+            "fontconfig-2.16.0"
+        echo "[SYSROOT] Configurando y compilando fontconfig 2.16.0..."
+        meson setup "$BUILD_DIR/fontconfig-build" "$SRC_GFX/fontconfig-2.16.0" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Ddoc=disabled -Dtests=disabled -Dtools=disabled -Dnls=disabled -Dcache-build=disabled
+        ninja -C "$BUILD_DIR/fontconfig-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/fontconfig-build" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libfontconfig.so.1" ]]; then
+        cp -L "$SYSROOT/usr/lib/libfontconfig.so.1" "$USER_DIR/libs/libfontconfig.so.1"
+        strip --strip-unneeded "$USER_DIR/libs/libfontconfig.so.1" 2>/dev/null || true
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libexpat.so.1" ]]; then
+        cp -L "$SYSROOT/usr/lib/libexpat.so.1" "$USER_DIR/libs/libexpat.so.1"
+        strip --strip-unneeded "$USER_DIR/libs/libexpat.so.1" 2>/dev/null || true
+    fi
+
+    # cairo 1.18.4 (with Fontconfig + FreeType + PNG enabled)
+    if [[ ! -f "$SYSROOT/usr/lib/libcairo.so.2" || ! -f "$SYSROOT/usr/include/cairo/cairo-ft.h" ]] || ! grep -q "CAIRO_HAS_FC_FONT 1" "$SYSROOT/usr/include/cairo/cairo-features.h" 2>/dev/null; then
         fetch_and_extract \
             "https://www.cairographics.org/releases/cairo-1.18.4.tar.xz" \
             "cairo-1.18.4.tar.xz" \
             "cairo-1.18.4"
-        echo "[SYSROOT] Configurando y compilando cairo 1.18.4 (con FreeType+PNG)..."
+        echo "[SYSROOT] Configurando y compilando cairo 1.18.4 (con Fontconfig+FreeType+PNG)..."
         rm -rf "$BUILD_DIR/cairo-build"
         meson setup "$BUILD_DIR/cairo-build" "$SRC_GFX/cairo-1.18.4" \
             --cross-file "$SYSROOT/meson-cross.ini" \
             --prefix=/usr --libdir=lib --buildtype=release \
-            -Dfontconfig=disabled -Dfreetype=enabled -Dpng=enabled \
+            -Dfontconfig=enabled -Dfreetype=enabled -Dpng=enabled \
             -Dxcb=disabled -Dxlib=disabled -Dglib=enabled \
             -Dtests=disabled -Dspectre=disabled -Dsymbol-lookup=disabled \
             -Dzlib=enabled
@@ -473,6 +498,42 @@ if command -v meson >/dev/null 2>&1; then
             strip --strip-unneeded "$USER_DIR/libs/$so" 2>/dev/null || true
         fi
     done
+
+    # pango 1.56.3
+    if [[ ! -f "$SYSROOT/usr/lib/libpangocairo-1.0.so.0" ]]; then
+        fetch_and_extract \
+            "https://download.gnome.org/sources/pango/1.56/pango-1.56.3.tar.xz" \
+            "pango-1.56.3.tar.xz" \
+            "pango-1.56.3"
+        echo "[SYSROOT] Configurando y compilando pango 1.56.3..."
+        rm -rf "$BUILD_DIR/pango-build"
+        meson setup "$BUILD_DIR/pango-build" "$SRC_GFX/pango-1.56.3" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dintrospection=disabled -Ddocumentation=false \
+            -Dbuild-testsuite=false -Dbuild-examples=false \
+            -Dxft=disabled -Dlibthai=disabled -Dsysprof=disabled \
+            -Dfontconfig=enabled -Dfreetype=enabled -Dcairo=enabled
+        ninja -C "$BUILD_DIR/pango-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/pango-build" install
+    fi
+    for so in libpango-1.0.so.0 libpangoft2-1.0.so.0 libpangocairo-1.0.so.0; do
+        if [[ -f "$SYSROOT/usr/lib/$so" ]]; then
+            cp -L "$SYSROOT/usr/lib/$so" "$USER_DIR/libs/$so"
+            strip --strip-unneeded "$USER_DIR/libs/$so" 2>/dev/null || true
+        fi
+    done
+
+    if [[ -f "$SYSROOT/usr/lib/libpangocairo-1.0.so.0" && -f "$SYSROOT/usr/lib/libfontconfig.so.1" ]]; then
+        echo "[SYSROOT] Compilando pango_test.elf..."
+        PANGO_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig" pkg-config --cflags pangocairo fontconfig cairo)
+        PANGO_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig" pkg-config --libs pangocairo fontconfig cairo)
+        "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $PANGO_CFLAGS \
+            "$ROOT_DIR/userland/tests/linux/pango_test.c" \
+            -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+            $PANGO_LIBS -lc \
+            -o "$USER_DIR/pango_test.elf"
+    fi
 
     if [[ -f "$SYSROOT/usr/lib/libharfbuzz.so.0" && -f "$SYSROOT/usr/lib/libfreetype.so.6" && -f "$SYSROOT/usr/include/cairo/cairo-ft.h" ]]; then
         echo "[SYSROOT] Compilando text_stack_test.elf..."
