@@ -358,8 +358,13 @@ fn open_devfs(rel: &str) -> Result<Arc<dyn KernelObject>, KernelError> {
         other => {
             if let Some(id_str) = other.strip_prefix("input/event") {
                 let id: usize = id_str.parse().map_err(|_| KernelError::NotFound)?;
-                if id >= 1 && id - 1 < crate::drivers::virtio_input::device_count() {
+                let virtio_count = crate::drivers::virtio_input::device_count();
+                if id >= 1 && id - 1 < virtio_count {
                     return Ok(Arc::new(crate::drivers::virtio_input::VirtioInputNode::new(id - 1)));
+                }
+                let xhci_idx = id.saturating_sub(1 + virtio_count);
+                if id >= 1 + virtio_count && xhci_idx < crate::drivers::xhci::hid_device_count() {
+                    return Ok(Arc::new(crate::drivers::xhci::XhciInputNode::new(xhci_idx)));
                 }
                 return Err(KernelError::NotFound);
             }
@@ -739,8 +744,12 @@ pub fn open_dir(path: &str) -> Result<Arc<DirObject>, KernelError> {
             "dri" => vec![(String::from("card0"), false)],
             "input" => {
                 let mut v = vec![(String::from("event0"), false)];
-                for i in 0..crate::drivers::virtio_input::device_count() {
+                let virtio_count = crate::drivers::virtio_input::device_count();
+                for i in 0..virtio_count {
                     v.push((format!("event{}", i + 1), false));
+                }
+                for i in 0..crate::drivers::xhci::hid_device_count() {
+                    v.push((format!("event{}", virtio_count + i + 1), false));
                 }
                 v
             }

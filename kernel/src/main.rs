@@ -623,6 +623,31 @@ pub extern "C" fn _start() -> ! {
     let input_devs = drivers::virtio_input::init();
     serial_println!("[BOOT] VirtIO-input initialized: devices={}", input_devs);
 
+    match drivers::xhci::init() {
+        Ok(xhci) => {
+            serial_println!(
+                "[BOOT] xHCI USB initialized: pci_dev={} ports={} devices={} hid={} (kbd={}, mouse={})",
+                xhci.pci_device,
+                xhci.ports,
+                xhci.devices,
+                xhci.hid_devices,
+                xhci.keyboards,
+                xhci.mice
+            );
+            serial_println!(
+                "[TEST:xhci-usb] PASS (devices={}, hid={})",
+                xhci.devices,
+                xhci.hid_devices
+            );
+        }
+        Err(error::KernelError::NotFound) => {
+            serial_println!("[BOOT] xHCI USB: controller not present");
+        }
+        Err(err) => {
+            serial_println!("[BOOT] xHCI USB init skipped: {:?}", err);
+        }
+    }
+
     match drivers::virtio_net::init() {
         Ok(nic) => {
             serial_println!(
