@@ -132,6 +132,7 @@ pub enum SocketKind {
     Udp,
     Icmp,
     Tcp,
+    UnixStream,
 }
 
 /// Neutral host operations provided by `kernel/` to the personality dispatcher.
@@ -196,6 +197,30 @@ pub trait SyscallHost {
         _cloexec: bool,
         _nonblock: bool,
     ) -> Result<(u32, [u8; 4], u16), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn unix_bind(&self, _handle: u32, _path: &str) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn unix_connect(&self, _handle: u32, _path: &str) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn unix_socketpair(&self, _cloexec: bool, _nonblock: bool) -> Result<(u32, u32), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn unix_sendmsg(&self, _handle: u32, _data: &[u8], _fds: &[u32]) -> Result<usize, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn unix_recvmsg(
+        &self,
+        _handle: u32,
+        _buf: &mut [u8],
+        _fds_out: &mut [u32],
+        _nonblock: bool,
+    ) -> Result<(usize, usize), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn memfd_create(&self, _name: &str, _cloexec: bool) -> Result<u32, HostError> {
         Err(HostError::NotSupported)
     }
     fn copy_from_user(&self, dst: &mut [u8], user_src: u64) -> Result<(), HostError>;

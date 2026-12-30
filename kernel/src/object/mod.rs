@@ -7,6 +7,8 @@ use crate::drivers::serial;
 use crate::error::KernelError;
 use crate::sync::spinlock::SpinLock;
 
+pub mod local_ipc;
+pub mod memfd;
 pub mod pty;
 
 /// Neutral handle index inside a process's `ObjectTable`.
@@ -223,6 +225,10 @@ pub trait KernelObject: Send + Sync {
     }
 
     fn as_io_mux(&self) -> Option<&IoMuxObject> {
+        None
+    }
+
+    fn as_local_endpoint(&self) -> Option<&local_ipc::LocalEndpointObject> {
         None
     }
 

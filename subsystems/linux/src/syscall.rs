@@ -106,6 +106,13 @@ const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_EVENTFD: u64 = 284;
 const SYS_ACCEPT4: u64 = 288;
+const SYS_SENDMSG: u64 = 46;
+const SYS_RECVMSG: u64 = 47;
+const SYS_SOCKETPAIR: u64 = 53;
+const SYS_MEMFD_CREATE: u64 = 319;
+const AF_UNIX: u64 = 1;
+const SOL_SOCKET: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
 const SYS_EVENTFD2: u64 = 290;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_DUP3: u64 = 292;
@@ -1604,6 +1611,15 @@ fn read_sockaddr_in(ops: &dyn SyscallHost, addr_ptr: u64, addr_len: u64) -> Resu
 }
 
 fn sys_socket(ops: &dyn SyscallHost, domain: u64, ty: u64, proto: u64) -> i64 {
+    if domain == AF_UNIX {
+        if (ty & SOCK_TYPE_MASK) != SOCK_STREAM {
+            return -EINVAL;
+        }
+        return match ops.socket_create(SocketKind::UnixStream) {
+            Ok(fd) => i64::from(fd),
+            Err(err) => to_neg_errno(err),
+        };
+    }
     if domain != AF_INET {
         return -EINVAL;
     }
@@ -1619,10 +1635,47 @@ fn sys_socket(ops: &dyn SyscallHost, domain: u64, ty: u64, proto: u64) -> i64 {
     }
 }
 
+fn read_sockaddr_un_path(ops: &dyn SyscallHost, addr_ptr: u64, addr_len: u64) -> Result<[u8; 108], i64> {
+    if addr_ptr == 0 || addr_len < 3 {
+        return Err(-EINVAL);
+    }
+    let mut raw = [0u8; 110];
+    let to_read = (addr_len as usize).min(110);
+    ops.copy_from_user(&mut raw[..to_read], addr_ptr)
+        .map_err(to_neg_errno)?;
+    let mut path = [0u8; 108];
+    let plen = to_read.saturating_sub(2);
+    path[..plen].copy_from_slice(&raw[2..2 + plen]);
+    Ok(path)
+}
+
+fn peek_sa_family(ops: &dyn SyscallHost, addr_ptr: u64, addr_len: u64) -> Result<u16, i64> {
+    if addr_ptr == 0 || addr_len < 2 {
+        return Err(-EINVAL);
+    }
+    let mut fam = [0u8; 2];
+    ops.copy_from_user(&mut fam, addr_ptr).map_err(to_neg_errno)?;
+    Ok(u16::from_le_bytes(fam))
+}
+
 fn sys_connect(ops: &dyn SyscallHost, fd_raw: u64, addr_ptr: u64, addr_len: u64) -> i64 {
     let Some(fd) = parse_fd(fd_raw) else {
         return -EBADF;
     };
+    if peek_sa_family(ops, addr_ptr, addr_len) == Ok(AF_UNIX as u16) {
+        let path_bytes = match read_sockaddr_un_path(ops, addr_ptr, addr_len) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let end = path_bytes.iter().position(|&b| b == 0).unwrap_or(path_bytes.len());
+        let Ok(path) = core::str::from_utf8(&path_bytes[..end]) else {
+            return -EINVAL;
+        };
+        return match ops.unix_connect(fd, path) {
+            Ok(()) => 0,
+            Err(err) => to_neg_errno(err),
+        };
+    }
     let (ip, port) = match read_sockaddr_in(ops, addr_ptr, addr_len) {
         Ok(v) => v,
         Err(e) => return e,
@@ -1637,12 +1690,262 @@ fn sys_bind(ops: &dyn SyscallHost, fd_raw: u64, addr_ptr: u64, addr_len: u64) ->
     let Some(fd) = parse_fd(fd_raw) else {
         return -EBADF;
     };
+    if peek_sa_family(ops, addr_ptr, addr_len) == Ok(AF_UNIX as u16) {
+        let path_bytes = match read_sockaddr_un_path(ops, addr_ptr, addr_len) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let end = path_bytes.iter().position(|&b| b == 0).unwrap_or(path_bytes.len());
+        let Ok(path) = core::str::from_utf8(&path_bytes[..end]) else {
+            return -EINVAL;
+        };
+        return match ops.unix_bind(fd, path) {
+            Ok(()) => 0,
+            Err(err) => to_neg_errno(err),
+        };
+    }
     let (_ip, port) = match read_sockaddr_in(ops, addr_ptr, addr_len) {
         Ok(v) => v,
         Err(e) => return e,
     };
     match ops.socket_bind(fd, port) {
         Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MsgHdr64 {
+    msg_name: u64,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: u64,
+    msg_iovlen: u64,
+    msg_control: u64,
+    msg_controllen: u64,
+    msg_flags: i32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CMsgHdr64 {
+    cmsg_len: u64,
+    cmsg_level: i32,
+    cmsg_type: i32,
+}
+
+const _: () = assert!(size_of::<MsgHdr64>() == 56);
+const _: () = assert!(offset_of!(MsgHdr64, msg_iov) == 16);
+const _: () = assert!(offset_of!(MsgHdr64, msg_iovlen) == 24);
+const _: () = assert!(offset_of!(MsgHdr64, msg_control) == 32);
+const _: () = assert!(offset_of!(MsgHdr64, msg_controllen) == 40);
+const _: () = assert!(size_of::<CMsgHdr64>() == 16);
+const _: () = assert!(offset_of!(CMsgHdr64, cmsg_level) == 8);
+const _: () = assert!(offset_of!(CMsgHdr64, cmsg_type) == 12);
+
+fn sys_socketpair(ops: &dyn SyscallHost, domain: u64, ty: u64, _proto: u64, sv_ptr: u64) -> i64 {
+    if domain != AF_UNIX || (ty & SOCK_TYPE_MASK) != SOCK_STREAM {
+        return -EINVAL;
+    }
+    if sv_ptr == 0 {
+        return -EFAULT;
+    }
+    let cloexec = (ty & SOCK_CLOEXEC) != 0;
+    let nonblock = (ty & SOCK_NONBLOCK) != 0;
+    let (fd0, fd1) = match ops.unix_socketpair(cloexec, nonblock) {
+        Ok(pair) => pair,
+        Err(err) => return to_neg_errno(err),
+    };
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&(fd0 as i32).to_le_bytes());
+    out[4..8].copy_from_slice(&(fd1 as i32).to_le_bytes());
+    if let Err(err) = ops.copy_to_user(sv_ptr, &out) {
+        let _ = ops.close_handle(fd0);
+        let _ = ops.close_handle(fd1);
+        return to_neg_errno(err);
+    }
+    0
+}
+
+fn sys_sendmsg(ops: &dyn SyscallHost, fd_raw: u64, msg_ptr: u64, _flags: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    if msg_ptr == 0 {
+        return -EFAULT;
+    }
+    let mut raw_hdr = [0u8; size_of::<MsgHdr64>()];
+    if let Err(err) = ops.copy_from_user(&mut raw_hdr, msg_ptr) {
+        return to_neg_errno(err);
+    }
+    // SAFETY: `raw_hdr` is 56 bytes (`MsgHdr64`).
+    let mh = unsafe { core::ptr::read_unaligned(raw_hdr.as_ptr() as *const MsgHdr64) };
+
+    let mut data = [0u8; 1024];
+    let mut data_len = 0usize;
+    let iov_count = (mh.msg_iovlen as usize).min(16);
+    for i in 0..iov_count {
+        let mut iov = [0u8; 16];
+        if ops
+            .copy_from_user(&mut iov, mh.msg_iov.wrapping_add((i * 16) as u64))
+            .is_err()
+        {
+            return -EFAULT;
+        }
+        let base = u64::from_le_bytes([iov[0], iov[1], iov[2], iov[3], iov[4], iov[5], iov[6], iov[7]]);
+        let len = u64::from_le_bytes([iov[8], iov[9], iov[10], iov[11], iov[12], iov[13], iov[14], iov[15]]) as usize;
+        let step = len.min(data.len().saturating_sub(data_len));
+        if step > 0 {
+            if ops.copy_from_user(&mut data[data_len..data_len + step], base).is_err() {
+                return -EFAULT;
+            }
+            data_len += step;
+        }
+    }
+
+    let mut fds = [0u32; 8];
+    let mut nfds = 0usize;
+    if mh.msg_control != 0 && mh.msg_controllen >= size_of::<CMsgHdr64>() as u64 {
+        let mut cbuf = [0u8; 128];
+        let clen = (mh.msg_controllen as usize).min(cbuf.len());
+        if ops.copy_from_user(&mut cbuf[..clen], mh.msg_control).is_err() {
+            return -EFAULT;
+        }
+        let mut off = 0usize;
+        while off + size_of::<CMsgHdr64>() <= clen {
+            // SAFETY: Bounds checked above.
+            let ch = unsafe {
+                core::ptr::read_unaligned(cbuf.as_ptr().add(off) as *const CMsgHdr64)
+            };
+            let item_len = ch.cmsg_len as usize;
+            if item_len < size_of::<CMsgHdr64>() || off + item_len > clen {
+                break;
+            }
+            if ch.cmsg_level == SOL_SOCKET && ch.cmsg_type == SCM_RIGHTS {
+                let fd_bytes = item_len - size_of::<CMsgHdr64>();
+                let cnt = (fd_bytes / 4).min(fds.len().saturating_sub(nfds));
+                for k in 0..cnt {
+                    let pos = off + size_of::<CMsgHdr64>() + k * 4;
+                    let fd_i32 = i32::from_le_bytes([
+                        cbuf[pos],
+                        cbuf[pos + 1],
+                        cbuf[pos + 2],
+                        cbuf[pos + 3],
+                    ]);
+                    if fd_i32 >= 0 {
+                        fds[nfds] = fd_i32 as u32;
+                        nfds += 1;
+                    }
+                }
+            }
+            off += (item_len + 7) & !7;
+        }
+    }
+
+    match ops.unix_sendmsg(fd, &data[..data_len], &fds[..nfds]) {
+        Ok(n) => n as i64,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_recvmsg(ops: &dyn SyscallHost, fd_raw: u64, msg_ptr: u64, flags: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    if msg_ptr == 0 {
+        return -EFAULT;
+    }
+    let mut raw_hdr = [0u8; size_of::<MsgHdr64>()];
+    if let Err(err) = ops.copy_from_user(&mut raw_hdr, msg_ptr) {
+        return to_neg_errno(err);
+    }
+    // SAFETY: `raw_hdr` is 56 bytes (`MsgHdr64`).
+    let mh = unsafe { core::ptr::read_unaligned(raw_hdr.as_ptr() as *const MsgHdr64) };
+    let nonblock = (flags & 0x40 /* MSG_DONTWAIT */) != 0;
+
+    let mut data = [0u8; 1024];
+    let mut fds = [0u32; 8];
+    let max_fds = if mh.msg_control != 0 && mh.msg_controllen >= 20 {
+        (((mh.msg_controllen as usize) - size_of::<CMsgHdr64>()) / 4).min(fds.len())
+    } else {
+        0
+    };
+
+    let (got_bytes, got_fds) = match ops.unix_recvmsg(fd, &mut data, &mut fds[..max_fds], nonblock) {
+        Ok(v) => v,
+        Err(err) => return to_neg_errno(err),
+    };
+
+    let mut copied = 0usize;
+    let iov_count = (mh.msg_iovlen as usize).min(16);
+    for i in 0..iov_count {
+        if copied >= got_bytes {
+            break;
+        }
+        let mut iov = [0u8; 16];
+        if ops
+            .copy_from_user(&mut iov, mh.msg_iov.wrapping_add((i * 16) as u64))
+            .is_err()
+        {
+            return -EFAULT;
+        }
+        let base = u64::from_le_bytes([iov[0], iov[1], iov[2], iov[3], iov[4], iov[5], iov[6], iov[7]]);
+        let len = u64::from_le_bytes([iov[8], iov[9], iov[10], iov[11], iov[12], iov[13], iov[14], iov[15]]) as usize;
+        let step = len.min(got_bytes - copied);
+        if step > 0 {
+            if ops.copy_to_user(base, &data[copied..copied + step]).is_err() {
+                return -EFAULT;
+            }
+            copied += step;
+        }
+    }
+
+    let mut out_ctrl_len = 0u64;
+    if mh.msg_control != 0 && got_fds > 0 {
+        let cmsg_len = size_of::<CMsgHdr64>() + got_fds * 4;
+        let ch = CMsgHdr64 {
+            cmsg_len: cmsg_len as u64,
+            cmsg_level: SOL_SOCKET,
+            cmsg_type: SCM_RIGHTS,
+        };
+        let mut cbuf = [0u8; 64];
+        // SAFETY: `cbuf` is large enough for header + up to 8 FDs (48 bytes).
+        unsafe {
+            core::ptr::write_unaligned(cbuf.as_mut_ptr() as *mut CMsgHdr64, ch);
+        }
+        for k in 0..got_fds {
+            let pos = size_of::<CMsgHdr64>() + k * 4;
+            cbuf[pos..pos + 4].copy_from_slice(&(fds[k] as i32).to_le_bytes());
+        }
+        let aligned = (cmsg_len + 7) & !7;
+        if ops
+            .copy_to_user(mh.msg_control, &cbuf[..aligned.min(mh.msg_controllen as usize)])
+            .is_err()
+        {
+            return -EFAULT;
+        }
+        out_ctrl_len = aligned as u64;
+    }
+    let _ = ops.copy_to_user(msg_ptr.wrapping_add(40), &out_ctrl_len.to_le_bytes());
+    copied as i64
+}
+
+fn sys_memfd_create(ops: &dyn SyscallHost, name_ptr: u64, flags: u64) -> i64 {
+    let mut name_buf = [0u8; 64];
+    let nlen = if name_ptr != 0 {
+        match copy_user_cstr(ops, name_ptr, &mut name_buf) {
+            Ok(n) => n,
+            Err(e) => return e,
+        }
+    } else {
+        0
+    };
+    let name = core::str::from_utf8(&name_buf[..nlen]).unwrap_or("memfd");
+    let cloexec = (flags & 1 /* MFD_CLOEXEC */) != 0;
+    match ops.memfd_create(name, cloexec) {
+        Ok(fd) => i64::from(fd),
         Err(err) => to_neg_errno(err),
     }
 }
@@ -3464,6 +3767,10 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_SET_ROBUST_LIST => sys_set_robust_list(args[1]),
         SYS_EVENTFD => sys_eventfd2(ops, args[0], 0),
         SYS_ACCEPT4 => sys_accept4(ops, args[0], args[1], args[2], args[3]),
+        SYS_SENDMSG => sys_sendmsg(ops, args[0], args[1], args[2]),
+        SYS_RECVMSG => sys_recvmsg(ops, args[0], args[1], args[2]),
+        SYS_SOCKETPAIR => sys_socketpair(ops, args[0], args[1], args[2], args[3]),
+        SYS_MEMFD_CREATE => sys_memfd_create(ops, args[0], args[1]),
         SYS_EVENTFD2 => sys_eventfd2(ops, args[0], args[1]),
         SYS_EPOLL_CREATE1 => sys_epoll_create1(ops, args[0]),
         SYS_DUP3 => sys_dup3(ops, args[0], args[1], args[2]),

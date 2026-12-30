@@ -1439,13 +1439,18 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         &self,
         kind: roket_linux::SocketKind,
     ) -> Result<u32, roket_linux::HostError> {
-        let nk = match kind {
-            roket_linux::SocketKind::Udp => net::SocketKind::Udp,
-            roket_linux::SocketKind::Icmp => net::SocketKind::Icmp,
-            roket_linux::SocketKind::Tcp => net::SocketKind::Tcp,
+        let obj: Arc<dyn object::KernelObject> = match kind {
+            roket_linux::SocketKind::Udp => {
+                Arc::new(net::SocketObject::open(net::SocketKind::Udp).map_err(map_kernel_err)?)
+            }
+            roket_linux::SocketKind::Icmp => {
+                Arc::new(net::SocketObject::open(net::SocketKind::Icmp).map_err(map_kernel_err)?)
+            }
+            roket_linux::SocketKind::Tcp => {
+                Arc::new(net::SocketObject::open(net::SocketKind::Tcp).map_err(map_kernel_err)?)
+            }
+            roket_linux::SocketKind::UnixStream => object::local_ipc::LocalEndpointObject::new_unbound(),
         };
-        let obj: Arc<dyn object::KernelObject> =
-            Arc::new(net::SocketObject::open(nk).map_err(map_kernel_err)?);
         let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
         let handle = proc
             .objects
@@ -1519,6 +1524,15 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
     }
 
     fn socket_listen(&self, handle: u32, backlog: usize) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let raw_obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        if let Some(ep) = raw_obj.as_local_endpoint() {
+            return ep.listen(backlog).map_err(map_kernel_err);
+        }
         let obj = socket_object(handle)?;
         obj.listen_stream(backlog).map_err(map_kernel_err)
     }
@@ -1530,6 +1544,35 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         nonblock: bool,
     ) -> Result<(u32, [u8; 4], u16), roket_linux::HostError> {
         let listener_nonblock = self.get_handle_flags(handle)?.nonblock;
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let raw_obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        if let Some(ep) = raw_obj.as_local_endpoint() {
+            let child_ep = ep.accept(listener_nonblock).map_err(map_kernel_err)?;
+            let status_bits = if nonblock {
+                object::HandleStatus::NONBLOCK
+            } else {
+                0
+            };
+            let new_fd = proc
+                .objects
+                .lock_irqsave()
+                .insert_from_with_flags(
+                    3,
+                    child_ep,
+                    object::Rights::READ
+                        | object::Rights::WRITE
+                        | object::Rights::DUP
+                        | object::Rights::CLOSE,
+                    cloexec,
+                    status_bits,
+                )
+                .map_err(map_kernel_err)?;
+            return Ok((new_fd.0, [0, 0, 0, 0], 0));
+        }
         let obj = socket_object(handle)?;
         let (child_obj, rip, rport) = obj
             .accept_stream(listener_nonblock)
@@ -1555,6 +1598,140 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
             )
             .map_err(map_kernel_err)?;
         Ok((new_fd.0, rip, rport))
+    }
+
+    fn unix_bind(&self, handle: u32, path: &str) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let raw_obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        let ep = raw_obj
+            .as_local_endpoint()
+            .ok_or(roket_linux::HostError::InvalidArgument)?;
+        ep.bind_path(path).map_err(map_kernel_err)
+    }
+
+    fn unix_connect(&self, handle: u32, path: &str) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let raw_obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::WRITE)
+            .map_err(map_kernel_err)?;
+        let ep = raw_obj
+            .as_local_endpoint()
+            .ok_or(roket_linux::HostError::InvalidArgument)?;
+        ep.connect_path(path).map_err(map_kernel_err)
+    }
+
+    fn unix_socketpair(
+        &self,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<(u32, u32), roket_linux::HostError> {
+        let (ep_a, ep_b) = object::local_ipc::LocalEndpointObject::new_pair();
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let status_bits = if nonblock {
+            object::HandleStatus::NONBLOCK
+        } else {
+            0
+        };
+        let rights = object::Rights::READ
+            | object::Rights::WRITE
+            | object::Rights::DUP
+            | object::Rights::CLOSE;
+        let mut table = proc.objects.lock_irqsave();
+        let h0 = table
+            .insert_from_with_flags(3, ep_a, rights, cloexec, status_bits)
+            .map_err(map_kernel_err)?;
+        let h1 = table
+            .insert_from_with_flags(3, ep_b, rights, cloexec, status_bits)
+            .map_err(map_kernel_err)?;
+        Ok((h0.0, h1.0))
+    }
+
+    fn unix_sendmsg(
+        &self,
+        handle: u32,
+        data: &[u8],
+        fds: &[u32],
+    ) -> Result<usize, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let (ep_obj, pass_objs) = {
+            let table = proc.objects.lock_irqsave();
+            let ep_obj = table
+                .get(object::HandleId(handle), object::Rights::WRITE)
+                .map_err(map_kernel_err)?;
+            let mut pass = Vec::with_capacity(fds.len());
+            for &fd in fds {
+                let obj = table
+                    .get(object::HandleId(fd), object::Rights::READ)
+                    .or_else(|_| table.get(object::HandleId(fd), object::Rights::WRITE))
+                    .map_err(map_kernel_err)?;
+                pass.push(obj);
+            }
+            (ep_obj, pass)
+        };
+        let ep = ep_obj
+            .as_local_endpoint()
+            .ok_or(roket_linux::HostError::InvalidArgument)?;
+        ep.send_with_handles(data, &pass_objs)
+            .map_err(map_kernel_err)
+    }
+
+    fn unix_recvmsg(
+        &self,
+        handle: u32,
+        buf: &mut [u8],
+        fds_out: &mut [u32],
+        nonblock: bool,
+    ) -> Result<(usize, usize), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let ep_obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        let ep = ep_obj
+            .as_local_endpoint()
+            .ok_or(roket_linux::HostError::InvalidArgument)?;
+        let (n, handles) = ep
+            .recv_with_handles(buf, fds_out.len(), nonblock)
+            .map_err(map_kernel_err)?;
+        let rights = object::Rights::READ
+            | object::Rights::WRITE
+            | object::Rights::DUP
+            | object::Rights::CLOSE;
+        let mut table = proc.objects.lock_irqsave();
+        let mut installed = 0usize;
+        for h in handles {
+            if installed >= fds_out.len() {
+                break;
+            }
+            let fd = table
+                .insert_from(3, h, rights)
+                .map_err(map_kernel_err)?;
+            fds_out[installed] = fd.0;
+            installed += 1;
+        }
+        Ok((n, installed))
+    }
+
+    fn memfd_create(&self, _name: &str, cloexec: bool) -> Result<u32, roket_linux::HostError> {
+        let obj: Arc<dyn object::KernelObject> = Arc::new(object::memfd::MemFdObject::new());
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let rights = object::Rights::READ
+            | object::Rights::WRITE
+            | object::Rights::DUP
+            | object::Rights::CLOSE;
+        let h = proc
+            .objects
+            .lock_irqsave()
+            .insert_from_with_flags(3, obj, rights, cloexec, 0)
+            .map_err(map_kernel_err)?;
+        Ok(h.0)
     }
 
     fn remove_path(&self, path: &str) -> Result<(), roket_linux::HostError> {

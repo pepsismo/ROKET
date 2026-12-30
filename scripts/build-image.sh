@@ -59,6 +59,7 @@ USER_CURL_ELF="$USER_LINUX_DIR/curl.elf"
 USER_ROKET_BOX_ELF="$USER_LINUX_DIR/roket-box.elf"
 USER_POSIX_SH_ELF="$USER_LINUX_DIR/sh"
 USER_PTY_TEST_ELF="$USER_LINUX_DIR/pty_test.elf"
+USER_IPC_TEST_ELF="$USER_LINUX_DIR/ipc_test.elf"
 USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
 EDIT_SRC="${EDIT_SRC:-$HOME/Projects/refs/edit/target/x86_64-unknown-linux-musl/release/edit}"
 USER_WIN_EXE="$USER_LINUX_DIR/hello_win.exe"
@@ -124,6 +125,9 @@ rustc --edition 2024 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/linux/pty_test.c" -o "$USER_PTY_TEST_ELF"
+gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
+    -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+    "$ROOT_DIR/userland/tests/linux/ipc_test.c" -o "$USER_IPC_TEST_ELF"
 
 MINGW_CC="$(command -v x86_64-w64-mingw32-gcc || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-gcc)"
 MINGW_DLLTOOL="$(command -v x86_64-w64-mingw32-dlltool || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-dlltool)"
@@ -283,6 +287,7 @@ mcopy -i "$UEFI_IMG" "$USER_CURL_ELF" ::/bin/curl.elf
 mcopy -i "$UEFI_IMG" "$USER_ROKET_BOX_ELF" ::/bin/roket-box.elf
 mcopy -i "$UEFI_IMG" "$USER_POSIX_SH_ELF" ::/bin/sh
 mcopy -i "$UEFI_IMG" "$USER_PTY_TEST_ELF" ::/bin/pty_test.elf
+mcopy -i "$UEFI_IMG" "$USER_IPC_TEST_ELF" ::/bin/ipc_test.elf
 cat > "$BUILD_DIR/demo.sh" << 'EOF'
 #!/bin/sh
 # Roket hybrid POSIX script demo
@@ -376,6 +381,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_ROKET_BOX_ELF" "$ISO_ROOT/bin/roket-box.elf"
         cp "$USER_POSIX_SH_ELF" "$ISO_ROOT/bin/sh"
         cp "$USER_PTY_TEST_ELF" "$ISO_ROOT/bin/pty_test.elf"
+        cp "$USER_IPC_TEST_ELF" "$ISO_ROOT/bin/ipc_test.elf"
         cp "$BUILD_DIR/demo.sh" "$ISO_ROOT/home/roket/demo.sh"
         if [[ -f "$USER_EDIT_ELF" ]]; then
             cp "$USER_EDIT_ELF" "$ISO_ROOT/bin/edit.elf"
