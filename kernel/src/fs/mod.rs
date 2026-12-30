@@ -352,7 +352,7 @@ fn open_devfs(rel: &str) -> Result<Arc<dyn KernelObject>, KernelError> {
             if crate::drivers::drm::dimensions().is_none() {
                 return Err(KernelError::NotFound);
             }
-            Ok(Arc::new(crate::drivers::drm::DrmCardObject))
+            Ok(Arc::new(crate::drivers::drm::DrmCardObject::new()))
         }
         "input/event0" => Ok(Arc::new(InputEventDeviceObject)),
         other => {

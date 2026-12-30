@@ -2484,6 +2484,40 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         obj.is_drm_card()
     }
 
+    fn drm_set_master(&self, handle: u32) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::NotFound)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        let card = obj.as_drm_card().ok_or(roket_linux::HostError::NotSupported)?;
+        card.set_master().map_err(map_kernel_err)
+    }
+
+    fn drm_drop_master(&self, handle: u32) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::NotFound)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        let card = obj.as_drm_card().ok_or(roket_linux::HostError::NotSupported)?;
+        card.drop_master().map_err(map_kernel_err)
+    }
+
+    fn drm_queue_event(&self, handle: u32, event: &[u8; 32]) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::NotFound)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        let card = obj.as_drm_card().ok_or(roket_linux::HostError::NotSupported)?;
+        card.enqueue_event(*event);
+        Ok(())
+    }
+
     fn drm_create_dumb(
         &self,
         width: u32,
@@ -2507,8 +2541,42 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         width: u32,
         height: u32,
         pitch: u32,
+        bpp: u32,
+        depth: u32,
+        pixel_format: u32,
     ) -> Result<u32, roket_linux::HostError> {
-        drivers::drm::add_fb(handle, width, height, pitch).map_err(map_kernel_err)
+        drivers::drm::add_fb(handle, width, height, pitch, bpp, depth, pixel_format)
+            .map_err(map_kernel_err)
+    }
+
+    fn drm_list_fbs(&self, out: &mut [u32]) -> usize {
+        drivers::drm::list_fbs(out)
+    }
+
+    fn drm_get_fb(&self, fb_id: u32) -> Result<roket_linux::DrmFbInfo, roket_linux::HostError> {
+        let fb = drivers::drm::get_fb(fb_id).map_err(map_kernel_err)?;
+        Ok(roket_linux::DrmFbInfo {
+            fb_id: fb.fb_id,
+            handle: fb.handle,
+            width: fb.width,
+            height: fb.height,
+            pitch: fb.pitch,
+            bpp: fb.bpp,
+            depth: fb.depth,
+            pixel_format: fb.pixel_format,
+        })
+    }
+
+    fn drm_rm_fb(&self, fb_id: u32) -> Result<(), roket_linux::HostError> {
+        drivers::drm::rm_fb(fb_id).map_err(map_kernel_err)
+    }
+
+    fn drm_dirty_fb(
+        &self,
+        fb_id: u32,
+        clips: &[(u16, u16, u16, u16)],
+    ) -> Result<(), roket_linux::HostError> {
+        drivers::drm::dirty_fb(fb_id, clips).map_err(map_kernel_err)
     }
 
     fn drm_present_fb(&self, fb_id: u32) -> Result<(), roket_linux::HostError> {
@@ -2517,6 +2585,37 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
 
     fn drm_active_fb(&self) -> u32 {
         drivers::drm::active_fb_id()
+    }
+
+    fn drm_vblank_status(&self, advance: bool) -> (u32, u32, u32) {
+        drivers::drm::vblank_status(advance)
+    }
+
+    fn drm_crtc_state(&self) -> (u32, bool, u32) {
+        drivers::drm::crtc_state()
+    }
+
+    fn drm_set_crtc_state(&self, active: Option<bool>, mode_blob_id: Option<u32>) {
+        drivers::drm::set_crtc_state(active, mode_blob_id);
+    }
+
+    fn drm_create_blob(&self, data: &[u8]) -> Result<u32, roket_linux::HostError> {
+        drivers::drm::create_blob(data).map_err(map_kernel_err)
+    }
+
+    fn drm_get_blob(
+        &self,
+        blob_id: u32,
+        out: &mut [u8],
+    ) -> Result<usize, roket_linux::HostError> {
+        let data = drivers::drm::get_blob(blob_id).map_err(map_kernel_err)?;
+        let n = out.len().min(data.len());
+        out[..n].copy_from_slice(&data[..n]);
+        Ok(data.len())
+    }
+
+    fn drm_destroy_blob(&self, blob_id: u32) -> Result<(), roket_linux::HostError> {
+        drivers::drm::destroy_blob(blob_id).map_err(map_kernel_err)
     }
 
     fn input_device_info(&self, handle: u32, name_out: &mut [u8]) -> Option<(usize, bool)> {

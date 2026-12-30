@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,6 +22,67 @@
 #define MAX_INPUT_FDS 4
 #define MAX_SURFACES  64
 #define MAX_CLIENTS   32
+
+/* Minimal self-contained Linux DRM/KMS ABI for double-buffered /dev/dri/card0 */
+#define RK_DRM_IOCTL_GET_CAP           0xc010640cUL
+#define RK_DRM_IOCTL_SET_MASTER        0x0000641eUL
+#define RK_DRM_IOCTL_DROP_MASTER       0x0000641fUL
+#define RK_DRM_IOCTL_MODE_GETRESOURCES 0xc04064a0UL
+#define RK_DRM_IOCTL_MODE_SETCRTC      0xc06864a2UL
+#define RK_DRM_IOCTL_MODE_GETCONNECTOR 0xc05064a7UL
+#define RK_DRM_IOCTL_MODE_RMFB         0xc00464afUL
+#define RK_DRM_IOCTL_MODE_PAGE_FLIP    0xc01864b0UL
+#define RK_DRM_IOCTL_MODE_CREATE_DUMB  0xc02064b2UL
+#define RK_DRM_IOCTL_MODE_MAP_DUMB     0xc01064b3UL
+#define RK_DRM_IOCTL_MODE_DESTROY_DUMB 0xc00464b4UL
+#define RK_DRM_IOCTL_MODE_ADDFB2       0xc06864b8UL
+#define RK_DRM_CAP_DUMB_BUFFER         1ULL
+#define RK_DRM_FORMAT_XRGB8888         0x34325258U
+#define RK_DRM_MODE_PAGE_FLIP_EVENT    1U
+
+struct rk_drm_get_cap { uint64_t capability, value; };
+struct rk_drm_card_res {
+    uint64_t fb_id_ptr, crtc_id_ptr, connector_id_ptr, encoder_id_ptr;
+    uint32_t count_fbs, count_crtcs, count_connectors, count_encoders;
+    uint32_t min_width, max_width, min_height, max_height;
+};
+struct rk_drm_get_connector {
+    uint64_t encoders_ptr, modes_ptr, props_ptr, prop_values_ptr;
+    uint32_t count_modes, count_props, count_encoders, encoder_id;
+    uint32_t connector_id, connector_type, connector_type_id, connection;
+    uint32_t mm_width, mm_height, subpixel, pad;
+};
+struct rk_drm_mode_modeinfo {
+    uint32_t clock;
+    uint16_t hdisplay, hsync_start, hsync_end, htotal, hskew;
+    uint16_t vdisplay, vsync_start, vsync_end, vtotal, vscan;
+    uint32_t vrefresh, flags, type;
+    char name[32];
+};
+struct rk_drm_create_dumb {
+    uint32_t height, width, bpp, flags, handle, pitch;
+    uint64_t size;
+};
+struct rk_drm_map_dumb { uint32_t handle, pad; uint64_t offset; };
+struct rk_drm_fb_cmd2 {
+    uint32_t fb_id, width, height, pixel_format, flags;
+    uint32_t handles[4], pitches[4], offsets[4];
+    uint64_t modifier[4];
+};
+struct rk_drm_crtc {
+    uint64_t set_connectors_ptr;
+    uint32_t count_connectors, crtc_id, fb_id, x, y, gamma_size, mode_valid;
+    struct rk_drm_mode_modeinfo mode;
+};
+struct rk_drm_page_flip {
+    uint32_t crtc_id, fb_id, flags, reserved;
+    uint64_t user_data;
+};
+struct rk_drm_event_vblank {
+    uint32_t type, length;
+    uint64_t user_data;
+    uint32_t tv_sec, tv_usec, sequence, crtc_id;
+};
 
 struct roket_fb_fix_screeninfo {
     char id[16];
@@ -95,6 +157,18 @@ struct compositor_state {
     uint32_t fb_w;
     uint32_t fb_h;
     uint32_t fb_stride_px;
+
+    int drm_fd;
+    int use_kms;
+    uint32_t kms_crtc_id;
+    uint32_t kms_conn_id;
+    uint32_t kms_handles[2];
+    uint32_t kms_fbs[2];
+    volatile uint32_t *kms_ptrs[2];
+    size_t kms_size;
+    int kms_back;
+    int kms_flip_pending;
+    struct wl_event_source *drm_ev_src;
 
     int input_fds[MAX_INPUT_FDS];
     struct wl_event_source *input_srcs[MAX_INPUT_FDS];
@@ -203,12 +277,151 @@ static void raise_surface(struct compositor_surface *s) {
     g_state.surfaces[g_state.surface_count - 1] = s;
 }
 
+static void kms_drain_events(void) {
+    if (g_state.drm_fd < 0) return;
+    struct rk_drm_event_vblank ev;
+    struct pollfd pfd = { .fd = g_state.drm_fd, .events = POLLIN, .revents = 0 };
+    while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        ssize_t n = read(g_state.drm_fd, &ev, sizeof(ev));
+        if (n < (ssize_t)sizeof(ev)) break;
+        if (ev.type == 2 /* DRM_EVENT_FLIP_COMPLETE */) {
+            g_state.kms_flip_pending = 0;
+        }
+        pfd.revents = 0;
+    }
+}
+
+static int on_drm_readable(int fd, uint32_t mask, void *data) {
+    (void)fd;
+    (void)data;
+    if (mask & WL_EVENT_READABLE) {
+        kms_drain_events();
+    }
+    return 0;
+}
+
+static int kms_open(void) {
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -1;
+
+    struct rk_drm_get_cap cap = { RK_DRM_CAP_DUMB_BUFFER, 0 };
+    if (ioctl(fd, RK_DRM_IOCTL_GET_CAP, &cap) != 0 || cap.value == 0) {
+        close(fd);
+        return -1;
+    }
+    (void)ioctl(fd, RK_DRM_IOCTL_SET_MASTER, 0);
+
+    uint32_t crtc_id = 0, conn_id = 0, enc_id = 0;
+    struct rk_drm_card_res res = {0};
+    res.crtc_id_ptr = (uint64_t)(uintptr_t)&crtc_id;
+    res.connector_id_ptr = (uint64_t)(uintptr_t)&conn_id;
+    res.encoder_id_ptr = (uint64_t)(uintptr_t)&enc_id;
+    res.count_crtcs = 1;
+    res.count_connectors = 1;
+    res.count_encoders = 1;
+    if (ioctl(fd, RK_DRM_IOCTL_MODE_GETRESOURCES, &res) != 0 || crtc_id == 0 || conn_id == 0) {
+        close(fd);
+        return -1;
+    }
+
+    struct rk_drm_mode_modeinfo mode = {0};
+    struct rk_drm_get_connector conn = {0};
+    conn.connector_id = conn_id;
+    conn.modes_ptr = (uint64_t)(uintptr_t)&mode;
+    conn.count_modes = 1;
+    if (ioctl(fd, RK_DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0 || mode.hdisplay < 320 || mode.vdisplay < 200) {
+        close(fd);
+        return -1;
+    }
+
+    uint32_t w = mode.hdisplay;
+    uint32_t h = mode.vdisplay;
+    uint32_t handles[2] = {0, 0};
+    uint32_t fbs[2] = {0, 0};
+    volatile uint32_t *ptrs[2] = {NULL, NULL};
+    size_t buf_size = 0;
+    uint32_t pitch = 0;
+
+    for (int i = 0; i < 2; i++) {
+        struct rk_drm_create_dumb cd = { h, w, 32, 0, 0, 0, 0 };
+        if (ioctl(fd, RK_DRM_IOCTL_MODE_CREATE_DUMB, &cd) != 0 || cd.handle == 0) goto fail;
+        handles[i] = cd.handle;
+        pitch = cd.pitch;
+        buf_size = (size_t)cd.size;
+
+        struct rk_drm_map_dumb md = { cd.handle, 0, 0 };
+        if (ioctl(fd, RK_DRM_IOCTL_MODE_MAP_DUMB, &md) != 0) goto fail;
+        void *p = mmap(NULL, buf_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)md.offset);
+        if (p == MAP_FAILED) goto fail;
+        ptrs[i] = (volatile uint32_t *)p;
+        memset(p, 0, buf_size);
+
+        struct rk_drm_fb_cmd2 fb = {0};
+        fb.width = w;
+        fb.height = h;
+        fb.pixel_format = RK_DRM_FORMAT_XRGB8888;
+        fb.handles[0] = cd.handle;
+        fb.pitches[0] = cd.pitch;
+        if (ioctl(fd, RK_DRM_IOCTL_MODE_ADDFB2, &fb) != 0 || fb.fb_id == 0) goto fail;
+        fbs[i] = fb.fb_id;
+    }
+
+    struct rk_drm_crtc crtc = {0};
+    crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&conn_id;
+    crtc.count_connectors = 1;
+    crtc.crtc_id = crtc_id;
+    crtc.fb_id = fbs[0];
+    crtc.mode_valid = 1;
+    crtc.mode = mode;
+    if (ioctl(fd, RK_DRM_IOCTL_MODE_SETCRTC, &crtc) != 0) goto fail;
+
+    g_state.drm_fd = fd;
+    g_state.use_kms = 1;
+    g_state.kms_crtc_id = crtc_id;
+    g_state.kms_conn_id = conn_id;
+    g_state.kms_handles[0] = handles[0];
+    g_state.kms_handles[1] = handles[1];
+    g_state.kms_fbs[0] = fbs[0];
+    g_state.kms_fbs[1] = fbs[1];
+    g_state.kms_ptrs[0] = ptrs[0];
+    g_state.kms_ptrs[1] = ptrs[1];
+    g_state.kms_size = buf_size;
+    g_state.kms_back = 1;
+    g_state.kms_flip_pending = 0;
+
+    g_state.fb_ptr = ptrs[1];
+    g_state.fb_len = buf_size;
+    g_state.fb_w = w;
+    g_state.fb_h = h;
+    g_state.fb_stride_px = (pitch >= w * 4u) ? (pitch / 4u) : w;
+    printf("[roket-compositor] Backend: DRM/KMS double-buffered (%ux%u, fb=%u/%u)\n",
+           w, h, fbs[0], fbs[1]);
+    fflush(stdout);
+    return 0;
+
+fail:
+    for (int i = 0; i < 2; i++) {
+        if (fbs[i]) (void)ioctl(fd, RK_DRM_IOCTL_MODE_RMFB, &fbs[i]);
+        if (ptrs[i]) (void)munmap((void *)ptrs[i], buf_size);
+        if (handles[i]) (void)ioctl(fd, RK_DRM_IOCTL_MODE_DESTROY_DUMB, &handles[i]);
+    }
+    (void)ioctl(fd, RK_DRM_IOCTL_DROP_MASTER, 0);
+    close(fd);
+    return -1;
+}
+
 static void fb_open(void) {
     g_state.fb_fd = -1;
+    g_state.drm_fd = -1;
+    g_state.use_kms = 0;
     g_state.fb_ptr = NULL;
     g_state.fb_w = 640;
     g_state.fb_h = 360;
     g_state.fb_stride_px = 640;
+
+    if (kms_open() == 0) {
+        return;
+    }
 
     int fd = open("/dev/fb0", O_RDWR);
     if (fd < 0) return;
@@ -246,6 +459,32 @@ static void fb_open(void) {
 }
 
 static void fb_close(void) {
+    if (g_state.drm_ev_src) {
+        wl_event_source_remove(g_state.drm_ev_src);
+        g_state.drm_ev_src = NULL;
+    }
+    if (g_state.use_kms && g_state.drm_fd >= 0) {
+        for (int i = 0; i < 2; i++) {
+            if (g_state.kms_fbs[i]) {
+                (void)ioctl(g_state.drm_fd, RK_DRM_IOCTL_MODE_RMFB, &g_state.kms_fbs[i]);
+                g_state.kms_fbs[i] = 0;
+            }
+            if (g_state.kms_ptrs[i]) {
+                (void)munmap((void *)g_state.kms_ptrs[i], g_state.kms_size);
+                g_state.kms_ptrs[i] = NULL;
+            }
+            if (g_state.kms_handles[i]) {
+                (void)ioctl(g_state.drm_fd, RK_DRM_IOCTL_MODE_DESTROY_DUMB, &g_state.kms_handles[i]);
+                g_state.kms_handles[i] = 0;
+            }
+        }
+        (void)ioctl(g_state.drm_fd, RK_DRM_IOCTL_DROP_MASTER, 0);
+        close(g_state.drm_fd);
+        g_state.drm_fd = -1;
+        g_state.use_kms = 0;
+        g_state.fb_ptr = NULL;
+        return;
+    }
     if (g_state.fb_ptr) {
         munmap((void *)g_state.fb_ptr, g_state.fb_len);
         g_state.fb_ptr = NULL;
@@ -399,7 +638,27 @@ static void redraw_fb(void) {
     }
 
     draw_cursor(fb, g_state.pointer_x, g_state.pointer_y);
-    (void)msync((void *)g_state.fb_ptr, g_state.fb_len, MS_SYNC);
+    if (g_state.use_kms && g_state.drm_fd >= 0) {
+        struct rk_drm_page_flip pf = {0};
+        pf.crtc_id = g_state.kms_crtc_id;
+        pf.fb_id = g_state.kms_fbs[g_state.kms_back];
+        pf.flags = RK_DRM_MODE_PAGE_FLIP_EVENT;
+        pf.user_data = (uint64_t)(uintptr_t)&g_state;
+        g_state.kms_flip_pending = 1;
+        if (ioctl(g_state.drm_fd, RK_DRM_IOCTL_MODE_PAGE_FLIP, &pf) != 0) {
+            struct rk_drm_crtc crtc = {0};
+            crtc.crtc_id = g_state.kms_crtc_id;
+            crtc.fb_id = g_state.kms_fbs[g_state.kms_back];
+            (void)ioctl(g_state.drm_fd, RK_DRM_IOCTL_MODE_SETCRTC, &crtc);
+            g_state.kms_flip_pending = 0;
+        } else {
+            kms_drain_events();
+        }
+        g_state.kms_back ^= 1;
+        g_state.fb_ptr = g_state.kms_ptrs[g_state.kms_back];
+    } else {
+        (void)msync((void *)g_state.fb_ptr, g_state.fb_len, MS_SYNC);
+    }
 }
 
 static struct compositor_surface *surface_at(int px, int py) {
@@ -1544,6 +1803,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     g_state.loop = wl_display_get_event_loop(g_state.display);
+    if (g_state.use_kms && g_state.drm_fd >= 0) {
+        g_state.drm_ev_src = wl_event_loop_add_fd(
+            g_state.loop, g_state.drm_fd, WL_EVENT_READABLE, on_drm_readable, NULL);
+    }
     open_input_devices();
 
     if (wl_display_add_socket(g_state.display, "wayland-0") != 0) {

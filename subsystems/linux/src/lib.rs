@@ -55,6 +55,19 @@ pub struct BinarySegment<'a> {
     pub executable: bool,
 }
 
+/// Neutral framebuffer metadata exchanged between `kernel/` and `subsystems/linux/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrmFbInfo {
+    pub fb_id: u32,
+    pub handle: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u32,
+    pub depth: u32,
+    pub pixel_format: u32,
+}
+
 /// Neutral loaded-image metadata returned to `kernel/`.
 #[derive(Debug)]
 pub struct BinaryImage<'a> {
@@ -350,6 +363,15 @@ pub trait SyscallHost {
     fn drm_is_card(&self, _handle: u32) -> bool {
         false
     }
+    fn drm_set_master(&self, _handle: u32) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_drop_master(&self, _handle: u32) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_queue_event(&self, _handle: u32, _event: &[u8; 32]) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
     fn drm_create_dumb(&self, _width: u32, _height: u32, _bpp: u32) -> Result<(u32, u32, u64), HostError> {
         Err(HostError::NotSupported)
     }
@@ -359,7 +381,28 @@ pub trait SyscallHost {
     fn drm_destroy_dumb(&self, _handle: u32) -> Result<(), HostError> {
         Err(HostError::NotSupported)
     }
-    fn drm_add_fb(&self, _handle: u32, _width: u32, _height: u32, _pitch: u32) -> Result<u32, HostError> {
+    fn drm_add_fb(
+        &self,
+        _handle: u32,
+        _width: u32,
+        _height: u32,
+        _pitch: u32,
+        _bpp: u32,
+        _depth: u32,
+        _pixel_format: u32,
+    ) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_list_fbs(&self, _out: &mut [u32]) -> usize {
+        0
+    }
+    fn drm_get_fb(&self, _fb_id: u32) -> Result<DrmFbInfo, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_rm_fb(&self, _fb_id: u32) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_dirty_fb(&self, _fb_id: u32, _clips: &[(u16, u16, u16, u16)]) -> Result<(), HostError> {
         Err(HostError::NotSupported)
     }
     fn drm_present_fb(&self, _fb_id: u32) -> Result<(), HostError> {
@@ -367,6 +410,22 @@ pub trait SyscallHost {
     }
     fn drm_active_fb(&self) -> u32 {
         0
+    }
+    fn drm_vblank_status(&self, _advance: bool) -> (u32, u32, u32) {
+        (0, 0, 0)
+    }
+    fn drm_crtc_state(&self) -> (u32, bool, u32) {
+        (0, true, 0)
+    }
+    fn drm_set_crtc_state(&self, _active: Option<bool>, _mode_blob_id: Option<u32>) {}
+    fn drm_create_blob(&self, _data: &[u8]) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_get_blob(&self, _blob_id: u32, _out: &mut [u8]) -> Result<usize, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn drm_destroy_blob(&self, _blob_id: u32) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
     }
     fn input_device_info(&self, _handle: u32, _name_out: &mut [u8]) -> Option<(usize, bool)> {
         None

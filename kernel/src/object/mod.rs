@@ -294,6 +294,10 @@ pub trait KernelObject: Send + Sync {
         false
     }
 
+    fn as_drm_card(&self) -> Option<&crate::drivers::drm::DrmCardObject> {
+        None
+    }
+
     fn input_device_info(&self) -> Option<(alloc::string::String, bool)> {
         None
     }
