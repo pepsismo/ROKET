@@ -16,6 +16,11 @@
 #include <wayland-server.h>
 #include <xkbcommon/xkbcommon.h>
 #include "xdg-shell-server-protocol.h"
+#include "wlr-layer-shell-unstable-v1-server-protocol.h"
+
+#define MAX_INPUT_FDS 4
+#define MAX_SURFACES  16
+#define MAX_CLIENTS   16
 
 struct roket_fb_fix_screeninfo {
     char id[16];
@@ -38,18 +43,43 @@ struct roket_fb_fix_screeninfo {
     uint16_t _pad2;
 };
 
+enum surface_role {
+    ROLE_NONE = 0,
+    ROLE_TOPLEVEL = 1,
+    ROLE_LAYER = 2,
+};
+
 struct compositor_surface {
+    struct wl_client *client;
     struct wl_resource *surface_res;
     struct wl_resource *xdg_surface_res;
     struct wl_resource *xdg_toplevel_res;
+    struct wl_resource *layer_surface_res;
     struct wl_resource *pending_buffer;
     struct wl_resource *pending_frame_cb;
+    enum surface_role role;
     int configured;
-    int width;
-    int height;
-};
 
-#define MAX_INPUT_FDS 4
+    uint32_t *pixels;
+    int w;
+    int h;
+    int stride;
+    uint32_t fmt;
+    int x;
+    int y;
+    int pos_init;
+
+    /* zwlr_layer_surface_v1 state */
+    uint32_t layer;
+    uint32_t anchor;
+    uint32_t req_w;
+    uint32_t req_h;
+    int32_t exclusive_zone;
+    int32_t m_top;
+    int32_t m_right;
+    int32_t m_bottom;
+    int32_t m_left;
+};
 
 struct compositor_state {
     struct wl_display *display;
@@ -66,39 +96,35 @@ struct compositor_state {
     struct wl_event_source *input_srcs[MAX_INPUT_FDS];
     int input_count;
 
-    struct wl_resource *pointer_res;
-    struct wl_resource *keyboard_res;
+    struct wl_resource *pointer_res[MAX_CLIENTS];
+    struct wl_resource *keyboard_res[MAX_CLIENTS];
+
+    struct compositor_surface *surfaces[MAX_SURFACES];
+    int surface_count;
+    int toplevel_spawned;
+
+    struct compositor_surface *pointer_focus_surf;
+    struct compositor_surface *kb_focus_surf;
+    struct compositor_surface *drag_surf;
     int pointer_x;
     int pointer_y;
-    int pointer_in_surface;
-    int kb_focused;
-    uint32_t mods_depressed;
-
-    uint32_t *win_pixels;
-    int win_w;
-    int win_h;
-    int win_stride;
-    uint32_t win_fmt;
-    int win_x;
-    int win_y;
-    int win_pos_init;
-    int dragging;
     int drag_off_x;
     int drag_off_y;
+    uint32_t mods_depressed;
 
     int test_mode;
     int demo_mode;
-    int frames_committed;
+    int layer_committed;
+    int layer_w;
+    int layer_h;
+    int toplevel_frames;
+    int toplevel_w;
+    int toplevel_h;
+    size_t toplevel_nonzero_px;
     int input_sent;
     uint32_t input_sent_ms;
-    int last_w;
-    int last_h;
-    size_t last_nonzero_px;
     int done;
     uint32_t serial;
-
-    struct compositor_surface *toplevel_surf;
-    struct compositor_surface surface;
 };
 
 static struct compositor_state g_state;
@@ -117,6 +143,60 @@ static uint32_t now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+}
+
+static struct wl_resource *find_pointer_for_client(struct wl_client *c) {
+    if (!c) return NULL;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (g_state.pointer_res[i] && wl_resource_get_client(g_state.pointer_res[i]) == c) {
+            return g_state.pointer_res[i];
+        }
+    }
+    return NULL;
+}
+
+static struct wl_resource *find_keyboard_for_client(struct wl_client *c) {
+    if (!c) return NULL;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (g_state.keyboard_res[i] && wl_resource_get_client(g_state.keyboard_res[i]) == c) {
+            return g_state.keyboard_res[i];
+        }
+    }
+    return NULL;
+}
+
+static void add_surface(struct compositor_surface *s) {
+    if (g_state.surface_count < MAX_SURFACES) {
+        g_state.surfaces[g_state.surface_count++] = s;
+    }
+}
+
+static void remove_surface(struct compositor_surface *s) {
+    for (int i = 0; i < g_state.surface_count; i++) {
+        if (g_state.surfaces[i] == s) {
+            for (int j = i; j + 1 < g_state.surface_count; j++) {
+                g_state.surfaces[j] = g_state.surfaces[j + 1];
+            }
+            g_state.surfaces[--g_state.surface_count] = NULL;
+            break;
+        }
+    }
+}
+
+static void raise_surface(struct compositor_surface *s) {
+    if (!s || s->role != ROLE_TOPLEVEL) return;
+    int idx = -1;
+    for (int i = 0; i < g_state.surface_count; i++) {
+        if (g_state.surfaces[i] == s) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0 || idx == g_state.surface_count - 1) return;
+    for (int j = idx; j + 1 < g_state.surface_count; j++) {
+        g_state.surfaces[j] = g_state.surfaces[j + 1];
+    }
+    g_state.surfaces[g_state.surface_count - 1] = s;
 }
 
 static void fb_open(void) {
@@ -180,19 +260,75 @@ static void draw_rect(volatile uint32_t *fb, uint32_t x, uint32_t y, uint32_t w,
     }
 }
 
+static int has_top_layer_surface(void) {
+    for (int i = 0; i < g_state.surface_count; i++) {
+        struct compositor_surface *s = g_state.surfaces[i];
+        if (s && s->role == ROLE_LAYER && s->pixels && s->layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void draw_desktop_bg(void) {
     if (!g_state.fb_ptr) return;
     volatile uint32_t *fb = g_state.fb_ptr;
     uint32_t bg = 0x001E293Bu;
 
-    /* XFCE-style background + 24px top panel */
-    draw_rect(fb, 0, 24, g_state.fb_w, g_state.fb_h - 24, bg);
-    draw_rect(fb, 0, 0, g_state.fb_w, 24, 0x00232A34u);
-    draw_rect(fb, 0, 23, g_state.fb_w, 1, 0x0038BDF8u);
-    draw_rect(fb, 6, 4, 72, 16, 0x00334155u);
-    draw_rect(fb, 10, 8, 8, 8, 0x0038BDF8u);
-    if (g_state.fb_w > 64) {
-        draw_rect(fb, g_state.fb_w - 64, 4, 58, 16, 0x00334155u);
+    draw_rect(fb, 0, 0, g_state.fb_w, g_state.fb_h, bg);
+    if (!has_top_layer_surface()) {
+        /* Fallback top bar before roket-panel commits its first layer surface */
+        draw_rect(fb, 0, 0, g_state.fb_w, 24, 0x00232A34u);
+        draw_rect(fb, 0, 23, g_state.fb_w, 1, 0x0038BDF8u);
+        draw_rect(fb, 6, 4, 72, 16, 0x00334155u);
+        draw_rect(fb, 10, 8, 8, 8, 0x0038BDF8u);
+        if (g_state.fb_w > 64) {
+            draw_rect(fb, g_state.fb_w - 64, 4, 58, 16, 0x00334155u);
+        }
+    }
+}
+
+static void blit_surface(volatile uint32_t *fb, const struct compositor_surface *s) {
+    if (!s || !s->pixels || s->w <= 0 || s->h <= 0) return;
+    uint32_t bg = 0x001E293Bu;
+    int stride_px = s->stride / 4;
+    int is_argb = (s->fmt == WL_SHM_FORMAT_ARGB8888);
+    int min_y = (s->role == ROLE_TOPLEVEL) ? 24 : 0;
+
+    for (int y = 0; y < s->h; y++) {
+        int dy = s->y + y;
+        if (dy < min_y || dy >= (int)g_state.fb_h) continue;
+        for (int x = 0; x < s->w; x++) {
+            int dx = s->x + x;
+            if (dx < 0 || dx >= (int)g_state.fb_w) continue;
+            uint32_t src = s->pixels[y * stride_px + x];
+            if (is_argb) {
+                uint32_t a = (src >> 24) & 0xFFu;
+                if (a == 0) continue;
+                if (a < 255) {
+                    uint32_t dst = fb[dy * (int)g_state.fb_stride_px + dx];
+                    uint32_t sr = (src >> 16) & 0xFFu;
+                    uint32_t sg = (src >> 8) & 0xFFu;
+                    uint32_t sb = src & 0xFFu;
+                    uint32_t br = (dst ? (dst >> 16) : (bg >> 16)) & 0xFFu;
+                    uint32_t bgc = (dst ? (dst >> 8) : (bg >> 8)) & 0xFFu;
+                    uint32_t bb = (dst ? dst : bg) & 0xFFu;
+                    uint32_t ia = 255u - a;
+                    uint32_t rr = sr + (br * ia) / 255u;
+                    uint32_t rg = sg + (bgc * ia) / 255u;
+                    uint32_t rb = sb + (bb * ia) / 255u;
+                    if (rr > 255) rr = 255;
+                    if (rg > 255) rg = 255;
+                    if (rb > 255) rb = 255;
+                    src = (rr << 16) | (rg << 8) | rb;
+                } else {
+                    src &= 0x00FFFFFFu;
+                }
+            } else {
+                src &= 0x00FFFFFFu;
+            }
+            fb[dy * (int)g_state.fb_stride_px + dx] = src;
+        }
     }
 }
 
@@ -233,51 +369,28 @@ static void draw_cursor(volatile uint32_t *fb, int cx, int cy) {
 static void redraw_fb(void) {
     if (!g_state.fb_ptr) return;
     volatile uint32_t *fb = g_state.fb_ptr;
-    uint32_t bg = 0x001E293Bu;
 
     draw_desktop_bg();
 
-    if (g_state.win_pixels && g_state.win_w > 0 && g_state.win_h > 0) {
-        int bw = g_state.win_w;
-        int bh = g_state.win_h;
-        int wx = g_state.win_x;
-        int wy = g_state.win_y;
-        int stride_px = g_state.win_stride / 4;
-        int is_argb = (g_state.win_fmt == WL_SHM_FORMAT_ARGB8888);
-
-        for (int y = 0; y < bh; y++) {
-            int dy = wy + y;
-            if (dy < 24 || dy >= (int)g_state.fb_h) continue;
-            for (int x = 0; x < bw; x++) {
-                int dx = wx + x;
-                if (dx < 0 || dx >= (int)g_state.fb_w) continue;
-                uint32_t src = g_state.win_pixels[y * stride_px + x];
-                if (is_argb) {
-                    uint32_t a = (src >> 24) & 0xFFu;
-                    if (a == 0) continue;
-                    if (a < 255) {
-                        uint32_t sr = (src >> 16) & 0xFFu;
-                        uint32_t sg = (src >> 8) & 0xFFu;
-                        uint32_t sb = src & 0xFFu;
-                        uint32_t br = (bg >> 16) & 0xFFu;
-                        uint32_t bgc = (bg >> 8) & 0xFFu;
-                        uint32_t bb = bg & 0xFFu;
-                        uint32_t ia = 255u - a;
-                        uint32_t rr = sr + (br * ia) / 255u;
-                        uint32_t rg = sg + (bgc * ia) / 255u;
-                        uint32_t rb = sb + (bb * ia) / 255u;
-                        if (rr > 255) rr = 255;
-                        if (rg > 255) rg = 255;
-                        if (rb > 255) rb = 255;
-                        src = (rr << 16) | (rg << 8) | rb;
-                    } else {
-                        src &= 0x00FFFFFFu;
-                    }
-                } else {
-                    src &= 0x00FFFFFFu;
-                }
-                fb[dy * (int)g_state.fb_stride_px + dx] = src;
-            }
+    /* 1. BACKGROUND & BOTTOM layers */
+    for (int i = 0; i < g_state.surface_count; i++) {
+        struct compositor_surface *s = g_state.surfaces[i];
+        if (s && s->role == ROLE_LAYER && s->layer <= ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM) {
+            blit_surface(fb, s);
+        }
+    }
+    /* 2. XDG toplevel windows (back-to-front) */
+    for (int i = 0; i < g_state.surface_count; i++) {
+        struct compositor_surface *s = g_state.surfaces[i];
+        if (s && s->role == ROLE_TOPLEVEL) {
+            blit_surface(fb, s);
+        }
+    }
+    /* 3. TOP & OVERLAY layers */
+    for (int i = 0; i < g_state.surface_count; i++) {
+        struct compositor_surface *s = g_state.surfaces[i];
+        if (s && s->role == ROLE_LAYER && s->layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP) {
+            blit_surface(fb, s);
         }
     }
 
@@ -285,43 +398,92 @@ static void redraw_fb(void) {
     (void)msync((void *)g_state.fb_ptr, g_state.fb_len, MS_SYNC);
 }
 
-static void pointer_update_focus_and_motion(uint32_t t_ms) {
-    if (!g_state.toplevel_surf || !g_state.toplevel_surf->surface_res || !g_state.pointer_res) return;
-    int sx = g_state.pointer_x - g_state.win_x;
-    int sy = g_state.pointer_y - g_state.win_y;
-    int inside = (g_state.win_pixels && sx >= 0 && sy >= 0 && sx < g_state.win_w && sy < g_state.win_h);
+static struct compositor_surface *surface_at(int px, int py) {
+    /* Hit-test in reverse paint order */
+    for (int i = g_state.surface_count - 1; i >= 0; i--) {
+        struct compositor_surface *s = g_state.surfaces[i];
+        if (s && s->role == ROLE_LAYER && s->layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP && s->pixels) {
+            if (px >= s->x && py >= s->y && px < s->x + s->w && py < s->y + s->h) return s;
+        }
+    }
+    for (int i = g_state.surface_count - 1; i >= 0; i--) {
+        struct compositor_surface *s = g_state.surfaces[i];
+        if (s && s->role == ROLE_TOPLEVEL && s->pixels) {
+            if (px >= s->x && py >= s->y && px < s->x + s->w && py < s->y + s->h) return s;
+        }
+    }
+    for (int i = g_state.surface_count - 1; i >= 0; i--) {
+        struct compositor_surface *s = g_state.surfaces[i];
+        if (s && s->role == ROLE_LAYER && s->layer <= ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM && s->pixels) {
+            if (px >= s->x && py >= s->y && px < s->x + s->w && py < s->y + s->h) return s;
+        }
+    }
+    return NULL;
+}
 
-    if (inside && !g_state.pointer_in_surface) {
-        g_state.pointer_in_surface = 1;
-        wl_pointer_send_enter(g_state.pointer_res, next_serial(),
-                              g_state.toplevel_surf->surface_res,
-                              wl_fixed_from_int(sx), wl_fixed_from_int(sy));
-        if (wl_resource_get_version(g_state.pointer_res) >= 5) {
-            wl_pointer_send_frame(g_state.pointer_res);
+static struct compositor_surface *find_top_toplevel(void) {
+    for (int i = g_state.surface_count - 1; i >= 0; i--) {
+        struct compositor_surface *s = g_state.surfaces[i];
+        if (s && s->role == ROLE_TOPLEVEL && s->pixels) return s;
+    }
+    return NULL;
+}
+
+static void pointer_update_focus_and_motion(uint32_t t_ms) {
+    struct compositor_surface *target = surface_at(g_state.pointer_x, g_state.pointer_y);
+    struct compositor_surface *old = g_state.pointer_focus_surf;
+
+    if (target != old) {
+        if (old && old->surface_res) {
+            struct wl_resource *op = find_pointer_for_client(old->client);
+            if (op) {
+                wl_pointer_send_leave(op, next_serial(), old->surface_res);
+                if (wl_resource_get_version(op) >= 5) wl_pointer_send_frame(op);
+            }
         }
-    } else if (!inside && g_state.pointer_in_surface) {
-        g_state.pointer_in_surface = 0;
-        wl_pointer_send_leave(g_state.pointer_res, next_serial(), g_state.toplevel_surf->surface_res);
-        if (wl_resource_get_version(g_state.pointer_res) >= 5) {
-            wl_pointer_send_frame(g_state.pointer_res);
+        g_state.pointer_focus_surf = target;
+        if (target && target->surface_res) {
+            struct wl_resource *np = find_pointer_for_client(target->client);
+            if (np) {
+                int sx = g_state.pointer_x - target->x;
+                int sy = g_state.pointer_y - target->y;
+                wl_pointer_send_enter(np, next_serial(), target->surface_res,
+                                      wl_fixed_from_int(sx), wl_fixed_from_int(sy));
+                if (wl_resource_get_version(np) >= 5) wl_pointer_send_frame(np);
+            }
         }
-    } else if (inside) {
-        wl_pointer_send_motion(g_state.pointer_res, t_ms,
-                               wl_fixed_from_int(sx), wl_fixed_from_int(sy));
-        if (wl_resource_get_version(g_state.pointer_res) >= 5) {
-            wl_pointer_send_frame(g_state.pointer_res);
+    } else if (target && target->surface_res) {
+        struct wl_resource *np = find_pointer_for_client(target->client);
+        if (np) {
+            int sx = g_state.pointer_x - target->x;
+            int sy = g_state.pointer_y - target->y;
+            wl_pointer_send_motion(np, t_ms, wl_fixed_from_int(sx), wl_fixed_from_int(sy));
+            if (wl_resource_get_version(np) >= 5) wl_pointer_send_frame(np);
         }
     }
 }
 
-static void send_keyboard_focus_if_needed(void) {
-    if (g_state.kb_focused || !g_state.keyboard_res || !g_state.toplevel_surf || !g_state.toplevel_surf->surface_res) return;
-    struct wl_array keys;
-    wl_array_init(&keys);
-    wl_keyboard_send_enter(g_state.keyboard_res, next_serial(), g_state.toplevel_surf->surface_res, &keys);
-    wl_array_release(&keys);
-    wl_keyboard_send_modifiers(g_state.keyboard_res, next_serial(), g_state.mods_depressed, 0, 0, 0);
-    g_state.kb_focused = 1;
+static void set_kb_focus(struct compositor_surface *new_s) {
+    struct compositor_surface *old = g_state.kb_focus_surf;
+    if (old == new_s) return;
+
+    if (old && old->surface_res) {
+        struct wl_resource *ok = find_keyboard_for_client(old->client);
+        if (ok) {
+            wl_keyboard_send_leave(ok, next_serial(), old->surface_res);
+        }
+    }
+    g_state.kb_focus_surf = new_s;
+    if (new_s && new_s->surface_res) {
+        struct wl_resource *nk = find_keyboard_for_client(new_s->client);
+        if (nk) {
+            struct wl_array keys;
+            wl_array_init(&keys);
+            wl_keyboard_send_enter(nk, next_serial(), new_s->surface_res, &keys);
+            wl_array_release(&keys);
+            wl_keyboard_send_modifiers(nk, next_serial(), g_state.mods_depressed, 0, 0, 0);
+        }
+    }
 }
 
 static int on_input_event(int fd, uint32_t mask, void *data) {
@@ -339,52 +501,48 @@ static int on_input_event(int fd, uint32_t mask, void *data) {
             int32_t val = ev[i].value;
             uint32_t t_ms = now_ms();
 
-            if (type == EV_REL) {
-                if (code == REL_X) g_state.pointer_x += val;
-                else if (code == REL_Y) g_state.pointer_y += val;
-                if (g_state.pointer_x < 0) g_state.pointer_x = 0;
-                if (g_state.pointer_y < 0) g_state.pointer_y = 0;
-                if (g_state.pointer_x >= (int)g_state.fb_w) g_state.pointer_x = (int)g_state.fb_w - 1;
-                if (g_state.pointer_y >= (int)g_state.fb_h) g_state.pointer_y = (int)g_state.fb_h - 1;
-
-                if (g_state.dragging) {
-                    g_state.win_x = g_state.pointer_x - g_state.drag_off_x;
-                    g_state.win_y = g_state.pointer_y - g_state.drag_off_y;
-                    if (g_state.win_y < 24) g_state.win_y = 24;
+            if (type == EV_REL || type == EV_ABS) {
+                if (type == EV_REL) {
+                    if (code == REL_X) g_state.pointer_x += val;
+                    else if (code == REL_Y) g_state.pointer_y += val;
                 } else {
-                    pointer_update_focus_and_motion(t_ms);
-                }
-                need_redraw = 1;
-            } else if (type == EV_ABS) {
-                if (code == ABS_X) {
-                    g_state.pointer_x = (int)((int64_t)val * (int64_t)(g_state.fb_w - 1) / 32767);
-                } else if (code == ABS_Y) {
-                    g_state.pointer_y = (int)((int64_t)val * (int64_t)(g_state.fb_h - 1) / 32767);
+                    if (code == ABS_X) {
+                        g_state.pointer_x = (int)((int64_t)val * (int64_t)(g_state.fb_w - 1) / 32767);
+                    } else if (code == ABS_Y) {
+                        g_state.pointer_y = (int)((int64_t)val * (int64_t)(g_state.fb_h - 1) / 32767);
+                    }
                 }
                 if (g_state.pointer_x < 0) g_state.pointer_x = 0;
                 if (g_state.pointer_y < 0) g_state.pointer_y = 0;
                 if (g_state.pointer_x >= (int)g_state.fb_w) g_state.pointer_x = (int)g_state.fb_w - 1;
                 if (g_state.pointer_y >= (int)g_state.fb_h) g_state.pointer_y = (int)g_state.fb_h - 1;
 
-                if (g_state.dragging) {
-                    g_state.win_x = g_state.pointer_x - g_state.drag_off_x;
-                    g_state.win_y = g_state.pointer_y - g_state.drag_off_y;
-                    if (g_state.win_y < 24) g_state.win_y = 24;
+                if (g_state.drag_surf) {
+                    g_state.drag_surf->x = g_state.pointer_x - g_state.drag_off_x;
+                    g_state.drag_surf->y = g_state.pointer_y - g_state.drag_off_y;
+                    if (g_state.drag_surf->y < 24) g_state.drag_surf->y = 24;
                 } else {
                     pointer_update_focus_and_motion(t_ms);
                 }
                 need_redraw = 1;
             } else if (type == EV_KEY) {
                 if (code == BTN_LEFT || code == BTN_RIGHT || code == BTN_MIDDLE) {
-                    if (code == BTN_LEFT && val == 0 && g_state.dragging) {
-                        g_state.dragging = 0;
+                    if (code == BTN_LEFT && val == 0 && g_state.drag_surf) {
+                        g_state.drag_surf = NULL;
                     }
                     pointer_update_focus_and_motion(t_ms);
-                    if (g_state.pointer_res && g_state.pointer_in_surface) {
-                        uint32_t state = (val != 0) ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED;
-                        wl_pointer_send_button(g_state.pointer_res, next_serial(), t_ms, code, state);
-                        if (wl_resource_get_version(g_state.pointer_res) >= 5) {
-                            wl_pointer_send_frame(g_state.pointer_res);
+                    struct compositor_surface *focus = g_state.pointer_focus_surf;
+                    if (code == BTN_LEFT && val != 0 && focus && focus->role == ROLE_TOPLEVEL) {
+                        raise_surface(focus);
+                        set_kb_focus(focus);
+                        need_redraw = 1;
+                    }
+                    if (focus) {
+                        struct wl_resource *pr = find_pointer_for_client(focus->client);
+                        if (pr) {
+                            uint32_t state = (val != 0) ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED;
+                            wl_pointer_send_button(pr, next_serial(), t_ms, code, state);
+                            if (wl_resource_get_version(pr) >= 5) wl_pointer_send_frame(pr);
                         }
                     }
                 } else if (code < 0x100 && (val == 0 || val == 1)) {
@@ -400,14 +558,20 @@ static int on_input_event(int fd, uint32_t mask, void *data) {
                         if (val) g_state.mods_depressed |= mod_bit;
                         else g_state.mods_depressed &= ~mod_bit;
                     }
-                    if (g_state.keyboard_res) {
-                        send_keyboard_focus_if_needed();
-                        if (mod_bit) {
-                            wl_keyboard_send_modifiers(g_state.keyboard_res, next_serial(),
-                                                       g_state.mods_depressed, 0, 0, 0);
+                    if (!g_state.kb_focus_surf) {
+                        struct compositor_surface *top = find_top_toplevel();
+                        if (top) set_kb_focus(top);
+                    }
+                    if (g_state.kb_focus_surf) {
+                        struct wl_resource *kr = find_keyboard_for_client(g_state.kb_focus_surf->client);
+                        if (kr) {
+                            if (mod_bit) {
+                                wl_keyboard_send_modifiers(kr, next_serial(),
+                                                           g_state.mods_depressed, 0, 0, 0);
+                            }
+                            uint32_t state = val ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED;
+                            wl_keyboard_send_key(kr, next_serial(), t_ms, code, state);
                         }
-                        uint32_t state = val ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED;
-                        wl_keyboard_send_key(g_state.keyboard_res, next_serial(), t_ms, code, state);
                     }
                 }
             }
@@ -489,11 +653,15 @@ static void toplevel_show_window_menu(struct wl_client *c, struct wl_resource *r
                                       struct wl_resource *seat, uint32_t serial, int32_t x, int32_t y) {
     (void)c; (void)r; (void)seat; (void)serial; (void)x; (void)y;
 }
-static void toplevel_move(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t s) {
-    (void)c; (void)r; (void)seat; (void)s;
-    g_state.dragging = 1;
-    g_state.drag_off_x = g_state.pointer_x - g_state.win_x;
-    g_state.drag_off_y = g_state.pointer_y - g_state.win_y;
+static void toplevel_move(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t ser) {
+    (void)c; (void)seat; (void)ser;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s && s->role == ROLE_TOPLEVEL) {
+        raise_surface(s);
+        g_state.drag_surf = s;
+        g_state.drag_off_x = g_state.pointer_x - s->x;
+        g_state.drag_off_y = g_state.pointer_y - s->y;
+    }
 }
 static void toplevel_resize(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t s, uint32_t e) {
     (void)c; (void)r; (void)seat; (void)s; (void)e;
@@ -539,8 +707,8 @@ static void xdg_surface_get_toplevel(struct wl_client *c, struct wl_resource *r,
     }
     wl_resource_set_implementation(tl, &g_toplevel_impl, s, NULL);
     if (s) {
+        s->role = ROLE_TOPLEVEL;
         s->xdg_toplevel_res = tl;
-        g_state.toplevel_surf = s;
         send_toplevel_configure(s);
     }
 }
@@ -597,13 +765,144 @@ static const struct xdg_wm_base_interface g_wm_base_impl = {
 
 static void bind_wm_base(struct wl_client *c, void *data, uint32_t version, uint32_t id) {
     (void)data;
-    uint32_t v = (version < 1) ? 1 : 1;
-    struct wl_resource *r = wl_resource_create(c, &xdg_wm_base_interface, v, id);
+    (void)version;
+    struct wl_resource *r = wl_resource_create(c, &xdg_wm_base_interface, 1, id);
     if (!r) {
         wl_client_post_no_memory(c);
         return;
     }
     wl_resource_set_implementation(r, &g_wm_base_impl, NULL, NULL);
+}
+
+/* ---- zwlr_layer_shell_v1 ---- */
+static void send_layer_configure(struct compositor_surface *s) {
+    if (!s || !s->layer_surface_res) return;
+    uint32_t cfg_w = (s->req_w > 0) ? s->req_w : g_state.fb_w;
+    uint32_t cfg_h = (s->req_h > 0) ? s->req_h :
+        (((s->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) &&
+          (s->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM)) ? g_state.fb_h : 24u);
+    zwlr_layer_surface_v1_send_configure(s->layer_surface_res, next_serial(), cfg_w, cfg_h);
+    s->configured = 1;
+}
+
+static void position_layer_surface(struct compositor_surface *s) {
+    int x = ((int)g_state.fb_w - s->w) / 2;
+    int y = ((int)g_state.fb_h - s->h) / 2;
+    if (s->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT) {
+        x = s->m_left;
+    } else if (s->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT) {
+        x = (int)g_state.fb_w - s->w - s->m_right;
+    }
+    if (s->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) {
+        y = s->m_top;
+    } else if (s->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) {
+        y = (int)g_state.fb_h - s->h - s->m_bottom;
+    }
+    s->x = x;
+    s->y = y;
+    s->pos_init = 1;
+}
+
+static void layer_surf_set_size(struct wl_client *c, struct wl_resource *r, uint32_t w, uint32_t h) {
+    (void)c;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s) {
+        s->req_w = w;
+        s->req_h = h;
+    }
+}
+static void layer_surf_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t anchor) {
+    (void)c;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s) s->anchor = anchor;
+}
+static void layer_surf_set_exclusive_zone(struct wl_client *c, struct wl_resource *r, int32_t zone) {
+    (void)c;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s) s->exclusive_zone = zone;
+}
+static void layer_surf_set_margin(struct wl_client *c, struct wl_resource *r,
+                                  int32_t top, int32_t right, int32_t bottom, int32_t left) {
+    (void)c;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s) {
+        s->m_top = top;
+        s->m_right = right;
+        s->m_bottom = bottom;
+        s->m_left = left;
+    }
+}
+static void layer_surf_set_kb_interactivity(struct wl_client *c, struct wl_resource *r, uint32_t mode) {
+    (void)c; (void)r; (void)mode;
+}
+static void layer_surf_get_popup(struct wl_client *c, struct wl_resource *r, struct wl_resource *popup) {
+    (void)c; (void)r; (void)popup;
+}
+static void layer_surf_ack_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial) {
+    (void)c; (void)r; (void)serial;
+}
+static void layer_surf_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+static void layer_surf_set_layer(struct wl_client *c, struct wl_resource *r, uint32_t layer) {
+    (void)c;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (s) s->layer = layer;
+}
+
+static const struct zwlr_layer_surface_v1_interface g_layer_surf_impl = {
+    .set_size = layer_surf_set_size,
+    .set_anchor = layer_surf_set_anchor,
+    .set_exclusive_zone = layer_surf_set_exclusive_zone,
+    .set_margin = layer_surf_set_margin,
+    .set_keyboard_interactivity = layer_surf_set_kb_interactivity,
+    .get_popup = layer_surf_get_popup,
+    .ack_configure = layer_surf_ack_configure,
+    .destroy = layer_surf_destroy,
+    .set_layer = layer_surf_set_layer,
+};
+
+static void layer_shell_get_layer_surface(struct wl_client *c, struct wl_resource *r,
+                                          uint32_t id, struct wl_resource *surface_res,
+                                          struct wl_resource *output_res, uint32_t layer,
+                                          const char *ns) {
+    (void)output_res;
+    (void)ns;
+    struct compositor_surface *s = wl_resource_get_user_data(surface_res);
+    struct wl_resource *ls = wl_resource_create(c, &zwlr_layer_surface_v1_interface,
+                                                wl_resource_get_version(r), id);
+    if (!ls) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(ls, &g_layer_surf_impl, s, NULL);
+    if (s) {
+        s->role = ROLE_LAYER;
+        s->layer = layer;
+        s->layer_surface_res = ls;
+    }
+}
+
+static void layer_shell_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const struct zwlr_layer_shell_v1_interface g_layer_shell_impl = {
+    .get_layer_surface = layer_shell_get_layer_surface,
+    .destroy = layer_shell_destroy,
+};
+
+static void bind_layer_shell(struct wl_client *c, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    uint32_t v = (version > 4) ? 4 : version;
+    struct wl_resource *r = wl_resource_create(c, &zwlr_layer_shell_v1_interface, v, id);
+    if (!r) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(r, &g_layer_shell_impl, NULL, NULL);
 }
 
 /* ---- wl_surface ---- */
@@ -633,17 +932,28 @@ static void surface_frame(struct wl_client *c, struct wl_resource *r, uint32_t c
 static void surface_set_region(struct wl_client *c, struct wl_resource *r, struct wl_resource *reg) {
     (void)c; (void)r; (void)reg;
 }
+
+static void check_test_done(void) {
+    if (g_state.test_mode && g_state.layer_committed >= 1 && g_state.toplevel_frames >= 2) {
+        g_state.done = 1;
+    }
+}
+
 static void surface_commit(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     struct compositor_surface *s = wl_resource_get_user_data(r);
     if (!s) return;
 
     if (!s->pending_buffer) {
-        if (s->xdg_toplevel_res && !s->configured) {
-            send_toplevel_configure(s);
+        if (!s->configured) {
+            if (s->role == ROLE_TOPLEVEL && s->xdg_toplevel_res) {
+                send_toplevel_configure(s);
+            } else if (s->role == ROLE_LAYER && s->layer_surface_res) {
+                send_layer_configure(s);
+            }
         }
-    } else if (s != g_state.toplevel_surf) {
-        /* Ignore cursor/subsurface commits so they don't overwrite the window buffer. */
+    } else if (s->role == ROLE_NONE) {
+        /* Cursor or helper surface commit: release cleanly without affecting desktop surfaces. */
         struct wl_resource *buf = s->pending_buffer;
         s->pending_buffer = NULL;
         wl_buffer_send_release(buf);
@@ -662,25 +972,29 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
             int stride_px = stride / 4;
             if (pixels && w > 0 && h > 0 && stride > 0) {
                 size_t total_bytes = (size_t)stride * (size_t)h;
-                size_t old_bytes = (size_t)g_state.win_stride * (size_t)g_state.win_h;
-                if (!g_state.win_pixels || total_bytes != old_bytes) {
-                    uint32_t *np = realloc(g_state.win_pixels, total_bytes);
-                    if (np) g_state.win_pixels = np;
+                size_t old_bytes = (size_t)s->stride * (size_t)s->h;
+                if (!s->pixels || total_bytes != old_bytes) {
+                    uint32_t *np = realloc(s->pixels, total_bytes);
+                    if (np) s->pixels = np;
                 }
-                if (g_state.win_pixels) {
-                    memcpy(g_state.win_pixels, pixels, total_bytes);
-                    g_state.win_w = w;
-                    g_state.win_h = h;
-                    g_state.win_stride = stride;
-                    g_state.win_fmt = fmt;
-                    if (!g_state.win_pos_init) {
-                        g_state.win_x = ((int)g_state.fb_w - w) / 2;
-                        if (g_state.win_x < 0) g_state.win_x = 0;
-                        g_state.win_y = 36;
-                        if (g_state.win_y + h > (int)g_state.fb_h && (int)g_state.fb_h > h) {
-                            g_state.win_y = (int)g_state.fb_h - h;
+                if (s->pixels) {
+                    memcpy(s->pixels, pixels, total_bytes);
+                    s->w = w;
+                    s->h = h;
+                    s->stride = stride;
+                    s->fmt = fmt;
+                    if (s->role == ROLE_LAYER) {
+                        position_layer_surface(s);
+                    } else if (!s->pos_init) {
+                        int cascade = (g_state.toplevel_spawned % 4) * 20;
+                        g_state.toplevel_spawned++;
+                        s->x = ((int)g_state.fb_w - w) / 2 + cascade;
+                        if (s->x < 0) s->x = 0;
+                        s->y = 32 + cascade;
+                        if (s->y + h > (int)g_state.fb_h && (int)g_state.fb_h > h) {
+                            s->y = (int)g_state.fb_h - h;
                         }
-                        g_state.win_pos_init = 1;
+                        s->pos_init = 1;
                     }
                 }
                 for (int y = 0; y < h; y++) {
@@ -694,38 +1008,49 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
             }
             wl_shm_buffer_end_access(shm);
 
-            s->width = w;
-            s->height = h;
             if (nonzero > 0) {
-                int first = (g_state.frames_committed == 0);
-                g_state.frames_committed++;
-                g_state.last_w = w;
-                g_state.last_h = h;
-                g_state.last_nonzero_px = nonzero;
-                if (first) {
-                    send_keyboard_focus_if_needed();
-                    pointer_update_focus_and_motion(now_ms());
-                }
-                if (g_state.demo_mode && first) {
-                    printf("[roket-compositor] GTK 3.24 window rendered (%dx%d, %zu px, input=%d devs). Press ESC or Ctrl+C to exit.\n",
-                           w, h, nonzero, g_state.input_count);
-                    fflush(stdout);
-                }
-                if (g_state.test_mode) {
-                    if (first && !g_state.input_sent) {
-                        uint32_t t = now_ms();
-                        g_state.input_sent = 1;
-                        g_state.input_sent_ms = t;
-                        g_state.pointer_x = g_state.win_x + w / 2;
-                        g_state.pointer_y = g_state.win_y + h / 2;
-                        pointer_update_focus_and_motion(t);
-                        if (g_state.keyboard_res) {
-                            send_keyboard_focus_if_needed();
-                            wl_keyboard_send_key(g_state.keyboard_res, next_serial(), t, KEY_A, WL_KEYBOARD_KEY_STATE_PRESSED);
-                            wl_keyboard_send_key(g_state.keyboard_res, next_serial(), t + 10, KEY_A, WL_KEYBOARD_KEY_STATE_RELEASED);
+                if (s->role == ROLE_LAYER) {
+                    int first_layer = (g_state.layer_committed == 0);
+                    g_state.layer_committed++;
+                    g_state.layer_w = w;
+                    g_state.layer_h = h;
+                    if (g_state.demo_mode && first_layer) {
+                        printf("[roket-compositor] Layer-shell panel mapped (%dx%d).\n", w, h);
+                        fflush(stdout);
+                    }
+                    check_test_done();
+                } else if (s->role == ROLE_TOPLEVEL) {
+                    int first_tl = (g_state.toplevel_frames == 0);
+                    g_state.toplevel_frames++;
+                    g_state.toplevel_w = w;
+                    g_state.toplevel_h = h;
+                    g_state.toplevel_nonzero_px = nonzero;
+                    if (first_tl) {
+                        raise_surface(s);
+                        set_kb_focus(s);
+                        pointer_update_focus_and_motion(now_ms());
+                    }
+                    if (g_state.demo_mode && first_tl) {
+                        printf("[roket-compositor] GTK 3.24 window rendered (%dx%d, %zu px, input=%d devs). Press ESC or Ctrl+C to exit.\n",
+                               w, h, nonzero, g_state.input_count);
+                        fflush(stdout);
+                    }
+                    if (g_state.test_mode) {
+                        if (first_tl && !g_state.input_sent) {
+                            uint32_t t = now_ms();
+                            g_state.input_sent = 1;
+                            g_state.input_sent_ms = t;
+                            g_state.pointer_x = s->x + w / 2;
+                            g_state.pointer_y = s->y + h / 2;
+                            pointer_update_focus_and_motion(t);
+                            struct wl_resource *kr = find_keyboard_for_client(s->client);
+                            if (kr) {
+                                set_kb_focus(s);
+                                wl_keyboard_send_key(kr, next_serial(), t, KEY_A, WL_KEYBOARD_KEY_STATE_PRESSED);
+                                wl_keyboard_send_key(kr, next_serial(), t + 10, KEY_A, WL_KEYBOARD_KEY_STATE_RELEASED);
+                            }
                         }
-                    } else if (g_state.frames_committed >= 2) {
-                        g_state.done = 1;
+                        check_test_done();
                     }
                 }
             }
@@ -764,16 +1089,19 @@ static const struct wl_surface_interface g_surface_impl = {
     .damage_buffer = surface_damage_buffer,
 };
 
-/* ---- wl_compositor ---- */
 static void surface_destroy_cb(struct wl_resource *r) {
     struct compositor_surface *s = wl_resource_get_user_data(r);
-    if (s == g_state.toplevel_surf) {
-        g_state.toplevel_surf = NULL;
-        g_state.kb_focused = 0;
-        g_state.pointer_in_surface = 0;
-    }
+    if (!s) return;
+    remove_surface(s);
+    if (g_state.pointer_focus_surf == s) g_state.pointer_focus_surf = NULL;
+    if (g_state.kb_focus_surf == s) g_state.kb_focus_surf = NULL;
+    if (g_state.drag_surf == s) g_state.drag_surf = NULL;
+    free(s->pixels);
     free(s);
+    if (!g_state.done) redraw_fb();
 }
+
+/* ---- wl_compositor ---- */
 static void comp_create_surface(struct wl_client *c, struct wl_resource *r, uint32_t id) {
     struct wl_resource *sr = wl_resource_create(c, &wl_surface_interface, wl_resource_get_version(r), id);
     if (!sr) {
@@ -786,7 +1114,10 @@ static void comp_create_surface(struct wl_client *c, struct wl_resource *r, uint
         wl_client_post_no_memory(c);
         return;
     }
+    s->client = c;
     s->surface_res = sr;
+    s->role = ROLE_NONE;
+    add_surface(s);
     wl_resource_set_implementation(sr, &g_surface_impl, s, surface_destroy_cb);
 }
 static void comp_create_region(struct wl_client *c, struct wl_resource *r, uint32_t id) {
@@ -841,9 +1172,8 @@ static void bind_output(struct wl_client *c, void *data, uint32_t version, uint3
 
 /* ---- wl_pointer, wl_keyboard & wl_seat ---- */
 static void pointer_destroy_cb(struct wl_resource *r) {
-    if (g_state.pointer_res == r) {
-        g_state.pointer_res = NULL;
-        g_state.pointer_in_surface = 0;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (g_state.pointer_res[i] == r) g_state.pointer_res[i] = NULL;
     }
 }
 static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r,
@@ -860,9 +1190,8 @@ static const struct wl_pointer_interface g_pointer_impl = {
 };
 
 static void keyboard_destroy_cb(struct wl_resource *r) {
-    if (g_state.keyboard_res == r) {
-        g_state.keyboard_res = NULL;
-        g_state.kb_focused = 0;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (g_state.keyboard_res[i] == r) g_state.keyboard_res[i] = NULL;
     }
 }
 static void keyboard_release(struct wl_client *c, struct wl_resource *r) {
@@ -911,7 +1240,12 @@ static void seat_get_pointer(struct wl_client *c, struct wl_resource *r, uint32_
         return;
     }
     wl_resource_set_implementation(pr, &g_pointer_impl, NULL, pointer_destroy_cb);
-    g_state.pointer_res = pr;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (!g_state.pointer_res[i]) {
+            g_state.pointer_res[i] = pr;
+            break;
+        }
+    }
 }
 static void seat_get_keyboard(struct wl_client *c, struct wl_resource *r, uint32_t id) {
     uint32_t v = wl_resource_get_version(r);
@@ -921,7 +1255,12 @@ static void seat_get_keyboard(struct wl_client *c, struct wl_resource *r, uint32
         return;
     }
     wl_resource_set_implementation(kr, &g_keyboard_impl, NULL, keyboard_destroy_cb);
-    g_state.keyboard_res = kr;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (!g_state.keyboard_res[i]) {
+            g_state.keyboard_res[i] = kr;
+            break;
+        }
+    }
     if (v >= 4) {
         wl_keyboard_send_repeat_info(kr, 25, 400);
     }
@@ -1022,6 +1361,22 @@ static void bind_data_device_manager(struct wl_client *c, void *data, uint32_t v
     wl_resource_set_implementation(r, &g_ddm_impl, NULL, NULL);
 }
 
+static pid_t spawn_client(const char *bin_path) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        setenv("XDG_RUNTIME_DIR", "/tmp", 1);
+        setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+        setenv("GDK_BACKEND", "wayland", 1);
+        setenv("XCURSOR_PATH", "/usr/share/icons", 1);
+        setenv("XCURSOR_THEME", "default", 1);
+        char *const cargv[] = { (char *)bin_path, NULL };
+        execv(bin_path, cargv);
+        _exit(127);
+    }
+    return pid;
+}
+
 int main(int argc, char **argv) {
     memset(&g_state, 0, sizeof(g_state));
     g_state.fb_fd = -1;
@@ -1042,7 +1397,7 @@ int main(int argc, char **argv) {
     g_state.pointer_y = (int)g_state.fb_h / 2;
 
     if (g_state.demo_mode) {
-        printf("[roket-compositor] Starting GTK 3.24 Wayland window (fb=%ux%u, mapped=%s)...\n",
+        printf("[roket-compositor] Starting multi-window Wayland compositor (fb=%ux%u, mapped=%s)...\n",
                g_state.fb_w, g_state.fb_h, g_state.fb_ptr ? "yes" : "no");
         fflush(stdout);
         redraw_fb();
@@ -1078,29 +1433,30 @@ int main(int argc, char **argv) {
     wl_global_create(g_state.display, &wl_output_interface, 2, NULL, bind_output);
     wl_global_create(g_state.display, &wl_seat_interface, 4, NULL, bind_seat);
     wl_global_create(g_state.display, &xdg_wm_base_interface, 1, NULL, bind_wm_base);
+    wl_global_create(g_state.display, &zwlr_layer_shell_v1_interface, 4, NULL, bind_layer_shell);
 
-    pid_t child = -1;
+    pid_t panel_pid = -1;
+    pid_t demo_pid = -1;
     if (g_state.test_mode || g_state.demo_mode) {
+        const char *panel_bin = getenv("ROKET_PANEL_BIN");
+        if (!panel_bin || !panel_bin[0]) panel_bin = "/bin/roket-panel.elf";
+        if (access(panel_bin, X_OK) == 0) {
+            panel_pid = spawn_client(panel_bin);
+        }
+
         const char *demo_bin = getenv("ROKET_GTK_DEMO_BIN");
         if (!demo_bin || !demo_bin[0]) demo_bin = "/bin/gtk_window_demo.elf";
-
-        child = fork();
-        if (child < 0) {
+        demo_pid = spawn_client(demo_bin);
+        if (demo_pid < 0) {
             fprintf(stderr, "roket-compositor: fork failed\n");
+            if (panel_pid > 0) {
+                kill(panel_pid, SIGTERM);
+                waitpid(panel_pid, NULL, 0);
+            }
             close_input_devices();
             wl_display_destroy(g_state.display);
             fb_close();
             return 4;
-        }
-        if (child == 0) {
-            setenv("XDG_RUNTIME_DIR", "/tmp", 1);
-            setenv("WAYLAND_DISPLAY", "wayland-0", 1);
-            setenv("GDK_BACKEND", "wayland", 1);
-            setenv("XCURSOR_PATH", "/usr/share/icons", 1);
-            setenv("XCURSOR_THEME", "default", 1);
-            char *const cargv[] = { (char *)demo_bin, NULL };
-            execv(demo_bin, cargv);
-            _exit(127);
         }
     }
 
@@ -1114,23 +1470,30 @@ int main(int argc, char **argv) {
             rc = 5;
             break;
         }
-        if (g_state.test_mode && g_state.input_sent && (now_ms() - g_state.input_sent_ms) > 3000u) {
+        if (g_state.test_mode && g_state.input_sent && g_state.layer_committed >= 1 &&
+            (now_ms() - g_state.input_sent_ms) > 3000u) {
             g_state.done = 1;
             break;
         }
         if (g_state.test_mode && (now_ms() - start_ms) > 15000u) {
-            fprintf(stderr, "roket-compositor: timeout waiting for GTK3 wl_shm frame\n");
+            fprintf(stderr, "roket-compositor: timeout (layer=%d, toplevel=%d)\n",
+                    g_state.layer_committed, g_state.toplevel_frames);
             rc = 6;
             break;
         }
-        if (child > 0) {
+        if (panel_pid > 0) {
             int status = 0;
-            pid_t w = waitpid(child, &status, WNOHANG);
-            if (w == child) {
-                child = -1;
+            if (waitpid(panel_pid, &status, WNOHANG) == panel_pid) {
+                panel_pid = -1;
+            }
+        }
+        if (demo_pid > 0) {
+            int status = 0;
+            if (waitpid(demo_pid, &status, WNOHANG) == demo_pid) {
+                demo_pid = -1;
                 if (g_state.demo_mode || (g_state.test_mode && !g_state.done)) {
                     if (g_state.test_mode && !g_state.done) {
-                        fprintf(stderr, "roket-compositor: client exited early (status=%d)\n", status);
+                        fprintf(stderr, "roket-compositor: demo client exited early (status=%d)\n", status);
                         rc = 7;
                     }
                     break;
@@ -1139,22 +1502,27 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (child > 0) {
-        kill(child, SIGTERM);
-        int status = 0;
-        waitpid(child, &status, 0);
-    }
-
+    g_state.done = 1;
     close_input_devices();
     wl_display_destroy(g_state.display);
     unlink("/tmp/wayland-0");
-    free(g_state.win_pixels);
     fb_close();
 
+    if (demo_pid > 0) {
+        kill(demo_pid, SIGTERM);
+        waitpid(demo_pid, NULL, 0);
+    }
+    if (panel_pid > 0) {
+        kill(panel_pid, SIGTERM);
+        waitpid(panel_pid, NULL, 0);
+    }
+
     if (g_state.test_mode) {
-        if (rc == 0 && g_state.frames_committed >= 1 && g_state.last_nonzero_px > 0 && g_state.input_sent) {
-            printf("[TEST:gtk3-wayland-window] PASS (frames=%d, size=%dx%d, non_zero_px=%zu, input=pointer+keyboard)\n",
-                   g_state.frames_committed, g_state.last_w, g_state.last_h, g_state.last_nonzero_px);
+        if (rc == 0 && g_state.layer_committed >= 1 && g_state.toplevel_frames >= 1 &&
+            g_state.toplevel_nonzero_px > 0 && g_state.input_sent) {
+            printf("[TEST:gtk3-wayland-window] PASS (frames=%d, layer=%dx%d, toplevel=%dx%d, input=pointer+keyboard)\n",
+                   g_state.toplevel_frames, g_state.layer_w, g_state.layer_h,
+                   g_state.toplevel_w, g_state.toplevel_h);
             return 0;
         }
         return rc ? rc : 8;

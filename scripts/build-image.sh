@@ -81,6 +81,7 @@ USER_PANGO_TEST_ELF="$USER_LINUX_DIR/pango_test.elf"
 USER_GTK_PREREQS_TEST_ELF="$USER_LINUX_DIR/gtk_prereqs_test.elf"
 USER_GTK3_TEST_ELF="$USER_LINUX_DIR/gtk3_test.elf"
 USER_ROKET_COMPOSITOR_ELF="$USER_LINUX_DIR/roket-compositor.elf"
+USER_ROKET_PANEL_ELF="$USER_LINUX_DIR/roket-panel.elf"
 USER_GTK_WINDOW_DEMO_ELF="$USER_LINUX_DIR/gtk_window_demo.elf"
 USER_XFCE4UI_TEST_ELF="$USER_LINUX_DIR/xfce4ui_test.elf"
 USER_XFCE4_ABOUT_ELF="$USER_LINUX_DIR/xfce4-about.elf"
@@ -468,6 +469,9 @@ if [[ -f "$USER_GLIB_TEST_ELF" ]]; then
     if [[ -f "$USER_ROKET_COMPOSITOR_ELF" ]]; then
         mcopy -i "$UEFI_IMG" "$USER_ROKET_COMPOSITOR_ELF" ::/bin/roket-compositor.elf
     fi
+    if [[ -f "$USER_ROKET_PANEL_ELF" ]]; then
+        mcopy -i "$UEFI_IMG" "$USER_ROKET_PANEL_ELF" ::/bin/roket-panel.elf
+    fi
     if [[ -f "$USER_GTK_WINDOW_DEMO_ELF" ]]; then
         mcopy -i "$UEFI_IMG" "$USER_GTK_WINDOW_DEMO_ELF" ::/bin/gtk_window_demo.elf
     fi
@@ -725,6 +729,9 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             fi
             if [[ -f "$USER_ROKET_COMPOSITOR_ELF" ]]; then
                 cp "$USER_ROKET_COMPOSITOR_ELF" "$ISO_ROOT/bin/roket-compositor.elf"
+            fi
+            if [[ -f "$USER_ROKET_PANEL_ELF" ]]; then
+                cp "$USER_ROKET_PANEL_ELF" "$ISO_ROOT/bin/roket-panel.elf"
             fi
             if [[ -f "$USER_GTK_WINDOW_DEMO_ELF" ]]; then
                 cp "$USER_GTK_WINDOW_DEMO_ELF" "$ISO_ROOT/bin/gtk_window_demo.elf"

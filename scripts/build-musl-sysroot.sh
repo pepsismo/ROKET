@@ -675,21 +675,37 @@ if command -v meson >/dev/null 2>&1; then
                 $GTK3_LIBS -lc \
                 -o "$USER_DIR/gtk3_test.elf"
 
-            echo "[SYSROOT] Compilando roket-compositor.elf y gtk_window_demo.elf..."
+            echo "[SYSROOT] Compilando roket-compositor.elf, roket-panel.elf y gtk_window_demo.elf..."
             XDG_GEN="$BUILD_DIR/xdg-shell-gen"
             mkdir -p "$XDG_GEN"
             XDG_XML="$SYSROOT/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"
+            LAYER_XML="/home/pep/Projects/refs/labwc/protocols/wlr-layer-shell-unstable-v1.xml"
             wayland-scanner server-header "$XDG_XML" "$XDG_GEN/xdg-shell-server-protocol.h"
+            wayland-scanner client-header "$XDG_XML" "$XDG_GEN/xdg-shell-client-protocol.h"
             wayland-scanner private-code "$XDG_XML" "$XDG_GEN/xdg-shell-protocol.c"
+            wayland-scanner server-header "$LAYER_XML" "$XDG_GEN/wlr-layer-shell-unstable-v1-server-protocol.h"
+            wayland-scanner client-header "$LAYER_XML" "$XDG_GEN/wlr-layer-shell-unstable-v1-client-protocol.h"
+            wayland-scanner private-code "$LAYER_XML" "$XDG_GEN/wlr-layer-shell-unstable-v1-protocol.c"
 
             WLS_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags wayland-server xkbcommon)
             WLS_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --libs wayland-server xkbcommon)
             "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie -I"$XDG_GEN" $WLS_CFLAGS \
                 "$ROOT_DIR/userland/desktop/roket_compositor.c" \
                 "$XDG_GEN/xdg-shell-protocol.c" \
+                "$XDG_GEN/wlr-layer-shell-unstable-v1-protocol.c" \
                 -Wl,-rpath-link,"$SYSROOT/usr/lib" \
                 $WLS_LIBS -lc \
                 -o "$USER_DIR/roket-compositor.elf"
+
+            WLC_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags wayland-client)
+            WLC_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --libs wayland-client)
+            "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie -I"$XDG_GEN" $WLC_CFLAGS \
+                "$ROOT_DIR/userland/desktop/roket_panel.c" \
+                "$XDG_GEN/xdg-shell-protocol.c" \
+                "$XDG_GEN/wlr-layer-shell-unstable-v1-protocol.c" \
+                -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+                $WLC_LIBS -lc \
+                -o "$USER_DIR/roket-panel.elf"
 
             "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $GTK3_CFLAGS \
                 "$ROOT_DIR/userland/desktop/gtk_window_demo.c" \
