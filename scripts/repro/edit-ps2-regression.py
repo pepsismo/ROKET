@@ -71,7 +71,12 @@ def sendkey(keys, wait=1.0):
 
 try:
     print("BOOT OK:", wait_for(b"[BOOT] OK", 200), flush=True)
-    drain(3)
+    if wait_for(b"[BOOT] Win32 desktop started", 30):
+        drain(2)
+        sendkey("esc", 2)
+        drain(2)
+    else:
+        drain(2)
     # confirm PS/2 path reaches shell: type pwd <enter>
     for k in ["p","w","d"]:
         sendkey(k, 0.3)

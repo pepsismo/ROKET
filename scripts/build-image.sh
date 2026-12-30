@@ -99,6 +99,7 @@ USER_ROKET_EXT_DLL="$USER_LINUX_DIR/roket_ext.dll"
 USER_MSVCRT_DLL="$USER_LINUX_DIR/msvcrt.dll"
 USER_WIN_STD_EXE="$USER_LINUX_DIR/win_std_app.exe"
 USER_WIN_GFX_EXE="$USER_LINUX_DIR/win_gfx.exe"
+USER_TOPBAR_EXE="$USER_LINUX_DIR/topbar.exe"
 USER_WIN_NET_EXE="$USER_LINUX_DIR/win_net.exe"
 USER_WIN_SYSINFO_EXE="$USER_LINUX_DIR/sysinfo.exe"
 USER_WIN_REG_EXE="$USER_LINUX_DIR/reg.exe"
@@ -252,6 +253,10 @@ done
     -Wl,--dynamicbase \
     -o "$USER_WIN_GFX_EXE" "$ROOT_DIR/userland/tests/windows/win_gfx.c" \
     "$USER_LINUX_DIR/libuser32.a" "$USER_LINUX_DIR/libgdi32.a" "$USER_LINUX_DIR/libkernel32.a"
+"$MINGW_CC" -O2 -nostdlib -fno-builtin -fno-stack-protector -e _start \
+    -Wl,--dynamicbase \
+    -o "$USER_TOPBAR_EXE" "$ROOT_DIR/userland/windows/topbar.c" \
+    "$USER_LINUX_DIR/libuser32.a" "$USER_LINUX_DIR/libgdi32.a" "$USER_LINUX_DIR/libkernel32.a"
 "$MINGW_CC" -O2 -nostdlib -fno-stack-protector -e _start \
     -Wl,--dynamicbase \
     -o "$USER_WIN_NET_EXE" "$ROOT_DIR/userland/tests/windows/win_net.c" \
@@ -372,7 +377,7 @@ mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
     ::/var ::/var/lib ::/var/lib/dbus \
     ::/run ::/run/dbus \
     ::/Library ::/Library/LaunchDaemons ::/home ::/home/roket \
-    ::/c ::/c/Windows ::/c/Windows/System32 ::/c/Windows/System32/config "::/c/Program Files" ::/c/Users ::/c/Users/roket ::/c/Temp
+    ::/c ::/c/Windows ::/c/Windows/System32 ::/c/Windows/System32/config "::/c/Program Files" "::/c/Program Files/topbar" ::/c/Users ::/c/Users/roket ::/c/Temp
 
 # /boot: exclusivamente bootloader y kernel
 mcopy -i "$UEFI_IMG" "$LIMINE_DIR/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
@@ -716,6 +721,8 @@ mcopy -i "$UEFI_IMG" "$USER_WIN_EXE" ::/c/Windows/System32/hello_win.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN32_EXE" ::/c/Windows/System32/win32_app.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_STD_EXE" ::/c/Windows/System32/win_std_app.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_GFX_EXE" ::/c/Windows/System32/win_gfx.exe
+mcopy -i "$UEFI_IMG" "$USER_TOPBAR_EXE" "::/c/Program Files/topbar/topbar.exe"
+mcopy -i "$UEFI_IMG" "$USER_TOPBAR_EXE" ::/c/Windows/System32/topbar.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_NET_EXE" ::/c/Windows/System32/win_net.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_SYSINFO_EXE" ::/c/Windows/System32/sysinfo.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_REG_EXE" ::/c/Windows/System32/reg.exe
@@ -749,7 +756,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             "$ISO_ROOT/etc" "$ISO_ROOT/etc/dbus-1" "$ISO_ROOT/etc/fonts" "$ISO_ROOT/etc/systemd/system" \
             "$ISO_ROOT/run" "$ISO_ROOT/run/dbus" \
             "$ISO_ROOT/Library/LaunchDaemons" "$ISO_ROOT/home/roket" \
-            "$ISO_ROOT/c/Windows/System32/config" "$ISO_ROOT/c/Program Files" \
+            "$ISO_ROOT/c/Windows/System32/config" "$ISO_ROOT/c/Program Files/topbar" \
             "$ISO_ROOT/c/Users/roket" "$ISO_ROOT/c/Temp"
 
         cp "$KERNEL_ELF" "$ISO_ROOT/boot/roket-kernel"
@@ -982,6 +989,8 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_WIN32_EXE" "$ISO_ROOT/c/Windows/System32/win32_app.exe"
         cp "$USER_WIN_STD_EXE" "$ISO_ROOT/c/Windows/System32/win_std_app.exe"
         cp "$USER_WIN_GFX_EXE" "$ISO_ROOT/c/Windows/System32/win_gfx.exe"
+        cp "$USER_TOPBAR_EXE" "$ISO_ROOT/c/Program Files/topbar/topbar.exe"
+        cp "$USER_TOPBAR_EXE" "$ISO_ROOT/c/Windows/System32/topbar.exe"
         cp "$USER_WIN_NET_EXE" "$ISO_ROOT/c/Windows/System32/win_net.exe"
         cp "$USER_WIN_SYSINFO_EXE" "$ISO_ROOT/c/Windows/System32/sysinfo.exe"
         cp "$USER_WIN_REG_EXE" "$ISO_ROOT/c/Windows/System32/reg.exe"

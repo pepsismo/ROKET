@@ -1461,6 +1461,11 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
             puts_raw("[TEST:winrust-reshell] FAIL\n");
             sys_exit(93);
         }
+        char l_topbar_test[] = "topbar --test";
+        if (run_line(l_topbar_test) != 0) {
+            puts_raw("[TEST:win32-desktop] FAIL\n");
+            sys_exit(96);
+        }
         char l_rsshell_dry[] = "rs-shell --dry-run";
         int rsdry_rc = run_line(l_rsshell_dry);
         if (rsdry_rc == 0) {

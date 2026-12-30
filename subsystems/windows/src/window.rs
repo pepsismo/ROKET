@@ -29,6 +29,7 @@ const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_RBUTTONUP: u32 = 0x0205;
 
 const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_POPUP: u32 = 0x8000_0000;
 const CW_USEDEFAULT: i32 = i32::MIN;
 const PM_REMOVE: u32 = 0x0001;
 
@@ -149,6 +150,7 @@ struct WindowRecord {
     w: i32,
     h: i32,
     visible: bool,
+    borderless: bool,
     dirty_paint: bool,
     surface_id: u32,
 }
@@ -167,6 +169,7 @@ impl WindowRecord {
             w: 0,
             h: 0,
             visible: false,
+            borderless: false,
             dirty_paint: false,
             surface_id: 0,
         }
@@ -174,15 +177,23 @@ impl WindowRecord {
 
     #[inline]
     fn client_origin(&self) -> (i32, i32) {
-        (self.x + BORDER_W, self.y + TITLE_BAR_H + BORDER_W)
+        if self.borderless {
+            (self.x, self.y)
+        } else {
+            (self.x + BORDER_W, self.y + TITLE_BAR_H + BORDER_W)
+        }
     }
 
     #[inline]
     fn client_size(&self) -> (i32, i32) {
-        (
-            (self.w - BORDER_W * 2).max(1),
-            (self.h - TITLE_BAR_H - BORDER_W * 2).max(1),
-        )
+        if self.borderless {
+            (self.w.max(1), self.h.max(1))
+        } else {
+            (
+                (self.w - BORDER_W * 2).max(1),
+                (self.h - TITLE_BAR_H - BORDER_W * 2).max(1),
+            )
+        }
     }
 }
 
@@ -367,6 +378,10 @@ fn paint_window_chrome(ops: &dyn SyscallHost, win: &WindowRecord) {
     let uy = win.y.max(0) as u32;
     let uw = win.w as u32;
     let uh = win.h as u32;
+    if win.borderless {
+        let _ = ops.draw_rect(ux, uy, uw, uh, win.bg_rgb);
+        return;
+    }
     // Outer frame
     let _ = ops.draw_rect(ux, uy, uw, uh, 0x00CBD5E1);
     // Title bar
@@ -583,6 +598,7 @@ pub fn u32_create_window_ex_a(
         h = 180;
     }
     let visible = ((style_raw as u32) & WS_VISIBLE) != 0;
+    let borderless = ((style_raw as u32) & WS_POPUP) != 0;
     let now = ops.monotonic_ms() as u32;
     let (mx, my, _) = ops.poll_pointer_state();
     let pid = ops.current_pid();
@@ -616,6 +632,7 @@ pub fn u32_create_window_ex_a(
             w,
             h,
             visible,
+            borderless,
             dirty_paint: visible,
             surface_id: 0,
         };
@@ -887,6 +904,37 @@ fn pump_hardware_and_paint_events(ops: &dyn SyscallHost, proc: &mut ProcGuiState
         proc.last_mouse_x = mx;
         proc.last_mouse_y = my;
         proc.last_mouse_btns = btns;
+    }
+
+    // Pump non-blocking keyboard bytes from stdin (handle 0) as `WM_KEYDOWN`
+    // when console is in raw mode (so `ESC` returns immediately without blocking).
+    if ops.console_get_mode(0).map(|(raw, _)| raw).unwrap_or(false) {
+        if let Ok((readable, _)) = ops.poll_handle(0) {
+            if readable {
+                let mut kbuf = [0u8; 4];
+                if let Ok(n) = ops.read_handle(0, &mut kbuf) {
+                    if let Some(win) = proc
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| w.in_use && w.visible)
+                        .copied()
+                    {
+                        for &byte in &kbuf[..n] {
+                            let _ = proc.enqueue(QueuedMsg {
+                                hwnd: win.hwnd,
+                                message: WM_KEYDOWN,
+                                w_param: u64::from(byte),
+                                l_param: 0,
+                                time: now,
+                                pt_x: mx,
+                                pt_y: my,
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Check compositor close-button requests and translate into Win32 WM_CLOSE.
@@ -1936,5 +1984,20 @@ mod gdi2d_tests {
         assert_eq!(null_brush, NULL_BRUSH_HANDLE);
         assert_eq!(null_pen, NULL_PEN_HANDLE);
         assert_eq!(red_pen, PEN_TAG | 0x00FF_0000);
+    }
+
+    #[test]
+    fn borderless_popup_uses_full_window_rect() {
+        let mut w = WindowRecord::empty();
+        w.x = 10;
+        w.y = 20;
+        w.w = 640;
+        w.h = 360;
+        w.borderless = false;
+        assert_eq!(w.client_origin(), (10 + BORDER_W, 20 + TITLE_BAR_H + BORDER_W));
+        assert_eq!(w.client_size(), (640 - BORDER_W * 2, 360 - TITLE_BAR_H - BORDER_W * 2));
+        w.borderless = true;
+        assert_eq!(w.client_origin(), (10, 20));
+        assert_eq!(w.client_size(), (640, 360));
     }
 }
