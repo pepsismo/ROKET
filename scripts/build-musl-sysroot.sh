@@ -605,15 +605,15 @@ if command -v meson >/dev/null 2>&1; then
         strip --strip-unneeded "$USER_DIR/libs/libxkbcommon.so.0" 2>/dev/null || true
     fi
 
-    # wayland-protocols 1.38
-    if [[ ! -f "$SYSROOT/usr/share/pkgconfig/wayland-protocols.pc" ]]; then
+    # wayland-protocols 1.45 (required by libxfce4ui >= 1.45)
+    if ! grep -q "Version: 1.45" "$SYSROOT/usr/share/pkgconfig/wayland-protocols.pc" 2>/dev/null; then
         fetch_and_extract \
-            "https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.38/downloads/wayland-protocols-1.38.tar.xz" \
-            "wayland-protocols-1.38.tar.xz" \
-            "wayland-protocols-1.38"
-        echo "[SYSROOT] Configurando e instalando wayland-protocols 1.38..."
+            "https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.45/downloads/wayland-protocols-1.45.tar.xz" \
+            "wayland-protocols-1.45.tar.xz" \
+            "wayland-protocols-1.45"
+        echo "[SYSROOT] Configurando e instalando wayland-protocols 1.45..."
         rm -rf "$BUILD_DIR/wayland-protocols-build"
-        meson setup "$BUILD_DIR/wayland-protocols-build" "$SRC_GFX/wayland-protocols-1.38" \
+        meson setup "$BUILD_DIR/wayland-protocols-build" "$SRC_GFX/wayland-protocols-1.45" \
             --cross-file "$SYSROOT/meson-cross.ini" \
             --prefix=/usr --buildtype=release -Dtests=false
         ninja -C "$BUILD_DIR/wayland-protocols-build"
@@ -696,6 +696,45 @@ if command -v meson >/dev/null 2>&1; then
                 -Wl,-rpath-link,"$SYSROOT/usr/lib" \
                 $GTK3_LIBS -lc \
                 -o "$USER_DIR/gtk_window_demo.elf"
+        fi
+    fi
+
+    # libxfce4ui 4.21.12-dev (Wayland/GTK3) from ../refs/libxfce4ui
+    XFCE4UI_SRC="/home/pep/Projects/refs/libxfce4ui"
+    XFCE4UI_BUILD="$BUILD_DIR/libxfce4ui-build"
+    if [[ -d "$XFCE4UI_SRC" && -f "$SYSROOT/usr/lib/libgtk-3.so.0" && -f "$SYSROOT/usr/lib/libxfconf-0.so.3" ]]; then
+        if [[ ! -f "$SYSROOT/usr/lib/libxfce4ui-2.so.0" ]]; then
+            echo "[SYSROOT] Configurando y compilando libxfce4ui upstream desde $XFCE4UI_SRC..."
+            rm -rf "$XFCE4UI_BUILD"
+            meson setup "$XFCE4UI_BUILD" "$XFCE4UI_SRC" \
+                --cross-file "$SYSROOT/meson-cross.ini" \
+                --prefix=/usr --libdir=lib --buildtype=release \
+                -Dx11=disabled -Dwayland=enabled -Dsession-management=disabled \
+                -Dlibgtop=disabled -Depoxy=disabled -Dgudev=disabled \
+                -Dintrospection=false -Dvala=disabled -Dgtk-doc=false \
+                -Dvisibility=false -Dkeyboard-library=true
+            ninja -C "$XFCE4UI_BUILD"
+            DESTDIR="$SYSROOT" ninja -C "$XFCE4UI_BUILD" install
+        fi
+        for so in libxfce4ui-2.so.0 libxfce4kbd-private-3.so.0; do
+            if [[ -f "$SYSROOT/usr/lib/$so" ]]; then
+                cp -L "$SYSROOT/usr/lib/$so" "$USER_DIR/libs/$so"
+                strip --strip-unneeded "$USER_DIR/libs/$so" 2>/dev/null || true
+            fi
+        done
+        if [[ -f "$SYSROOT/usr/bin/xfce4-about" ]]; then
+            cp -f "$SYSROOT/usr/bin/xfce4-about" "$USER_DIR/xfce4-about.elf"
+            strip --strip-unneeded "$USER_DIR/xfce4-about.elf" 2>/dev/null || true
+        fi
+        if [[ -f "$SYSROOT/usr/lib/libxfce4ui-2.so.0" ]]; then
+            echo "[SYSROOT] Compilando xfce4ui_test.elf..."
+            XUI_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags libxfce4ui-2 gtk+-3.0)
+            XUI_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --libs libxfce4ui-2 gtk+-3.0)
+            "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $XUI_CFLAGS \
+                "$ROOT_DIR/userland/tests/linux/xfce4ui_test.c" \
+                -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+                $XUI_LIBS -lc \
+                -o "$USER_DIR/xfce4ui_test.elf"
         fi
     fi
 
