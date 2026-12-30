@@ -3,6 +3,8 @@
 typedef void *HWND;
 typedef void *HDC;
 typedef void *HBRUSH;
+typedef void *HPEN;
+typedef void *HBITMAP;
 typedef void *HGDIOBJ;
 typedef void *HINSTANCE;
 typedef void *HICON;
@@ -95,9 +97,47 @@ __declspec(dllimport) HDC BeginPaint(HWND hWnd, PAINTSTRUCT *lpPaint);
 __declspec(dllimport) int EndPaint(HWND hWnd, const PAINTSTRUCT *lpPaint);
 __declspec(dllimport) int InvalidateRect(HWND hWnd, const RECT *lpRect, int bErase);
 __declspec(dllimport) int GetClientRect(HWND hWnd, RECT *lpRect);
+typedef struct {
+    uint32_t biSize;
+    int32_t  biWidth;
+    int32_t  biHeight;
+    uint16_t biPlanes;
+    uint16_t biBitCount;
+    uint32_t biCompression;
+    uint32_t biSizeImage;
+    int32_t  biXPelsPerMeter;
+    int32_t  biYPelsPerMeter;
+    uint32_t biClrUsed;
+    uint32_t biClrImportant;
+} BITMAPINFOHEADER;
+
+typedef struct {
+    BITMAPINFOHEADER bmiHeader;
+    uint32_t bmiColors[1];
+} BITMAPINFO;
+
+#define WHITE_BRUSH 0
+#define BLACK_PEN   7
+#define PS_SOLID    0
+#define SRCCOPY     0x00CC0020u
+#define DT_CENTER   0x00000001u
+#define DT_VCENTER  0x00000004u
+
 __declspec(dllimport) int GetCursorPos(POINT *lpPoint);
+__declspec(dllimport) int DrawTextA(HDC hdc, const char *lpchText, int cchText, RECT *lprc, uint32_t format);
 
 __declspec(dllimport) HBRUSH CreateSolidBrush(COLORREF color);
+__declspec(dllimport) HPEN CreatePen(int iStyle, int cWidth, COLORREF color);
+__declspec(dllimport) HGDIOBJ SelectObject(HDC hdc, HGDIOBJ h);
+__declspec(dllimport) HGDIOBJ GetStockObject(int i);
+__declspec(dllimport) int MoveToEx(HDC hdc, int x, int y, POINT *lppt);
+__declspec(dllimport) int LineTo(HDC hdc, int x, int y);
+__declspec(dllimport) int Rectangle(HDC hdc, int left, int top, int right, int bottom);
+__declspec(dllimport) COLORREF SetPixel(HDC hdc, int x, int y, COLORREF color);
+__declspec(dllimport) HDC CreateCompatibleDC(HDC hdc);
+__declspec(dllimport) int DeleteDC(HDC hdc);
+__declspec(dllimport) HBITMAP CreateDIBSection(HDC hdc, const BITMAPINFO *pbmi, uint32_t usage, void **ppvBits, HANDLE hSection, uint32_t offset);
+__declspec(dllimport) int BitBlt(HDC hdc, int x, int y, int cx, int cy, HDC hdcSrc, int x1, int y1, uint32_t rop);
 __declspec(dllimport) int DeleteObject(HGDIOBJ ho);
 __declspec(dllimport) COLORREF SetTextColor(HDC hdc, COLORREF color);
 __declspec(dllimport) COLORREF SetBkColor(HDC hdc, COLORREF color);
@@ -137,6 +177,50 @@ static LRESULT roket_wnd_proc(HWND hwnd, uint32_t msg, uint64_t wp, int64_t lp) 
         SetTextColor(hdc, RGB(255, 255, 255));
         const char txt[] = "WndProc OK";
         if (!TextOutA(hdc, 18, 22, txt, (int)(sizeof(txt) - 1))) ExitProcess(32);
+
+        /* Extended GDI 2D: Pen, StockObject, Rectangle, MoveToEx/LineTo, SetPixel, DrawTextA */
+        HBRUSH rbr = CreateSolidBrush(RGB(226, 232, 240));
+        HPEN rpen = CreatePen(PS_SOLID, 1, RGB(59, 130, 246));
+        HGDIOBJ old_br = SelectObject(hdc, rbr);
+        HGDIOBJ old_pen = SelectObject(hdc, rpen);
+        if (!Rectangle(hdc, 10, 54, 150, 110)) ExitProcess(40);
+        POINT prev_pt = {0};
+        if (!MoveToEx(hdc, 12, 56, &prev_pt)) ExitProcess(41);
+        if (!LineTo(hdc, 148, 108)) ExitProcess(42);
+        if (SetPixel(hdc, 20, 64, RGB(239, 68, 68)) == CLR_INVALID) ExitProcess(43);
+        RECT dtrc = { 10, 74, 150, 96 };
+        if (!DrawTextA(hdc, "GDI2D OK", -1, &dtrc, DT_CENTER | DT_VCENTER)) ExitProcess(44);
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        DeleteObject(rbr);
+        DeleteObject(rpen);
+        (void)GetStockObject(WHITE_BRUSH);
+        (void)GetStockObject(BLACK_PEN);
+
+        /* Off-screen DIBSection + BitBlt */
+        HDC mem_dc = CreateCompatibleDC(hdc);
+        if (!mem_dc) ExitProcess(45);
+        BITMAPINFO bmi = {0};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = 32;
+        bmi.bmiHeader.biHeight = -32; /* top-down */
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        void *bits = (void *)0;
+        HBITMAP dib = CreateDIBSection(mem_dc, &bmi, 0, &bits, (HANDLE)0, 0);
+        if (!dib || !bits) ExitProcess(46);
+        uint32_t *px = (uint32_t *)bits;
+        for (int yy = 0; yy < 32; yy++) {
+            for (int xx = 0; xx < 32; xx++) {
+                px[yy * 32 + xx] = (uint32_t)(((xx * 8) << 16) | ((yy * 8) << 8) | 0x80);
+            }
+        }
+        HGDIOBJ old_bm = SelectObject(mem_dc, dib);
+        if (!BitBlt(hdc, 160, 54, 32, 32, mem_dc, 0, 0, SRCCOPY)) ExitProcess(47);
+        SelectObject(mem_dc, old_bm);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+
         if (!EndPaint(hwnd, &ps)) ExitProcess(33);
         g_seen_paint++;
         return 0;
@@ -238,7 +322,7 @@ void win_gfx_main(void) {
     }
 
     HANDLE stdout_h = GetStdHandle((uint32_t)-11);
-    const char msg_ok[] = "[TEST:win32-gdi] PASS (user32+gdi32 WndProc+MsgLoop+BeginPaint+FillRect+TextOutA+GetCursorPos)\n";
+    const char msg_ok[] = "[TEST:win32-gdi] PASS (user32+gdi32 WndProc+MsgLoop+BeginPaint+GDI2D+DIB+BitBlt+DrawTextA)\n";
     uint32_t written = 0;
     WriteFile(stdout_h, msg_ok, (uint32_t)(sizeof(msg_ok) - 1), &written, (void *)0);
     ExitProcess(0);

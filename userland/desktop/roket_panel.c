@@ -97,6 +97,7 @@ static void draw_panel(uint32_t *px, uint32_t w, uint32_t h) {
     draw_button(px, w, h, 6, 66, 0xFF38BDF8u, "THUNAR");
     draw_button(px, w, h, 78, 58, 0xFF34D399u, "ABOUT");
     draw_button(px, w, h, 142, 52, 0xFFFBBF24u, "DEMO");
+    draw_button(px, w, h, 200, 56, 0xFFA78BFAu, "WIN32");
 
     /* Status pill on right */
     if (w > 290) {
@@ -149,6 +150,9 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
     } else if (g_ptr_x >= 142 && g_ptr_x < 194) {
         char *const args[] = { "/bin/gtk_window_demo.elf", NULL };
         launch_app("/bin/gtk_window_demo.elf", args);
+    } else if (g_ptr_x >= 200 && g_ptr_x < 256) {
+        char *const args[] = { "/c/Windows/System32/win_gfx.exe", NULL };
+        launch_app("/c/Windows/System32/win_gfx.exe", args);
     }
 }
 

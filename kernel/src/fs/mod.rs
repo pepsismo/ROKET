@@ -354,6 +354,7 @@ fn open_devfs(rel: &str) -> Result<Arc<dyn KernelObject>, KernelError> {
             }
             Ok(Arc::new(crate::drivers::drm::DrmCardObject::new()))
         }
+        "roket-surfaces" => Ok(Arc::new(crate::drivers::compositor::SurfacesBridgeObject)),
         "input/event0" => Ok(Arc::new(InputEventDeviceObject)),
         other => {
             if let Some(id_str) = other.strip_prefix("input/event") {

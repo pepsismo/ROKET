@@ -1276,3 +1276,665 @@ fn read_stack_u64(ops: &dyn SyscallHost, user_rsp: u64, off: u64) -> Result<u64,
         .map_err(|_| ())?;
     Ok(u64::from_le_bytes(raw))
 }
+
+// ---------------------------------------------------------------------------
+// Extended GDI 2D primitives & DrawTextA (see docs/specs/win32-gdi2d-and-wayland-bridge.md)
+// ---------------------------------------------------------------------------
+
+pub const MEM_HDC_PREFIX: u64 = 0x0004_0000;
+const BRUSH_TAG: u64 = 0x8000_0000;
+const PEN_TAG: u64 = 0x8100_0000;
+const NULL_PEN_HANDLE: u64 = 0x8200_0000;
+const NULL_BRUSH_HANDLE: u64 = 0x8200_0001;
+const DIB_TAG: u64 = 0x8400_0000;
+
+const PS_NULL: u32 = 5;
+const DT_CENTER: u32 = 0x1;
+const DT_VCENTER: u32 = 0x4;
+
+const MAX_GDI_DCS: usize = 16;
+const MAX_DIBS: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+const _: () = assert!(size_of::<BitmapInfoHeader>() == 40);
+const _: () = assert!(offset_of!(BitmapInfoHeader, bi_width) == 4);
+const _: () = assert!(offset_of!(BitmapInfoHeader, bi_height) == 8);
+const _: () = assert!(offset_of!(BitmapInfoHeader, bi_bit_count) == 14);
+const _: () = assert!(offset_of!(BitmapInfoHeader, bi_compression) == 16);
+
+#[derive(Clone, Copy)]
+struct DcState {
+    in_use: bool,
+    pid: u64,
+    hdc: u64,
+    brush: u64,
+    pen: u64,
+    bitmap: u64,
+    cur_x: i32,
+    cur_y: i32,
+}
+
+impl DcState {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            pid: 0,
+            hdc: 0,
+            brush: BRUSH_TAG | 0x00FF_FFFF, // WHITE_BRUSH
+            pen: PEN_TAG,                   // BLACK_PEN
+            bitmap: 0,
+            cur_x: 0,
+            cur_y: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DibSlot {
+    in_use: bool,
+    pid: u64,
+    width: u32,
+    height: u32,
+    top_down: bool,
+    bits_ptr: u64,
+    byte_len: usize,
+}
+
+impl DibSlot {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            pid: 0,
+            width: 0,
+            height: 0,
+            top_down: false,
+            bits_ptr: 0,
+            byte_len: 0,
+        }
+    }
+}
+
+struct GdiExtState {
+    dcs: [DcState; MAX_GDI_DCS],
+    dibs: [DibSlot; MAX_DIBS],
+}
+
+impl GdiExtState {
+    const fn new() -> Self {
+        Self {
+            dcs: [DcState::empty(); MAX_GDI_DCS],
+            dibs: [DibSlot::empty(); MAX_DIBS],
+        }
+    }
+}
+
+static GDI_EXT_LOCK: AtomicBool = AtomicBool::new(false);
+static mut GDI_EXT: GdiExtState = GdiExtState::new();
+
+fn with_gdi_ext<R>(f: impl FnOnce(&mut GdiExtState) -> R) -> R {
+    while GDI_EXT_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        spin_loop();
+    }
+    // SAFETY: Protected by `GDI_EXT_LOCK` spinlock.
+    let res = unsafe { f(&mut *core::ptr::addr_of_mut!(GDI_EXT)) };
+    GDI_EXT_LOCK.store(false, Ordering::Release);
+    res
+}
+
+#[inline]
+fn colorref_to_rgb(colorref: u32) -> u32 {
+    let r = colorref & 0xFF;
+    let g = (colorref >> 8) & 0xFF;
+    let b = (colorref >> 16) & 0xFF;
+    (r << 16) | (g << 8) | b
+}
+
+fn ensure_dc_slot(st: &mut GdiExtState, pid: u64, hdc: u64) -> Option<usize> {
+    if let Some(i) = st.dcs.iter().position(|d| d.in_use && d.pid == pid && d.hdc == hdc) {
+        return Some(i);
+    }
+    if (hdc & !0xFF) == WINDOW_HDC_PREFIX || hdc == SCREEN_HDC {
+        if let Some(i) = st.dcs.iter().position(|d| !d.in_use) {
+            st.dcs[i] = DcState::empty();
+            st.dcs[i].in_use = true;
+            st.dcs[i].pid = pid;
+            st.dcs[i].hdc = hdc;
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn dib_for_hdc(st: &GdiExtState, pid: u64, hdc: u64) -> Option<DibSlot> {
+    let dc = st.dcs.iter().find(|d| d.in_use && d.pid == pid && d.hdc == hdc)?;
+    if (dc.bitmap & 0xFFFF_0000) != DIB_TAG {
+        return None;
+    }
+    let slot = (dc.bitmap & 0xFFFF) as usize;
+    let dib = st.dibs.get(slot)?;
+    if dib.in_use && dib.pid == pid {
+        Some(*dib)
+    } else {
+        None
+    }
+}
+
+fn dib_set_pixel(ops: &dyn SyscallHost, dib: DibSlot, x: i32, y: i32, rgb: u32) {
+    if x < 0 || y < 0 || x >= dib.width as i32 || y >= dib.height as i32 {
+        return;
+    }
+    let row = if dib.top_down {
+        y as usize
+    } else {
+        (dib.height as usize).saturating_sub(1 + y as usize)
+    };
+    let off = (row * (dib.width as usize) + (x as usize)) * 4;
+    if off + 4 <= dib.byte_len {
+        let _ = ops.copy_to_user(dib.bits_ptr.wrapping_add(off as u64), &rgb.to_le_bytes());
+    }
+}
+
+pub fn gdi_create_pen(style: u64, _width: u64, color: u64) -> u64 {
+    if (style as u32) == PS_NULL {
+        NULL_PEN_HANDLE
+    } else {
+        PEN_TAG | u64::from(colorref_to_rgb(color as u32))
+    }
+}
+
+pub fn gdi_get_stock_object(index: u64) -> u64 {
+    match index as u32 {
+        0 => BRUSH_TAG | 0x00FF_FFFF, // WHITE_BRUSH
+        1 => BRUSH_TAG | 0x00C0_C0C0, // LTGRAY_BRUSH
+        2 => BRUSH_TAG | 0x0080_8080, // GRAY_BRUSH
+        3 => BRUSH_TAG | 0x0040_4040, // DKGRAY_BRUSH
+        4 => BRUSH_TAG | 0x0000_0000, // BLACK_BRUSH
+        5 => NULL_BRUSH_HANDLE,       // NULL_BRUSH
+        6 => PEN_TAG | 0x00FF_FFFF,   // WHITE_PEN
+        7 => PEN_TAG | 0x0000_0000,   // BLACK_PEN
+        8 => NULL_PEN_HANDLE,         // NULL_PEN
+        _ => 0,
+    }
+}
+
+pub fn gdi_select_object(ops: &dyn SyscallHost, hdc: u64, hobj: u64) -> u64 {
+    let pid = ops.current_pid();
+    with_gdi_ext(|st| {
+        let Some(idx) = ensure_dc_slot(st, pid, hdc) else {
+            return 0;
+        };
+        let dc = &mut st.dcs[idx];
+        let tag = hobj & 0xFF00_0000;
+        if tag == BRUSH_TAG || hobj == NULL_BRUSH_HANDLE {
+            let prev = dc.brush;
+            dc.brush = hobj;
+            prev
+        } else if tag == PEN_TAG || hobj == NULL_PEN_HANDLE {
+            let prev = dc.pen;
+            dc.pen = hobj;
+            prev
+        } else if tag == DIB_TAG {
+            let prev = dc.bitmap;
+            dc.bitmap = hobj;
+            prev
+        } else {
+            0
+        }
+    })
+}
+
+pub fn gdi_move_to_ex(ops: &dyn SyscallHost, hdc: u64, x: u64, y: u64, prev_pt_ptr: u64) -> u64 {
+    let pid = ops.current_pid();
+    let prev = with_gdi_ext(|st| {
+        let idx = ensure_dc_slot(st, pid, hdc)?;
+        let dc = &mut st.dcs[idx];
+        let old = (dc.cur_x, dc.cur_y);
+        dc.cur_x = x as i32;
+        dc.cur_y = y as i32;
+        Some(old)
+    });
+    let Some((ox, oy)) = prev else {
+        return 0;
+    };
+    if prev_pt_ptr != 0 {
+        let pt = WinPoint { x: ox, y: oy };
+        // SAFETY: `WinPoint` is `#[repr(C)]` (8 bytes) with no padding.
+        let bytes = unsafe {
+            core::slice::from_raw_parts((&pt as *const WinPoint) as *const u8, size_of::<WinPoint>())
+        };
+        let _ = ops.copy_to_user(prev_pt_ptr, bytes);
+    }
+    1
+}
+
+pub fn gdi_line_to(ops: &dyn SyscallHost, hdc: u64, x: u64, y: u64) -> u64 {
+    let pid = ops.current_pid();
+    let x1 = x as i32;
+    let y1 = y as i32;
+    let info = with_gdi_ext(|st| {
+        let idx = ensure_dc_slot(st, pid, hdc)?;
+        let (x0, y0, pen) = (st.dcs[idx].cur_x, st.dcs[idx].cur_y, st.dcs[idx].pen);
+        let dib = dib_for_hdc(st, pid, hdc);
+        st.dcs[idx].cur_x = x1;
+        st.dcs[idx].cur_y = y1;
+        Some((x0, y0, pen, dib))
+    });
+    let Some((x0, y0, pen, dib_opt)) = info else {
+        return 0;
+    };
+    if pen == NULL_PEN_HANDLE {
+        return 1;
+    }
+    let rgb = (pen & 0x00FF_FFFF) as u32;
+    if let Some(dib) = dib_opt {
+        let mut cx = x0;
+        let mut cy = y0;
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        for _ in 0..4096 {
+            dib_set_pixel(ops, dib, cx, cy, rgb);
+            if cx == x1 && cy == y1 {
+                break;
+            }
+            let e2 = err * 2;
+            if e2 >= dy {
+                err += dy;
+                cx += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                cy += sy;
+            }
+        }
+        return 1;
+    }
+    if let Some(sid) = resolve_hdc_surface_id(ops, hdc) {
+        let _ = ops.surface_draw_line(sid, x0, y0, x1, y1, rgb);
+        return 1;
+    }
+    0
+}
+
+pub fn gdi_rectangle(
+    ops: &dyn SyscallHost,
+    hdc: u64,
+    left: u64,
+    top: u64,
+    right: u64,
+    user_rsp: u64,
+) -> u64 {
+    let Ok(bottom_raw) = read_stack_u64(ops, user_rsp, 0x28) else {
+        return 0;
+    };
+    let l = left as i32;
+    let t = top as i32;
+    let r = right as i32;
+    let b = bottom_raw as i32;
+    if r <= l || b <= t {
+        return 0;
+    }
+    let pid = ops.current_pid();
+    let (brush, pen, dib_opt) = with_gdi_ext(|st| {
+        let Some(idx) = ensure_dc_slot(st, pid, hdc) else {
+            return (NULL_BRUSH_HANDLE, NULL_PEN_HANDLE, None);
+        };
+        (
+            st.dcs[idx].brush,
+            st.dcs[idx].pen,
+            dib_for_hdc(st, pid, hdc),
+        )
+    });
+    if let Some(dib) = dib_opt {
+        if brush != NULL_BRUSH_HANDLE {
+            let fill = (brush & 0x00FF_FFFF) as u32;
+            for py in t..b {
+                for px in l..r {
+                    dib_set_pixel(ops, dib, px, py, fill);
+                }
+            }
+        }
+        if pen != NULL_PEN_HANDLE {
+            let edge = (pen & 0x00FF_FFFF) as u32;
+            for px in l..r {
+                dib_set_pixel(ops, dib, px, t, edge);
+                dib_set_pixel(ops, dib, px, b - 1, edge);
+            }
+            for py in t..b {
+                dib_set_pixel(ops, dib, l, py, edge);
+                dib_set_pixel(ops, dib, r - 1, py, edge);
+            }
+        }
+        return 1;
+    }
+    if let Some(sid) = resolve_hdc_surface_id(ops, hdc) {
+        if brush != NULL_BRUSH_HANDLE {
+            let fill = (brush & 0x00FF_FFFF) as u32;
+            let _ = ops.surface_fill_rect(sid, l, t, r - l, b - t, fill);
+        }
+        if pen != NULL_PEN_HANDLE {
+            let edge = (pen & 0x00FF_FFFF) as u32;
+            let _ = ops.surface_draw_line(sid, l, t, r - 1, t, edge);
+            let _ = ops.surface_draw_line(sid, l, b - 1, r - 1, b - 1, edge);
+            let _ = ops.surface_draw_line(sid, l, t, l, b - 1, edge);
+            let _ = ops.surface_draw_line(sid, r - 1, t, r - 1, b - 1, edge);
+        }
+        return 1;
+    }
+    0
+}
+
+pub fn gdi_set_pixel(ops: &dyn SyscallHost, hdc: u64, x: u64, y: u64, color: u64) -> u64 {
+    let px = x as i32;
+    let py = y as i32;
+    let rgb = colorref_to_rgb(color as u32);
+    let pid = ops.current_pid();
+    let dib_opt = with_gdi_ext(|st| dib_for_hdc(st, pid, hdc));
+    if let Some(dib) = dib_opt {
+        dib_set_pixel(ops, dib, px, py, rgb);
+        return color & 0x00FF_FFFF;
+    }
+    if let Some(sid) = resolve_hdc_surface_id(ops, hdc) {
+        let _ = ops.surface_put_pixel(sid, px, py, rgb);
+        return color & 0x00FF_FFFF;
+    }
+    u64::from(u32::MAX)
+}
+
+pub fn gdi_create_compatible_dc(ops: &dyn SyscallHost, _hdc: u64) -> u64 {
+    let pid = ops.current_pid();
+    with_gdi_ext(|st| {
+        let Some(slot) = st.dcs.iter().position(|d| !d.in_use) else {
+            return 0;
+        };
+        let hdc = MEM_HDC_PREFIX | (slot as u64 + 1);
+        st.dcs[slot] = DcState::empty();
+        st.dcs[slot].in_use = true;
+        st.dcs[slot].pid = pid;
+        st.dcs[slot].hdc = hdc;
+        hdc
+    })
+}
+
+pub fn gdi_delete_dc(ops: &dyn SyscallHost, hdc: u64) -> u64 {
+    let pid = ops.current_pid();
+    with_gdi_ext(|st| {
+        if let Some(d) = st
+            .dcs
+            .iter_mut()
+            .find(|d| d.in_use && d.pid == pid && d.hdc == hdc)
+        {
+            *d = DcState::empty();
+            return 1;
+        }
+        0
+    })
+}
+
+pub fn gdi_create_dib_section(
+    ops: &dyn SyscallHost,
+    _hdc: u64,
+    bmi_ptr: u64,
+    _usage: u64,
+    ppv_bits_ptr: u64,
+) -> u64 {
+    if bmi_ptr == 0 || ppv_bits_ptr == 0 {
+        return 0;
+    }
+    let mut hdr = [0u8; size_of::<BitmapInfoHeader>()];
+    if ops.copy_from_user(&mut hdr, bmi_ptr).is_err() {
+        return 0;
+    }
+    let width = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let height_raw = i32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let bit_count = u16::from_le_bytes([hdr[14], hdr[15]]);
+    let top_down = height_raw < 0;
+    let height = height_raw.unsigned_abs();
+    if width <= 0 || width > 2048 || height == 0 || height > 2048 || bit_count != 32 {
+        return 0;
+    }
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let aligned_len = (byte_len + 4095) & !4095;
+    let Ok(bits_va) = ops.reserve_memory(
+        None,
+        aligned_len,
+        crate::MapPerms {
+            read: true,
+            write: true,
+            exec: false,
+        },
+    ) else {
+        return 0;
+    };
+    if ops.commit_memory(bits_va, aligned_len).is_err() {
+        let _ = ops.free_memory(bits_va, aligned_len);
+        return 0;
+    }
+    let pid = ops.current_pid();
+    let Some(slot) = with_gdi_ext(|st| {
+        let s = st.dibs.iter().position(|d| !d.in_use)?;
+        st.dibs[s] = DibSlot {
+            in_use: true,
+            pid,
+            width: width as u32,
+            height,
+            top_down,
+            bits_ptr: bits_va,
+            byte_len,
+        };
+        Some(s)
+    }) else {
+        let _ = ops.free_memory(bits_va, aligned_len);
+        return 0;
+    };
+    let _ = ops.copy_to_user(ppv_bits_ptr, &bits_va.to_le_bytes());
+    DIB_TAG | (slot as u64)
+}
+
+pub fn gdi_bit_blt(
+    ops: &dyn SyscallHost,
+    dst_hdc: u64,
+    dst_x: u64,
+    dst_y: u64,
+    cx: u64,
+    user_rsp: u64,
+) -> u64 {
+    let Ok(cy_raw) = read_stack_u64(ops, user_rsp, 0x28) else {
+        return 0;
+    };
+    let Ok(src_hdc) = read_stack_u64(ops, user_rsp, 0x30) else {
+        return 0;
+    };
+    let Ok(src_x_raw) = read_stack_u64(ops, user_rsp, 0x38) else {
+        return 0;
+    };
+    let Ok(src_y_raw) = read_stack_u64(ops, user_rsp, 0x40) else {
+        return 0;
+    };
+    let w = cx as i32;
+    let h = cy_raw as i32;
+    if w <= 0 || h <= 0 || w > 512 || h > 512 {
+        return 0;
+    }
+    let dx = dst_x as i32;
+    let dy = dst_y as i32;
+    let sx = src_x_raw as i32;
+    let sy = src_y_raw as i32;
+    let pid = ops.current_pid();
+    let (src_dib_opt, dst_dib_opt) = with_gdi_ext(|st| {
+        (dib_for_hdc(st, pid, src_hdc), dib_for_hdc(st, pid, dst_hdc))
+    });
+    let Some(src_dib) = src_dib_opt else {
+        return 0;
+    };
+    let Some(dst_sid) = resolve_hdc_surface_id(ops, dst_hdc) else {
+        if let Some(dst_dib) = dst_dib_opt {
+            let mut px = [0u8; 4];
+            for r in 0..h {
+                let srow = sy + r;
+                if srow < 0 || srow >= src_dib.height as i32 {
+                    continue;
+                }
+                let src_row_idx = if src_dib.top_down {
+                    srow as usize
+                } else {
+                    (src_dib.height as usize).saturating_sub(1 + srow as usize)
+                };
+                for c in 0..w {
+                    let scol = sx + c;
+                    if scol < 0 || scol >= src_dib.width as i32 {
+                        continue;
+                    }
+                    let off = (src_row_idx * (src_dib.width as usize) + (scol as usize)) * 4;
+                    if ops
+                        .copy_from_user(&mut px, src_dib.bits_ptr.wrapping_add(off as u64))
+                        .is_ok()
+                    {
+                        dib_set_pixel(ops, dst_dib, dx + c, dy + r, u32::from_le_bytes(px));
+                    }
+                }
+            }
+            return 1;
+        }
+        return 0;
+    };
+
+    // Blit row-by-row using a small stack buffer to stay strictly `#![no_std]`.
+    let mut row_px = [0u32; 512];
+    let mut row_bytes = [0u8; 512 * 4];
+    let uw = w as usize;
+    for r in 0..h {
+        let srow = sy + r;
+        if srow < 0 || srow >= src_dib.height as i32 {
+            continue;
+        }
+        let src_row_idx = if src_dib.top_down {
+            srow as usize
+        } else {
+            (src_dib.height as usize).saturating_sub(1 + srow as usize)
+        };
+        let sx_clamped = sx.max(0) as usize;
+        let max_cols = (src_dib.width as usize).saturating_sub(sx_clamped).min(uw);
+        if max_cols == 0 {
+            continue;
+        }
+        let off = (src_row_idx * (src_dib.width as usize) + sx_clamped) * 4;
+        let nbytes = max_cols * 4;
+        if ops
+            .copy_from_user(&mut row_bytes[..nbytes], src_dib.bits_ptr.wrapping_add(off as u64))
+            .is_err()
+        {
+            continue;
+        }
+        for c in 0..max_cols {
+            row_px[c] = u32::from_le_bytes([
+                row_bytes[c * 4],
+                row_bytes[c * 4 + 1],
+                row_bytes[c * 4 + 2],
+                row_bytes[c * 4 + 3],
+            ]);
+        }
+        let _ = ops.surface_blit_rect(dst_sid, dx, dy + r, max_cols as u32, 1, &row_px[..max_cols]);
+    }
+    1
+}
+
+pub fn u32_draw_text_a(
+    ops: &dyn SyscallHost,
+    hdc: u64,
+    text_ptr: u64,
+    count_raw: u64,
+    rect_ptr: u64,
+    user_rsp: u64,
+) -> u64 {
+    if text_ptr == 0 || rect_ptr == 0 {
+        return 0;
+    }
+    let format = read_stack_u64(ops, user_rsp, 0x28).unwrap_or(0) as u32;
+    let mut rc_raw = [0u8; 16];
+    if ops.copy_from_user(&mut rc_raw, rect_ptr).is_err() {
+        return 0;
+    }
+    let left = i32::from_le_bytes([rc_raw[0], rc_raw[1], rc_raw[2], rc_raw[3]]);
+    let top = i32::from_le_bytes([rc_raw[4], rc_raw[5], rc_raw[6], rc_raw[7]]);
+    let right = i32::from_le_bytes([rc_raw[8], rc_raw[9], rc_raw[10], rc_raw[11]]);
+    let bottom = i32::from_le_bytes([rc_raw[12], rc_raw[13], rc_raw[14], rc_raw[15]]);
+
+    let mut buf = [0u8; 128];
+    let mut len = 0usize;
+    let max_len = if (count_raw as i32) < 0 {
+        buf.len()
+    } else {
+        (count_raw as usize).min(buf.len())
+    };
+    while len < max_len {
+        let mut b = [0u8; 1];
+        if ops.copy_from_user(&mut b, text_ptr.wrapping_add(len as u64)).is_err() {
+            break;
+        }
+        if (count_raw as i32) < 0 && b[0] == 0 {
+            break;
+        }
+        buf[len] = b[0];
+        len += 1;
+    }
+    let text_w = (len as i32) * 8;
+    let x = if (format & DT_CENTER) != 0 && right > left + text_w {
+        left + (right - left - text_w) / 2
+    } else {
+        left
+    };
+    let y = if (format & DT_VCENTER) != 0 && bottom > top + 8 {
+        top + (bottom - top - 8) / 2
+    } else {
+        top
+    };
+    if let Some(sid) = resolve_hdc_surface_id(ops, hdc) {
+        let _ = ops.surface_draw_text(sid, x, y, &buf[..len], 0x001E_293B, None);
+    } else {
+        let _ = ops.draw_text(x.max(0) as u32, y.max(0) as u32, &buf[..len], 0x001E_293B, None);
+    }
+    8
+}
+
+#[cfg(test)]
+mod gdi2d_tests {
+    use super::*;
+
+    #[test]
+    fn colorref_swaps_red_and_blue() {
+        assert_eq!(colorref_to_rgb(0x0033_2211), 0x0011_2233);
+    }
+
+    #[test]
+    fn pen_and_stock_object_tags_are_distinct() {
+        let white_brush = gdi_get_stock_object(0);
+        let null_brush = gdi_get_stock_object(5);
+        let null_pen = gdi_create_pen(PS_NULL as u64, 1, 0);
+        let red_pen = gdi_create_pen(0, 1, 0x0000_00FF);
+        assert_eq!(white_brush, BRUSH_TAG | 0x00FF_FFFF);
+        assert_eq!(null_brush, NULL_BRUSH_HANDLE);
+        assert_eq!(null_pen, NULL_PEN_HANDLE);
+        assert_eq!(red_pen, PEN_TAG | 0x00FF_0000);
+    }
+}

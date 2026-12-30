@@ -125,6 +125,18 @@ const SSN_U32_INVALIDATE_RECT: u64 = 0x108E;
 const SSN_U32_GET_CLIENT_RECT: u64 = 0x108F;
 const SSN_U32_GET_CURSOR_POS: u64 = 0x1090;
 const SSN_U32_GET_DC: u64 = 0x1091;
+const SSN_GDI_CREATE_PEN: u64 = 0x1092;
+const SSN_GDI_SELECT_OBJECT: u64 = 0x1093;
+const SSN_GDI_GET_STOCK_OBJECT: u64 = 0x1094;
+const SSN_GDI_MOVE_TO_EX: u64 = 0x1095;
+const SSN_GDI_LINE_TO: u64 = 0x1096;
+const SSN_GDI_RECTANGLE: u64 = 0x1097;
+const SSN_GDI_SET_PIXEL: u64 = 0x1098;
+const SSN_GDI_CREATE_COMPATIBLE_DC: u64 = 0x1099;
+const SSN_GDI_DELETE_DC: u64 = 0x109A;
+const SSN_GDI_CREATE_DIB_SECTION: u64 = 0x109B;
+const SSN_GDI_BIT_BLT: u64 = 0x109C;
+const SSN_U32_DRAW_TEXT_A: u64 = 0x109D;
 
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
@@ -4196,6 +4208,18 @@ pub fn dispatch64(
         SSN_U32_GET_CLIENT_RECT => crate::window::u32_get_client_rect(ops, r10, rdx),
         SSN_U32_GET_CURSOR_POS => crate::window::u32_get_cursor_pos(ops, r10),
         SSN_U32_GET_DC => crate::window::u32_get_dc(ops, r10),
+        SSN_GDI_CREATE_PEN => crate::window::gdi_create_pen(r10, rdx, r8),
+        SSN_GDI_SELECT_OBJECT => crate::window::gdi_select_object(ops, r10, rdx),
+        SSN_GDI_GET_STOCK_OBJECT => crate::window::gdi_get_stock_object(r10),
+        SSN_GDI_MOVE_TO_EX => crate::window::gdi_move_to_ex(ops, r10, rdx, r8, r9),
+        SSN_GDI_LINE_TO => crate::window::gdi_line_to(ops, r10, rdx, r8),
+        SSN_GDI_RECTANGLE => crate::window::gdi_rectangle(ops, r10, rdx, r8, r9, user_rsp),
+        SSN_GDI_SET_PIXEL => crate::window::gdi_set_pixel(ops, r10, rdx, r8, r9),
+        SSN_GDI_CREATE_COMPATIBLE_DC => crate::window::gdi_create_compatible_dc(ops, r10),
+        SSN_GDI_DELETE_DC => crate::window::gdi_delete_dc(ops, r10),
+        SSN_GDI_CREATE_DIB_SECTION => crate::window::gdi_create_dib_section(ops, r10, rdx, r8, r9),
+        SSN_GDI_BIT_BLT => crate::window::gdi_bit_blt(ops, r10, rdx, r8, r9, user_rsp),
+        SSN_U32_DRAW_TEXT_A => crate::window::u32_draw_text_a(ops, r10, rdx, r8, r9, user_rsp),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }

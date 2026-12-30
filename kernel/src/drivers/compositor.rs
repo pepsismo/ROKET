@@ -436,6 +436,240 @@ pub fn surface_draw_text(
     Ok(())
 }
 
+pub fn put_surface_pixel(id: u32, x: i32, y: i32, rgb: u32) -> Result<(), KernelError> {
+    let mut c = COMPOSITOR.lock_irqsave();
+    let Some(slot_idx) = c.surfaces.iter().position(|s| s.as_ref().is_some_and(|v| v.id == id)) else {
+        return Err(KernelError::NotFound);
+    };
+    if let Some(s) = c.surfaces[slot_idx].as_mut() {
+        let cx = BORDER_W + x;
+        let cy = TITLE_BAR_H + BORDER_W + y;
+        if cx >= BORDER_W
+            && cy >= TITLE_BAR_H + BORDER_W
+            && cx < (s.w as i32) - BORDER_W
+            && cy < (s.h as i32) - BORDER_W
+        {
+            s.put_pixel(cx, cy, rgb);
+        }
+    }
+    c.composite_all();
+    Ok(())
+}
+
+pub fn draw_surface_line(
+    id: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    rgb: u32,
+) -> Result<(), KernelError> {
+    let mut c = COMPOSITOR.lock_irqsave();
+    let Some(slot_idx) = c.surfaces.iter().position(|s| s.as_ref().is_some_and(|v| v.id == id)) else {
+        return Err(KernelError::NotFound);
+    };
+    if let Some(s) = c.surfaces[slot_idx].as_mut() {
+        let min_x = BORDER_W;
+        let min_y = TITLE_BAR_H + BORDER_W;
+        let max_x = (s.w as i32) - BORDER_W;
+        let max_y = (s.h as i32) - BORDER_W;
+        let mut cx = min_x + x0;
+        let mut cy = min_y + y0;
+        let ex = min_x + x1;
+        let ey = min_y + y1;
+        let dx = (ex - cx).abs();
+        let sx = if cx < ex { 1 } else { -1 };
+        let dy = -(ey - cy).abs();
+        let sy = if cy < ey { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut steps = 0usize;
+        while steps < 8192 {
+            if cx >= min_x && cy >= min_y && cx < max_x && cy < max_y {
+                s.put_pixel(cx, cy, rgb);
+            }
+            if cx == ex && cy == ey {
+                break;
+            }
+            let e2 = err * 2;
+            if e2 >= dy {
+                err += dy;
+                cx += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                cy += sy;
+            }
+            steps += 1;
+        }
+    }
+    c.composite_all();
+    Ok(())
+}
+
+pub fn blit_surface_rect(
+    id: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    pixels: &[u32],
+) -> Result<(), KernelError> {
+    let mut c = COMPOSITOR.lock_irqsave();
+    let Some(slot_idx) = c.surfaces.iter().position(|s| s.as_ref().is_some_and(|v| v.id == id)) else {
+        return Err(KernelError::NotFound);
+    };
+    if let Some(s) = c.surfaces[slot_idx].as_mut() {
+        let min_x = BORDER_W;
+        let min_y = TITLE_BAR_H + BORDER_W;
+        let max_x = (s.w as i32) - BORDER_W;
+        let max_y = (s.h as i32) - BORDER_W;
+        let uw = w as usize;
+        for row in 0..h as usize {
+            let py = min_y + y + row as i32;
+            if py < min_y || py >= max_y {
+                continue;
+            }
+            for col in 0..uw {
+                let px = min_x + x + col as i32;
+                if px < min_x || px >= max_x {
+                    continue;
+                }
+                let idx = row * uw + col;
+                if let Some(&rgb) = pixels.get(idx) {
+                    s.put_pixel(px, py, rgb & 0x00FF_FFFF);
+                }
+            }
+        }
+    }
+    c.composite_all();
+    Ok(())
+}
+
+/// Returns a packed little-endian snapshot of visible surfaces sorted by ascending `z_order`:
+/// `[count: u32]` followed by `[id: u32, x: i32, y: i32, w: u32, h: u32, z_order: u32, pixels...]`
+pub fn snapshot_visible_surfaces() -> Vec<u8> {
+    let c = COMPOSITOR.lock_irqsave();
+    let mut list: Vec<&Surface> = c.surfaces.iter().flatten().filter(|s| s.visible).collect();
+    list.sort_by_key(|s| s.z_order);
+
+    let mut total_bytes = 4usize;
+    for s in &list {
+        total_bytes = total_bytes
+            .saturating_add(24)
+            .saturating_add(s.pixels.len().saturating_mul(4));
+    }
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+    for s in list {
+        out.extend_from_slice(&s.id.to_le_bytes());
+        out.extend_from_slice(&s.x.to_le_bytes());
+        out.extend_from_slice(&s.y.to_le_bytes());
+        out.extend_from_slice(&s.w.to_le_bytes());
+        out.extend_from_slice(&s.h.to_le_bytes());
+        out.extend_from_slice(&s.z_order.to_le_bytes());
+        for &px in &s.pixels {
+            out.extend_from_slice(&px.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Processes a neutral pointer/action command injected from userland compositor bridge.
+/// `kind == 1`: pointer update `(x, y, buttons = arg as u8)` without kernel cursor overlay.
+/// `kind == 2`: request close on surface `id = arg`.
+pub fn inject_pointer_event(kind: u32, arg: u32, x: i32, y: i32) {
+    let mut c = COMPOSITOR.lock_irqsave();
+    match kind {
+        1 => {
+            let buttons = arg as u8;
+            let prev_btns = c.last_buttons;
+            let left_down = (buttons & 1) != 0;
+            let left_pressed = left_down && (prev_btns & 1) == 0;
+            let left_released = !left_down && (prev_btns & 1) != 0;
+            c.last_buttons = buttons;
+            if left_pressed {
+                if let Some((id, region, idx)) = c.hit_test_top(x, y) {
+                    c.raise_idx(idx);
+                    match region {
+                        HitRegion::CloseButton => {
+                            if let Some(s) = c.surfaces[idx].as_mut() {
+                                s.close_requested = true;
+                            }
+                        }
+                        HitRegion::TitleBar => {
+                            if let Some((sx, sy)) = c.surfaces[idx].as_ref().map(|s| (s.x, s.y)) {
+                                c.dragging_id = Some(id);
+                                c.drag_off_x = x - sx;
+                                c.drag_off_y = y - sy;
+                            }
+                        }
+                        HitRegion::Client => {}
+                    }
+                    c.composite_all();
+                }
+            } else if left_down {
+                if let Some(drag_id) = c.dragging_id {
+                    let nx = x - c.drag_off_x;
+                    let ny = y - c.drag_off_y;
+                    if let Some(s) = c.surfaces.iter_mut().flatten().find(|s| s.id == drag_id) {
+                        s.x = nx;
+                        s.y = ny;
+                    }
+                    c.composite_all();
+                }
+            } else if left_released {
+                c.dragging_id = None;
+            }
+        }
+        2 => {
+            if let Some(s) = c.surfaces.iter_mut().flatten().find(|s| s.id == arg) {
+                s.close_requested = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Neutral `/dev/roket-surfaces` bridge object exposed to userland compositors.
+pub struct SurfacesBridgeObject;
+
+impl crate::object::KernelObject for SurfacesBridgeObject {
+    fn kind(&self) -> crate::object::ObjectKind {
+        crate::object::ObjectKind::File
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
+        self.pread(0, buf)
+    }
+
+    fn pread(&self, offset: u64, buf: &mut [u8]) -> Result<usize, KernelError> {
+        let snap = snapshot_visible_surfaces();
+        let off = offset as usize;
+        if off >= snap.len() {
+            return Ok(0);
+        }
+        let n = (snap.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&snap[off..off + n]);
+        Ok(n)
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, KernelError> {
+        if buf.len() < 16 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let kind = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let arg = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let x = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let y = i32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        inject_pointer_event(kind, arg, x, y);
+        Ok(16)
+    }
+
+    fn is_writable_file(&self) -> bool {
+        true
+    }
+}
+
 pub fn hit_test(x: i32, y: i32) -> Option<(u32, HitRegion)> {
     COMPOSITOR.lock_irqsave().hit_test_top(x, y).map(|(id, r, _)| (id, r))
 }

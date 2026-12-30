@@ -286,6 +286,37 @@ pub trait SyscallHost {
     ) -> Result<(), HostError> {
         Err(HostError::NotSupported)
     }
+    fn surface_put_pixel(
+        &self,
+        _surface_id: u32,
+        _x: i32,
+        _y: i32,
+        _rgb: u32,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn surface_draw_line(
+        &self,
+        _surface_id: u32,
+        _x0: i32,
+        _y0: i32,
+        _x1: i32,
+        _y1: i32,
+        _rgb: u32,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn surface_blit_rect(
+        &self,
+        _surface_id: u32,
+        _x: i32,
+        _y: i32,
+        _w: u32,
+        _h: u32,
+        _pixels: &[u32],
+    ) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
     fn take_surface_close_request(&self, _surface_id: u32) -> bool {
         false
     }

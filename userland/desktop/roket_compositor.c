@@ -170,6 +170,11 @@ struct compositor_state {
     int kms_flip_pending;
     struct wl_event_source *drm_ev_src;
 
+    int ksurf_fd;
+    uint8_t *ksurf_buf;
+    size_t ksurf_cap;
+    uint32_t ksurf_buttons;
+
     int input_fds[MAX_INPUT_FDS];
     struct wl_event_source *input_srcs[MAX_INPUT_FDS];
     int input_count;
@@ -609,6 +614,83 @@ static void draw_cursor(volatile uint32_t *fb, int cx, int cy) {
     }
 }
 
+static void ksurf_open(void) {
+    g_state.ksurf_fd = -1;
+    g_state.ksurf_buf = NULL;
+    g_state.ksurf_cap = 0;
+    g_state.ksurf_buttons = 0;
+    int fd = open("/dev/roket-surfaces", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t cap = 1024 * 1024;
+    uint8_t *buf = malloc(cap);
+    if (!buf) {
+        close(fd);
+        return;
+    }
+    g_state.ksurf_fd = fd;
+    g_state.ksurf_buf = buf;
+    g_state.ksurf_cap = cap;
+}
+
+static void ksurf_close(void) {
+    if (g_state.ksurf_fd >= 0) {
+        close(g_state.ksurf_fd);
+        g_state.ksurf_fd = -1;
+    }
+    free(g_state.ksurf_buf);
+    g_state.ksurf_buf = NULL;
+    g_state.ksurf_cap = 0;
+}
+
+static void ksurf_inject_pointer(uint32_t buttons, int x, int y) {
+    if (g_state.ksurf_fd < 0) return;
+    struct {
+        uint32_t kind;
+        uint32_t arg;
+        int32_t x;
+        int32_t y;
+    } cmd = { 1u, buttons, (int32_t)x, (int32_t)y };
+    ssize_t _w = write(g_state.ksurf_fd, &cmd, sizeof(cmd));
+    (void)_w;
+}
+
+static void blit_kernel_surfaces(volatile uint32_t *fb) {
+    if (g_state.ksurf_fd < 0 || !g_state.ksurf_buf) return;
+    ssize_t n = pread(g_state.ksurf_fd, g_state.ksurf_buf, g_state.ksurf_cap, 0);
+    if (n < 4) return;
+    size_t off = 0;
+    uint32_t count = 0;
+    memcpy(&count, g_state.ksurf_buf + off, 4);
+    off += 4;
+    for (uint32_t i = 0; i < count && off + 24 <= (size_t)n; i++) {
+        uint32_t id = 0, w = 0, h = 0, z = 0;
+        int32_t sx = 0, sy = 0;
+        memcpy(&id, g_state.ksurf_buf + off, 4);
+        memcpy(&sx, g_state.ksurf_buf + off + 4, 4);
+        memcpy(&sy, g_state.ksurf_buf + off + 8, 4);
+        memcpy(&w, g_state.ksurf_buf + off + 12, 4);
+        memcpy(&h, g_state.ksurf_buf + off + 16, 4);
+        memcpy(&z, g_state.ksurf_buf + off + 20, 4);
+        (void)id; (void)z;
+        off += 24;
+        size_t px_bytes = (size_t)w * (size_t)h * 4u;
+        if (off + px_bytes > (size_t)n) break;
+        const uint32_t *src = (const uint32_t *)(g_state.ksurf_buf + off);
+        for (uint32_t dy = 0; dy < h; dy++) {
+            int py = sy + (int)dy;
+            if (py < 0 || py >= (int)g_state.fb_h) continue;
+            volatile uint32_t *dst_row = fb + (size_t)py * g_state.fb_stride_px;
+            const uint32_t *src_row = src + (size_t)dy * w;
+            for (uint32_t dx = 0; dx < w; dx++) {
+                int px = sx + (int)dx;
+                if (px < 0 || px >= (int)g_state.fb_w) continue;
+                dst_row[px] = src_row[dx] & 0x00FFFFFFu;
+            }
+        }
+        off += px_bytes;
+    }
+}
+
 static void redraw_fb(void) {
     if (!g_state.fb_ptr) return;
     volatile uint32_t *fb = g_state.fb_ptr;
@@ -629,6 +711,8 @@ static void redraw_fb(void) {
             blit_surface(fb, s);
         }
     }
+    /* 2b. Neutral kernel surfaces (e.g. Win32 PE32+ windows via /dev/roket-surfaces) */
+    blit_kernel_surfaces(fb);
     /* 3. TOP & OVERLAY layers */
     for (int i = 0; i < g_state.surface_count; i++) {
         struct compositor_surface *s = g_state.surfaces[i];
@@ -786,15 +870,26 @@ static int on_input_event(int fd, uint32_t mask, void *data) {
                     if (g_state.drag_surf->y < 24) g_state.drag_surf->y = 24;
                 } else {
                     pointer_update_focus_and_motion(t_ms);
+                    if (!g_state.pointer_focus_surf && g_state.ksurf_fd >= 0) {
+                        ksurf_inject_pointer(g_state.ksurf_buttons, g_state.pointer_x, g_state.pointer_y);
+                    }
                 }
                 need_redraw = 1;
             } else if (type == EV_KEY) {
                 if (code == BTN_LEFT || code == BTN_RIGHT || code == BTN_MIDDLE) {
+                    if (code == BTN_LEFT) {
+                        if (val != 0) g_state.ksurf_buttons |= 1u;
+                        else g_state.ksurf_buttons &= ~1u;
+                    }
                     if (code == BTN_LEFT && val == 0 && g_state.drag_surf) {
                         g_state.drag_surf = NULL;
                     }
                     pointer_update_focus_and_motion(t_ms);
                     struct compositor_surface *focus = g_state.pointer_focus_surf;
+                    if (!focus && g_state.ksurf_fd >= 0) {
+                        ksurf_inject_pointer(g_state.ksurf_buttons, g_state.pointer_x, g_state.pointer_y);
+                        need_redraw = 1;
+                    }
                     if (code == BTN_LEFT && val != 0 && focus && focus->role == ROLE_TOPLEVEL) {
                         raise_surface(focus);
                         set_kb_focus(focus);
@@ -1786,6 +1881,7 @@ int main(int argc, char **argv) {
     unlink("/tmp/wayland-0");
 
     fb_open();
+    ksurf_open();
     g_state.pointer_x = (int)g_state.fb_w / 2;
     g_state.pointer_y = (int)g_state.fb_h / 2;
 
@@ -1907,6 +2003,7 @@ int main(int argc, char **argv) {
     close_input_devices();
     wl_display_destroy(g_state.display);
     unlink("/tmp/wayland-0");
+    ksurf_close();
     fb_close();
 
     stop_child(&demo_pid);

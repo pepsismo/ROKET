@@ -538,7 +538,7 @@ const KERNEL32_EXPORTS: [(&str, u64); 78] = [
     ("GetConsoleScreenBufferInfo", 0xA50),
 ];
 
-const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 17] = [
+const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 18] = [
     ("GetDC", 0x1091, 0x300),
     ("RegisterClassExA", 0x1080, 0xAB0),
     ("CreateWindowExA", 0x1081, 0xAC0),
@@ -556,9 +556,10 @@ const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 17] = [
     ("InvalidateRect", 0x108E, 0xB80),
     ("GetClientRect", 0x108F, 0xB90),
     ("GetCursorPos", 0x1090, 0xBA0),
+    ("DrawTextA", 0x109D, 0xCB0),
 ];
 
-const USER32_EXPORTS: [(&str, u64); 20] = [
+const USER32_EXPORTS: [(&str, u64); 21] = [
     ("GetDC", 0x300),
     ("ReleaseDC", 0x310),
     ("FillRect", 0x320),
@@ -579,22 +580,45 @@ const USER32_EXPORTS: [(&str, u64); 20] = [
     ("GetClientRect", 0xB90),
     ("GetCursorPos", 0xBA0),
     ("DispatchMessageA", 0xBB0),
+    ("DrawTextA", 0xCB0),
 ];
 
-const GDI32_SYSCALL_EXPORTS: [(&str, u32, u64); 4] = [
+const GDI32_SYSCALL_EXPORTS: [(&str, u32, u64); 15] = [
     ("SetTextColor", 0x1002, 0x370),
     ("SetBkColor", 0x1003, 0x380),
     ("SetBkMode", 0x1004, 0x390),
     ("TextOutA", 0x1005, 0x3A0),
+    ("CreatePen", 0x1092, 0xC00),
+    ("SelectObject", 0x1093, 0xC10),
+    ("GetStockObject", 0x1094, 0xC20),
+    ("MoveToEx", 0x1095, 0xC30),
+    ("LineTo", 0x1096, 0xC40),
+    ("Rectangle", 0x1097, 0xC50),
+    ("SetPixel", 0x1098, 0xC60),
+    ("CreateCompatibleDC", 0x1099, 0xC70),
+    ("DeleteDC", 0x109A, 0xC80),
+    ("CreateDIBSection", 0x109B, 0xC90),
+    ("BitBlt", 0x109C, 0xCA0),
 ];
 
-const GDI32_EXPORTS: [(&str, u64); 6] = [
+const GDI32_EXPORTS: [(&str, u64); 17] = [
     ("CreateSolidBrush", 0x340),
     ("DeleteObject", 0x360),
     ("SetTextColor", 0x370),
     ("SetBkColor", 0x380),
     ("SetBkMode", 0x390),
     ("TextOutA", 0x3A0),
+    ("CreatePen", 0xC00),
+    ("SelectObject", 0xC10),
+    ("GetStockObject", 0xC20),
+    ("MoveToEx", 0xC30),
+    ("LineTo", 0xC40),
+    ("Rectangle", 0xC50),
+    ("SetPixel", 0xC60),
+    ("CreateCompatibleDC", 0xC70),
+    ("DeleteDC", 0xC80),
+    ("CreateDIBSection", 0xC90),
+    ("BitBlt", 0xCA0),
 ];
 
 /// Emits Win64 Ring 3 syscall stubs for `ntdll.dll` (`0x00..0x60`) and minimal

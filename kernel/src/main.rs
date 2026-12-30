@@ -4529,6 +4529,43 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
             .map_err(map_kernel_err_win)
     }
 
+    fn surface_put_pixel(
+        &self,
+        surface_id: u32,
+        x: i32,
+        y: i32,
+        rgb: u32,
+    ) -> Result<(), roket_windows::HostError> {
+        drivers::compositor::put_surface_pixel(surface_id, x, y, rgb)
+            .map_err(map_kernel_err_win)
+    }
+
+    fn surface_draw_line(
+        &self,
+        surface_id: u32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        rgb: u32,
+    ) -> Result<(), roket_windows::HostError> {
+        drivers::compositor::draw_surface_line(surface_id, x0, y0, x1, y1, rgb)
+            .map_err(map_kernel_err_win)
+    }
+
+    fn surface_blit_rect(
+        &self,
+        surface_id: u32,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        pixels: &[u32],
+    ) -> Result<(), roket_windows::HostError> {
+        drivers::compositor::blit_surface_rect(surface_id, x, y, w, h, pixels)
+            .map_err(map_kernel_err_win)
+    }
+
     fn take_surface_close_request(&self, surface_id: u32) -> bool {
         drivers::compositor::take_close_requested(surface_id)
     }

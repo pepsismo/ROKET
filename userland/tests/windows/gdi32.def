@@ -6,3 +6,14 @@ EXPORTS
     SetBkColor
     SetBkMode
     TextOutA
+    CreatePen
+    SelectObject
+    GetStockObject
+    MoveToEx
+    LineTo
+    Rectangle
+    SetPixel
+    CreateCompatibleDC
+    DeleteDC
+    CreateDIBSection
+    BitBlt
