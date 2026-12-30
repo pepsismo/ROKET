@@ -71,6 +71,9 @@ USER_DBUS_ELF="$USER_LINUX_DIR/dbus-daemon.elf"
 USER_SERVICES_TEST_ELF="$USER_LINUX_DIR/services_test.elf"
 USER_LIBMUSL_DEMO_SO="$USER_LINUX_DIR/libmusl_demo.so"
 USER_MUSL_DYN_TEST_ELF="$USER_LINUX_DIR/musl_dyn_test.elf"
+USER_SEATD_UPSTREAM_ELF="$USER_LINUX_DIR/seatd-upstream.elf"
+USER_LIBSEAT_TEST_ELF="$USER_LINUX_DIR/libseat_test.elf"
+SYSROOT_MUSL="$BUILD_DIR/sysroot-musl"
 MUSL_SRC_DIR="/home/pep/Projects/refs/musl"
 MUSL_BUILD_DIR="$BUILD_DIR/musl-build"
 USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
@@ -192,6 +195,7 @@ if [[ -d "$MUSL_SRC_DIR" ]]; then
         -L"$MUSL_BUILD_DIR/lib" -lc \
         -o "$USER_MUSL_DYN_TEST_ELF"
 fi
+"$ROOT_DIR/scripts/build-musl-sysroot.sh"
 
 MINGW_CC="$(command -v x86_64-w64-mingw32-gcc || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-gcc)"
 MINGW_DLLTOOL="$(command -v x86_64-w64-mingw32-dlltool || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-dlltool)"
@@ -384,6 +388,11 @@ if [[ -f "$MUSL_BUILD_DIR/lib/libc.so" ]]; then
     mcopy -i "$UEFI_IMG" "$USER_LIBMUSL_DEMO_SO" ::/usr/lib/libmusl_demo.so
     mcopy -i "$UEFI_IMG" "$USER_MUSL_DYN_TEST_ELF" ::/bin/musl_dyn_test.elf
 fi
+if [[ -f "$SYSROOT_MUSL/usr/lib/libseat.so.1" ]]; then
+    mcopy -i "$UEFI_IMG" "$SYSROOT_MUSL/usr/lib/libseat.so.1" ::/usr/lib/libseat.so.1
+    mcopy -i "$UEFI_IMG" "$USER_SEATD_UPSTREAM_ELF" ::/bin/seatd-upstream.elf
+    mcopy -i "$UEFI_IMG" "$USER_LIBSEAT_TEST_ELF" ::/bin/libseat_test.elf
+fi
 cat > "$BUILD_DIR/seatd.service" << 'EOF'
 [Unit]
 Description=Roket Seat Management Daemon
@@ -538,6 +547,11 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             cp "$BUILD_DIR/ld-musl-x86_64.path" "$ISO_ROOT/etc/ld-musl-x86_64.path"
             cp "$USER_LIBMUSL_DEMO_SO" "$ISO_ROOT/usr/lib/libmusl_demo.so"
             cp "$USER_MUSL_DYN_TEST_ELF" "$ISO_ROOT/bin/musl_dyn_test.elf"
+        fi
+        if [[ -f "$SYSROOT_MUSL/usr/lib/libseat.so.1" ]]; then
+            cp "$SYSROOT_MUSL/usr/lib/libseat.so.1" "$ISO_ROOT/usr/lib/libseat.so.1"
+            cp "$USER_SEATD_UPSTREAM_ELF" "$ISO_ROOT/bin/seatd-upstream.elf"
+            cp "$USER_LIBSEAT_TEST_ELF" "$ISO_ROOT/bin/libseat_test.elf"
         fi
         cp "$BUILD_DIR/roket-motd.service" "$ISO_ROOT/etc/systemd/system/roket-motd.service"
         cp "$BUILD_DIR/roket-wayland.service" "$ISO_ROOT/etc/systemd/system/roket-wayland.service"

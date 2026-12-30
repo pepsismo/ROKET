@@ -126,6 +126,16 @@ const SYS_ACCEPT4: u64 = 288;
 const SYS_SENDMSG: u64 = 46;
 const SYS_RECVMSG: u64 = 47;
 const SYS_SOCKETPAIR: u64 = 53;
+const SYS_SETSOCKOPT: u64 = 54;
+const SYS_GETSOCKOPT: u64 = 55;
+const SYS_CHMOD: u64 = 90;
+const SYS_FCHMOD: u64 = 91;
+const SYS_CHOWN: u64 = 92;
+const SYS_FCHOWN: u64 = 93;
+const SYS_UMASK: u64 = 95;
+const SYS_GETPPID: u64 = 110;
+const SYS_GETPGRP: u64 = 111;
+const SYS_SETSID: u64 = 112;
 const SYS_MEMFD_CREATE: u64 = 319;
 const AF_UNIX: u64 = 1;
 const SOL_SOCKET: i32 = 1;
@@ -1832,7 +1842,15 @@ fn sys_socket(ops: &dyn SyscallHost, domain: u64, ty: u64, proto: u64) -> i64 {
             return -EINVAL;
         }
         return match ops.socket_create(SocketKind::UnixStream) {
-            Ok(fd) => i64::from(fd),
+            Ok(fd) => {
+                if (ty & SOCK_CLOEXEC) != 0 {
+                    let _ = ops.set_cloexec(fd, true);
+                }
+                if (ty & SOCK_NONBLOCK) != 0 {
+                    let _ = ops.set_handle_flags(fd, true, false);
+                }
+                i64::from(fd)
+            }
             Err(err) => to_neg_errno(err),
         };
     }
@@ -1960,6 +1978,74 @@ const _: () = assert!(offset_of!(MsgHdr64, msg_controllen) == 40);
 const _: () = assert!(size_of::<CMsgHdr64>() == 16);
 const _: () = assert!(offset_of!(CMsgHdr64, cmsg_level) == 8);
 const _: () = assert!(offset_of!(CMsgHdr64, cmsg_type) == 12);
+
+fn sys_getsockopt(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    level: u64,
+    optname: u64,
+    optval_ptr: u64,
+    optlen_ptr: u64,
+) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    if ops.stat_handle(fd).is_err() {
+        return -EBADF;
+    }
+    if optval_ptr == 0 || optlen_ptr == 0 {
+        return -EFAULT;
+    }
+    let mut len_raw = [0u8; 4];
+    if let Err(err) = ops.copy_from_user(&mut len_raw, optlen_ptr) {
+        return to_neg_errno(err);
+    }
+    let cap = u32::from_le_bytes(len_raw) as usize;
+    const SO_TYPE: u64 = 3;
+    const SO_ERROR: u64 = 4;
+    const SO_PEERCRED: u64 = 17;
+    if level == SOL_SOCKET as u64 {
+        match optname {
+            SO_TYPE => {
+                if cap < 4 {
+                    return -EINVAL;
+                }
+                if let Err(err) = ops.copy_to_user(optval_ptr, &1u32.to_le_bytes()) {
+                    return to_neg_errno(err);
+                }
+                let _ = ops.copy_to_user(optlen_ptr, &4u32.to_le_bytes());
+                return 0;
+            }
+            SO_ERROR => {
+                if cap < 4 {
+                    return -EINVAL;
+                }
+                if let Err(err) = ops.copy_to_user(optval_ptr, &0u32.to_le_bytes()) {
+                    return to_neg_errno(err);
+                }
+                let _ = ops.copy_to_user(optlen_ptr, &4u32.to_le_bytes());
+                return 0;
+            }
+            SO_PEERCRED => {
+                if cap < 12 {
+                    return -EINVAL;
+                }
+                let mut cred = [0u8; 12];
+                cred[0..4].copy_from_slice(&(ops.current_pid() as i32).to_le_bytes());
+                cred[4..8].copy_from_slice(&0u32.to_le_bytes());
+                cred[8..12].copy_from_slice(&0u32.to_le_bytes());
+                if let Err(err) = ops.copy_to_user(optval_ptr, &cred) {
+                    return to_neg_errno(err);
+                }
+                let _ = ops.copy_to_user(optlen_ptr, &12u32.to_le_bytes());
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    const ENOPROTOOPT: i64 = 92;
+    -ENOPROTOOPT
+}
 
 fn sys_socketpair(ops: &dyn SyscallHost, domain: u64, ty: u64, _proto: u64, sv_ptr: u64) -> i64 {
     if domain != AF_UNIX || (ty & SOCK_TYPE_MASK) != SOCK_STREAM {
@@ -4338,6 +4424,12 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_SENDMSG => sys_sendmsg(ops, args[0], args[1], args[2]),
         SYS_RECVMSG => sys_recvmsg(ops, args[0], args[1], args[2]),
         SYS_SOCKETPAIR => sys_socketpair(ops, args[0], args[1], args[2], args[3]),
+        SYS_SETSOCKOPT => 0,
+        SYS_GETSOCKOPT => sys_getsockopt(ops, args[0], args[1], args[2], args[3], args[4]),
+        SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN => 0,
+        SYS_UMASK => 0o022,
+        SYS_GETPPID => 1,
+        SYS_GETPGRP | SYS_SETSID => ops.current_pid() as i64,
         SYS_MEMFD_CREATE => sys_memfd_create(ops, args[0], args[1]),
         SYS_EVENTFD2 => sys_eventfd2(ops, args[0], args[1]),
         SYS_EPOLL_CREATE1 => sys_epoll_create1(ops, args[0]),
