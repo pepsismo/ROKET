@@ -224,16 +224,19 @@ pub extern "C" fn _start() -> ! {
     };
 
     drivers::keyboard::enable_ps2_irq();
+    drivers::mouse::enable_ps2_mouse();
     match arch::x86_64::ioapic::init(lapic_id) {
         Ok(ioinfo) => {
             serial_println!(
-                "[BOOT] IOAPIC initialized: id={} phys={:#010x} ver={:#x} max_redir={} kbd_gsi={}->vec={}",
+                "[BOOT] IOAPIC initialized: id={} phys={:#010x} ver={:#x} max_redir={} kbd_gsi={}->vec={} mouse_gsi={}->vec={}",
                 ioinfo.ioapic_id,
                 ioinfo.phys_base.as_u64(),
                 ioinfo.version,
                 ioinfo.max_redir_entry,
                 ioinfo.keyboard_gsi,
-                ioinfo.keyboard_vector
+                ioinfo.keyboard_vector,
+                ioinfo.mouse_gsi,
+                ioinfo.mouse_vector
             );
         }
         Err(err) => {
@@ -3576,6 +3579,15 @@ impl roket_windows::SyscallHost for NeutralSyscallHost {
     fn current_teb_base(&self) -> u64 {
         let gs = task::current_gs_base();
         if gs != 0 { gs } else { 0x0000_7FFF_E000_1000 }
+    }
+
+    fn current_pid(&self) -> u64 {
+        current_win_pid()
+    }
+
+    fn poll_pointer_state(&self) -> (i32, i32, u8) {
+        let st = drivers::mouse::cursor_state();
+        (st.x, st.y, st.buttons)
     }
 
     fn exit_thread(&self, status: i32) -> ! {

@@ -1,7 +1,7 @@
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::x86_64::idt::KEYBOARD_VECTOR;
+use crate::arch::x86_64::idt::{KEYBOARD_VECTOR, MOUSE_VECTOR};
 use crate::mm::paging::{self, PageFlags};
 use crate::mm::{MmError, PhysAddr, VirtAddr};
 
@@ -21,6 +21,8 @@ const REG_IOREDTBL_BASE: u32 = 0x10;
 const REDIR_MASKED: u32 = 1 << 16;
 /// Standard ISA IRQ1 (i8042 PS/2 keyboard) GSI pin on PC/Q35 platforms.
 pub const ISA_KEYBOARD_GSI: u8 = 1;
+/// Standard ISA IRQ12 (i8042 PS/2 auxiliary mouse) GSI pin on PC/Q35 platforms.
+pub const ISA_MOUSE_GSI: u8 = 12;
 
 static IOAPIC_BASE: AtomicU64 = AtomicU64::new(0);
 
@@ -32,6 +34,8 @@ pub struct IoApicInfo {
     pub max_redir_entry: u8,
     pub keyboard_gsi: u8,
     pub keyboard_vector: u8,
+    pub mouse_gsi: u8,
+    pub mouse_vector: u8,
 }
 
 #[inline]
@@ -109,6 +113,9 @@ pub fn init(dest_lapic_id: u32) -> Result<IoApicInfo, MmError> {
     }
 
     route_irq_edge_high(ISA_KEYBOARD_GSI, KEYBOARD_VECTOR, dest_lapic_id);
+    if max_redir >= ISA_MOUSE_GSI {
+        route_irq_edge_high(ISA_MOUSE_GSI, MOUSE_VECTOR, dest_lapic_id);
+    }
 
     Ok(IoApicInfo {
         phys_base,
@@ -117,5 +124,7 @@ pub fn init(dest_lapic_id: u32) -> Result<IoApicInfo, MmError> {
         max_redir_entry: max_redir,
         keyboard_gsi: ISA_KEYBOARD_GSI,
         keyboard_vector: KEYBOARD_VECTOR,
+        mouse_gsi: ISA_MOUSE_GSI,
+        mouse_vector: MOUSE_VECTOR,
     })
 }

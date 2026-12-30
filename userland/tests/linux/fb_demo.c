@@ -111,7 +111,40 @@ __attribute__((used)) static void fb_main(void) {
     if (syscall3(11, raw, (long)aligned_len, 0) != 0) sys_exit(9);
 
     syscall3(3, fd, 0, 0);
-    const char msg[] = "[TEST:linux-fb0] PASS (dev-fb0+fscreeninfo+mmap-shared+msync)\n";
+
+    // Test `/dev/input/event0` (24-byte Linux `struct input_event` records)
+    // openat(AT_FDCWD, "/dev/input/event0", O_RDWR | O_NONBLOCK = 0x802)
+    long evfd = syscall6(257, -100, (long)(uintptr_t)"/dev/input/event0", 0x802, 0, 0, 0);
+    if (evfd < 0) sys_exit(10);
+
+    struct roket_input_event {
+        int64_t  tv_sec;
+        int64_t  tv_usec;
+        uint16_t type;
+        uint16_t code;
+        int32_t  value;
+    };
+    struct roket_input_event rb[3];
+    if (syscall3(0, evfd, (long)(uintptr_t)rb, sizeof(rb)) != -11 /* -EAGAIN */) sys_exit(11);
+
+    struct roket_input_event evs[3] = {
+        { 0, 0, 2 /* EV_REL */, 0 /* REL_X */, 12 },
+        { 0, 0, 1 /* EV_KEY */, 0x110 /* BTN_LEFT */, 1 },
+        { 0, 0, 0 /* EV_SYN */, 0 /* SYN_REPORT */, 0 },
+    };
+    if (syscall3(1, evfd, (long)(uintptr_t)evs, sizeof(evs)) != (long)sizeof(evs)) sys_exit(12);
+
+    struct { int32_t fd; int16_t events; int16_t revents; } pfd = { (int32_t)evfd, 1 /* POLLIN */, 0 };
+    if (syscall3(7, (long)(uintptr_t)&pfd, 1, 50) != 1 || (pfd.revents & 1) == 0) sys_exit(13);
+
+    long got = syscall3(0, evfd, (long)(uintptr_t)rb, sizeof(rb));
+    if (got != (long)sizeof(rb)) sys_exit(14);
+    if (rb[0].type != 2 || rb[0].code != 0 || rb[0].value != 12) sys_exit(15);
+    if (rb[1].type != 1 || rb[1].code != 0x110 || rb[1].value != 1) sys_exit(16);
+    if (rb[2].type != 0 || rb[2].code != 0 || rb[2].value != 0) sys_exit(17);
+    syscall3(3, evfd, 0, 0);
+
+    const char msg[] = "[TEST:linux-fb0] PASS (dev-fb0+fscreeninfo+mmap-shared+msync+dev-input-event0)\n";
     syscall3(1, 1, (long)(uintptr_t)msg, (long)(sizeof(msg) - 1));
     sys_exit(0);
 }

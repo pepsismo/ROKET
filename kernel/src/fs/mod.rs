@@ -283,7 +283,7 @@ pub fn read_link(path: &str) -> Result<String, KernelError> {
 pub fn is_dir(path: &str) -> bool {
     let norm = normalize_path(path);
     match resolve_mount(&norm) {
-        (MountBackend::DevFs, rel) => rel.is_empty(),
+        (MountBackend::DevFs, rel) => rel.is_empty() || rel == "input",
         (MountBackend::ProcFs, rel) => is_procfs_dir(rel),
         (MountBackend::TmpFs, rel) => TMPFS.lock_irqsave().is_dir(rel),
         (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::list_dir(&norm).is_ok(),
@@ -315,7 +315,7 @@ pub fn read_all(path: &str) -> Result<Vec<u8>, KernelError> {
 
 fn open_devfs(rel: &str) -> Result<Arc<dyn KernelObject>, KernelError> {
     match rel {
-        "" => Err(KernelError::InvalidArgument),
+        "" | "input" => Err(KernelError::InvalidArgument),
         "null" => Ok(Arc::new(NullDeviceObject)),
         "zero" => Ok(Arc::new(ZeroDeviceObject)),
         "fb0" => {
@@ -324,6 +324,7 @@ fn open_devfs(rel: &str) -> Result<Arc<dyn KernelObject>, KernelError> {
             }
             Ok(Arc::new(FramebufferObject::new()))
         }
+        "input/event0" => Ok(Arc::new(InputEventDeviceObject)),
         _ => Err(KernelError::NotFound),
     }
 }
@@ -394,7 +395,7 @@ pub fn open_file(
     let norm = normalize_path(path);
     match resolve_mount(&norm) {
         (MountBackend::DevFs, rel) => {
-            if create && rel != "null" && rel != "zero" && rel != "fb0" {
+            if create && !matches!(rel, "null" | "zero" | "fb0" | "input/event0") {
                 return Err(KernelError::PermissionDenied);
             }
             open_devfs(rel)
@@ -622,16 +623,16 @@ fn list_tmpfs_dir(rel: &str) -> Result<Vec<(String, bool)>, KernelError> {
 pub fn open_dir(path: &str) -> Result<Arc<DirObject>, KernelError> {
     let norm = normalize_path(path);
     let entries = match resolve_mount(&norm) {
-        (MountBackend::DevFs, rel) => {
-            if !rel.is_empty() {
-                return Err(KernelError::NotFound);
-            }
-            vec![
+        (MountBackend::DevFs, rel) => match rel {
+            "" => vec![
                 (String::from("null"), false),
                 (String::from("zero"), false),
                 (String::from("fb0"), false),
-            ]
-        }
+                (String::from("input"), true),
+            ],
+            "input" => vec![(String::from("event0"), false)],
+            _ => return Err(KernelError::NotFound),
+        },
         (MountBackend::ProcFs, rel) => {
             if rel.is_empty() {
                 let mut v = vec![
@@ -1020,5 +1021,86 @@ impl KernelObject for FramebufferObject {
             kind: ObjectKind::File,
             size: crate::drivers::virtio_gpu::size_bytes() as u64,
         }
+    }
+}
+
+/// Pointer event stream device (`/dev/input/event0`, 24-byte event records).
+struct InputEventDeviceObject;
+
+impl KernelObject for InputEventDeviceObject {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::File
+    }
+
+    fn poll_status(&self) -> (bool, bool) {
+        (crate::drivers::mouse::has_events(), true)
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
+        self.read_with_mode(buf, false)
+    }
+
+    fn read_with_mode(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, KernelError> {
+        if buf.len() < 24 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let max_records = buf.len() / 24;
+        loop {
+            let mut written = 0usize;
+            for idx in 0..max_records {
+                let Some(ev) = crate::drivers::mouse::pop_event() else {
+                    break;
+                };
+                let sec = (ev.timestamp_ns / 1_000_000_000) as i64;
+                let usec = ((ev.timestamp_ns % 1_000_000_000) / 1_000) as i64;
+                let (ev_type, ev_code, ev_val): (u16, u16, i32) = match ev.kind {
+                    crate::drivers::mouse::PointerEventKind::Sync => (0, 0, 0),
+                    crate::drivers::mouse::PointerEventKind::RelX(dx) => (2, 0, dx),
+                    crate::drivers::mouse::PointerEventKind::RelY(dy) => (2, 1, dy),
+                    crate::drivers::mouse::PointerEventKind::Button { button, pressed } => {
+                        (1, 0x110u16 + u16::from(button), i32::from(pressed))
+                    }
+                };
+                let dst = &mut buf[idx * 24..(idx + 1) * 24];
+                dst[0..8].copy_from_slice(&sec.to_le_bytes());
+                dst[8..16].copy_from_slice(&usec.to_le_bytes());
+                dst[16..18].copy_from_slice(&ev_type.to_le_bytes());
+                dst[18..20].copy_from_slice(&ev_code.to_le_bytes());
+                dst[20..24].copy_from_slice(&ev_val.to_le_bytes());
+                written += 24;
+            }
+            if written > 0 {
+                return Ok(written);
+            }
+            if nonblock {
+                return Err(KernelError::WouldBlock);
+            }
+            crate::task::yield_now();
+        }
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, KernelError> {
+        if buf.len() < 24 || (buf.len() % 24) != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let records = buf.len() / 24;
+        for idx in 0..records {
+            let rec = &buf[idx * 24..(idx + 1) * 24];
+            let ev_type = u16::from_le_bytes([rec[16], rec[17]]);
+            let ev_code = u16::from_le_bytes([rec[18], rec[19]]);
+            let ev_val = i32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]);
+            let kind = match (ev_type, ev_code) {
+                (0, 0) => crate::drivers::mouse::PointerEventKind::Sync,
+                (2, 0) => crate::drivers::mouse::PointerEventKind::RelX(ev_val),
+                (2, 1) => crate::drivers::mouse::PointerEventKind::RelY(ev_val),
+                (1, 0x110..=0x112) => crate::drivers::mouse::PointerEventKind::Button {
+                    button: (ev_code - 0x110) as u8,
+                    pressed: ev_val != 0,
+                },
+                _ => continue,
+            };
+            crate::drivers::mouse::inject_event(kind);
+        }
+        Ok(buf.len())
     }
 }

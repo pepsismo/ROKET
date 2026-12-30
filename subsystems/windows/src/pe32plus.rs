@@ -538,10 +538,47 @@ const KERNEL32_EXPORTS: [(&str, u64); 78] = [
     ("GetConsoleScreenBufferInfo", 0xA50),
 ];
 
-const USER32_EXPORTS: [(&str, u64); 3] = [
+const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 17] = [
+    ("GetDC", 0x1091, 0x300),
+    ("RegisterClassExA", 0x1080, 0xAB0),
+    ("CreateWindowExA", 0x1081, 0xAC0),
+    ("ShowWindow", 0x1082, 0xAD0),
+    ("UpdateWindow", 0x1083, 0xAE0),
+    ("DestroyWindow", 0x1084, 0xAF0),
+    ("GetMessageA", 0x1085, 0xB00),
+    ("PeekMessageA", 0x1086, 0xB10),
+    ("TranslateMessage", 0x1087, 0xB20),
+    ("PostMessageA", 0x1088, 0xB30),
+    ("PostQuitMessage", 0x108A, 0xB40),
+    ("DefWindowProcA", 0x108B, 0xB50),
+    ("BeginPaint", 0x108C, 0xB60),
+    ("EndPaint", 0x108D, 0xB70),
+    ("InvalidateRect", 0x108E, 0xB80),
+    ("GetClientRect", 0x108F, 0xB90),
+    ("GetCursorPos", 0x1090, 0xBA0),
+];
+
+const USER32_EXPORTS: [(&str, u64); 20] = [
     ("GetDC", 0x300),
     ("ReleaseDC", 0x310),
     ("FillRect", 0x320),
+    ("RegisterClassExA", 0xAB0),
+    ("CreateWindowExA", 0xAC0),
+    ("ShowWindow", 0xAD0),
+    ("UpdateWindow", 0xAE0),
+    ("DestroyWindow", 0xAF0),
+    ("GetMessageA", 0xB00),
+    ("PeekMessageA", 0xB10),
+    ("TranslateMessage", 0xB20),
+    ("PostMessageA", 0xB30),
+    ("PostQuitMessage", 0xB40),
+    ("DefWindowProcA", 0xB50),
+    ("BeginPaint", 0xB60),
+    ("EndPaint", 0xB70),
+    ("InvalidateRect", 0xB80),
+    ("GetClientRect", 0xB90),
+    ("GetCursorPos", 0xBA0),
+    ("DispatchMessageA", 0xBB0),
 ];
 
 const GDI32_SYSCALL_EXPORTS: [(&str, u32, u64); 4] = [
@@ -570,6 +607,7 @@ pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
         .iter()
         .chain(WS2_EXPORTS.iter())
         .chain(ADVAPI32_EXPORTS.iter())
+        .chain(USER32_SYSCALL_EXPORTS.iter())
         .chain(GDI32_SYSCALL_EXPORTS.iter())
         .chain(KERNEL32_SYSCALL_EXPORTS.iter())
     {
@@ -680,14 +718,6 @@ pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
         0xC3,                               // ret
     ];
     page[0x200..0x200 + k32_write_file.len()].copy_from_slice(&k32_write_file);
-
-    // user32!GetDC @ 0x300 -> returns screen HDC 0x00010001
-    #[rustfmt::skip]
-    let u32_get_dc: [u8; 6] = [
-        0xB8, 0x01, 0x00, 0x01, 0x00, // mov eax, 0x00010001
-        0xC3,                         // ret
-    ];
-    page[0x300..0x300 + u32_get_dc.len()].copy_from_slice(&u32_get_dc);
 
     // user32!ReleaseDC @ 0x310 -> returns 1
     #[rustfmt::skip]
@@ -875,6 +905,35 @@ pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
         0xC3,                                                 // ret
     ];
     page[0x8E0..0x8E0 + set_uef.len()].copy_from_slice(&set_uef);
+
+    // user32!DispatchMessageA(const MSG *rcx) @ 0xBB0:
+    //   Queries `lpfnWndProc` for `msg->hwnd` via `SSN = 0x1089` and invokes
+    //   `lpfnWndProc(msg->hwnd, msg->message, msg->wParam, msg->lParam)` directly
+    //   in Ring 3 with 16-byte stack alignment and 32-byte Win64 shadow space.
+    #[rustfmt::skip]
+    let u32_dispatch_msg: [u8; 53] = [
+        0x48, 0x85, 0xC9,                   // 0x00: test rcx, rcx
+        0x74, 0x2D,                         // 0x03: jz .Lret0 (+45 -> 0x32)
+        0x53,                               // 0x05: push rbx (aligns RSP to 16B)
+        0x48, 0x83, 0xEC, 0x20,             // 0x06: sub rsp, 0x20 (32B shadow space)
+        0x48, 0x89, 0xCB,                   // 0x0A: mov rbx, rcx
+        0x4C, 0x8B, 0x13,                   // 0x0D: mov r10, [rbx] (hwnd)
+        0xB8, 0x89, 0x10, 0x00, 0x00,       // 0x10: mov eax, 0x1089 (SSN_U32_GET_WNDPROC)
+        0x0F, 0x05,                         // 0x15: syscall -> rax = lpfnWndProc
+        0x48, 0x85, 0xC0,                   // 0x17: test rax, rax
+        0x74, 0x10,                         // 0x1A: jz .Ldone (+16 -> 0x2C)
+        0x48, 0x8B, 0x0B,                   // 0x1C: mov rcx, [rbx]      (hwnd)
+        0x8B, 0x53, 0x08,                   // 0x1F: mov edx, [rbx + 8]  (message)
+        0x4C, 0x8B, 0x43, 0x10,             // 0x22: mov r8,  [rbx + 16] (wParam)
+        0x4C, 0x8B, 0x4B, 0x18,             // 0x26: mov r9,  [rbx + 24] (lParam)
+        0xFF, 0xD0,                         // 0x2A: call rax
+        0x48, 0x83, 0xC4, 0x20,             // 0x2C: .Ldone: add rsp, 0x20
+        0x5B,                               // 0x30: pop rbx
+        0xC3,                               // 0x31: ret
+        0x31, 0xC0,                         // 0x32: .Lret0: xor eax, eax
+        0xC3,                               // 0x34: ret
+    ];
+    page[0xBB0..0xBB0 + u32_dispatch_msg.len()].copy_from_slice(&u32_dispatch_msg);
 
     Ok(())
 }

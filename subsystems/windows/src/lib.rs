@@ -5,6 +5,7 @@ mod pe32plus;
 pub mod registry;
 mod syscall;
 mod teb;
+mod window;
 
 pub const PERSONALITY_ID: u8 = 3;
 
@@ -244,6 +245,12 @@ pub trait SyscallHost {
     }
     fn current_teb_base(&self) -> u64 {
         0x0000_7FFF_E000_1000
+    }
+    fn current_pid(&self) -> u64 {
+        1
+    }
+    fn poll_pointer_state(&self) -> (i32, i32, u8) {
+        (320, 180, 0)
     }
     fn exit_thread(&self, status: i32) -> !;
     fn exit_process(&self, status: i32) -> !;

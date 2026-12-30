@@ -107,6 +107,25 @@ const SSN_ADV_REG_SET_VALUE_EX_W: u64 = 0x1073;
 const SSN_ADV_REG_QUERY_VALUE_EX_W: u64 = 0x1074;
 const SSN_ADV_REG_DELETE_VALUE_W: u64 = 0x1075;
 
+const SSN_U32_REGISTER_CLASS_EX_A: u64 = 0x1080;
+const SSN_U32_CREATE_WINDOW_EX_A: u64 = 0x1081;
+const SSN_U32_SHOW_WINDOW: u64 = 0x1082;
+const SSN_U32_UPDATE_WINDOW: u64 = 0x1083;
+const SSN_U32_DESTROY_WINDOW: u64 = 0x1084;
+const SSN_U32_GET_MESSAGE_A: u64 = 0x1085;
+const SSN_U32_PEEK_MESSAGE_A: u64 = 0x1086;
+const SSN_U32_TRANSLATE_MESSAGE: u64 = 0x1087;
+const SSN_U32_POST_MESSAGE_A: u64 = 0x1088;
+const SSN_U32_GET_WNDPROC: u64 = 0x1089;
+const SSN_U32_POST_QUIT_MESSAGE: u64 = 0x108A;
+const SSN_U32_DEF_WINDOW_PROC_A: u64 = 0x108B;
+const SSN_U32_BEGIN_PAINT: u64 = 0x108C;
+const SSN_U32_END_PAINT: u64 = 0x108D;
+const SSN_U32_INVALIDATE_RECT: u64 = 0x108E;
+const SSN_U32_GET_CLIENT_RECT: u64 = 0x108F;
+const SSN_U32_GET_CURSOR_POS: u64 = 0x1090;
+const SSN_U32_GET_DC: u64 = 0x1091;
+
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
@@ -625,7 +644,6 @@ fn nt_open_or_create_file(
     STATUS_SUCCESS
 }
 
-const SCREEN_HDC: u64 = 0x0001_0001;
 const CLR_INVALID: u32 = 0xFFFF_FFFF;
 const GDI_TRANSPARENT: u32 = 1;
 const GDI_OPAQUE: u32 = 2;
@@ -657,7 +675,7 @@ fn write_peb_u32(ops: &dyn SyscallHost, peb: u64, off: u64, val: u32) -> bool {
 }
 
 fn win32k_set_dc_color(ops: &dyn SyscallHost, hdc: u64, color_raw: u64, peb_off: u64) -> u32 {
-    if (hdc & 0xFFFF_FFFF) != SCREEN_HDC {
+    if crate::window::resolve_hdc_origin(ops, hdc).is_none() {
         return CLR_INVALID;
     }
     let Some(peb) = current_peb_vaddr(ops) else {
@@ -679,7 +697,7 @@ fn win32k_set_bk_mode(ops: &dyn SyscallHost, hdc: u64, mode_raw: u64) -> u32 {
         set_teb_last_error(ops, ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (hdc & 0xFFFF_FFFF) != SCREEN_HDC {
+    if crate::window::resolve_hdc_origin(ops, hdc).is_none() {
         return 0;
     }
     let Some(peb) = current_peb_vaddr(ops) else {
@@ -702,9 +720,9 @@ fn win32k_text_out_a(
     str_ptr: u64,
     user_rsp: u64,
 ) -> u32 {
-    if (hdc & 0xFFFF_FFFF) != SCREEN_HDC {
+    let Some((ox, oy)) = crate::window::resolve_hdc_origin(ops, hdc) else {
         return 0;
-    }
+    };
     let Ok(count_u64) = read_user_u64(ops, user_rsp.wrapping_add(0x28)) else {
         return 0;
     };
@@ -718,8 +736,8 @@ fn win32k_text_out_a(
     if str_ptr == 0 {
         return 0;
     }
-    let x = x_raw as i32;
-    let y = y_raw as i32;
+    let x = (x_raw as i32).saturating_add(ox);
+    let y = (y_raw as i32).saturating_add(oy);
     if x < 0 || y < 0 {
         return 0;
     }
@@ -747,7 +765,10 @@ fn win32k_text_out_a(
     }
 }
 
-fn win32k_fill_rect(ops: &dyn SyscallHost, rect_ptr: u64, brush: u64) -> u32 {
+fn win32k_fill_rect(ops: &dyn SyscallHost, hdc: u64, rect_ptr: u64, brush: u64) -> u32 {
+    let Some((ox, oy)) = crate::window::resolve_hdc_origin(ops, hdc) else {
+        return 0;
+    };
     if rect_ptr == 0 {
         return 0;
     }
@@ -755,10 +776,10 @@ fn win32k_fill_rect(ops: &dyn SyscallHost, rect_ptr: u64, brush: u64) -> u32 {
     if ops.copy_from_user(&mut raw, rect_ptr).is_err() {
         return 0;
     }
-    let left = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    let top = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-    let right = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-    let bottom = i32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    let left = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]).saturating_add(ox);
+    let top = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]).saturating_add(oy);
+    let right = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]).saturating_add(ox);
+    let bottom = i32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]).saturating_add(oy);
     if left < 0 || top < 0 || right <= left || bottom <= top {
         return 0;
     }
@@ -4127,6 +4148,28 @@ pub fn dispatch64(
         SSN_ADV_REG_SET_VALUE_EX_W => adv_reg_set_value_ex_w(ops, r10, rdx, r9, user_rsp),
         SSN_ADV_REG_QUERY_VALUE_EX_W => adv_reg_query_value_ex_w(ops, r10, rdx, r9, user_rsp),
         SSN_ADV_REG_DELETE_VALUE_W => adv_reg_delete_value_w(ops, r10, rdx),
+        SSN_U32_REGISTER_CLASS_EX_A => crate::window::u32_register_class_ex_a(ops, r10),
+        SSN_U32_CREATE_WINDOW_EX_A => {
+            crate::window::u32_create_window_ex_a(ops, r10, rdx, r8, r9, user_rsp)
+        }
+        SSN_U32_SHOW_WINDOW => crate::window::u32_show_window(ops, r10, rdx),
+        SSN_U32_UPDATE_WINDOW => crate::window::u32_update_window(ops, r10),
+        SSN_U32_DESTROY_WINDOW => crate::window::u32_destroy_window(ops, r10),
+        SSN_U32_GET_MESSAGE_A => crate::window::u32_get_message_a(ops, r10, rdx, r8, r9),
+        SSN_U32_PEEK_MESSAGE_A => {
+            crate::window::u32_peek_message_a(ops, r10, rdx, r8, r9, user_rsp)
+        }
+        SSN_U32_TRANSLATE_MESSAGE => crate::window::u32_translate_message(ops, r10),
+        SSN_U32_POST_MESSAGE_A => crate::window::u32_post_message_a(ops, r10, rdx, r8, r9),
+        SSN_U32_GET_WNDPROC => crate::window::u32_get_wndproc(ops, r10),
+        SSN_U32_POST_QUIT_MESSAGE => crate::window::u32_post_quit_message(ops, r10),
+        SSN_U32_DEF_WINDOW_PROC_A => crate::window::u32_def_window_proc_a(ops, r10, rdx, r8, r9),
+        SSN_U32_BEGIN_PAINT => crate::window::u32_begin_paint(ops, r10, rdx),
+        SSN_U32_END_PAINT => crate::window::u32_end_paint(ops, r10, rdx),
+        SSN_U32_INVALIDATE_RECT => crate::window::u32_invalidate_rect(ops, r10, rdx, r8),
+        SSN_U32_GET_CLIENT_RECT => crate::window::u32_get_client_rect(ops, r10, rdx),
+        SSN_U32_GET_CURSOR_POS => crate::window::u32_get_cursor_pos(ops, r10),
+        SSN_U32_GET_DC => crate::window::u32_get_dc(ops, r10),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }
@@ -4147,7 +4190,7 @@ pub fn dispatch(
         SSN_NT_ALLOCATE_VIRTUAL_MEMORY => nt_allocate_virtual_memory(ops, r10, rdx, r9, user_rsp),
         SSN_NT_OPEN_FILE => nt_open_or_create_file(ops, r10, rdx, r8, r9, false),
         SSN_NT_CREATE_FILE => nt_open_or_create_file(ops, r10, rdx, r8, r9, true),
-        SSN_WIN32K_FILL_RECT => win32k_fill_rect(ops, rdx, r8),
+        SSN_WIN32K_FILL_RECT => win32k_fill_rect(ops, r10, rdx, r8),
         SSN_WIN32K_SET_TEXT_COLOR => win32k_set_dc_color(ops, r10, rdx, PEB_GDI_TEXT_COLOR_OFF),
         SSN_WIN32K_SET_BK_COLOR => win32k_set_dc_color(ops, r10, rdx, PEB_GDI_BK_COLOR_OFF),
         SSN_WIN32K_SET_BK_MODE => win32k_set_bk_mode(ops, r10, rdx),

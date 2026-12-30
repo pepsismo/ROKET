@@ -169,12 +169,17 @@ pub fn enable_ps2_irq() {
     }
 }
 
+/// Enqueues a single keyboard scancode read from port `0x60` (`STATUS_AUX == 0`).
+pub fn push_scancode_from_irq(scancode: u8) {
+    SCANCODE_RING.lock_irqsave().push_back(scancode);
+}
+
 /// Hardware ISR callback for IOAPIC `IRQ1` (`KEYBOARD_VECTOR` = 33).
 ///
-/// Must never allocate on the heap or block: drains ready keyboard scancodes
-/// from i8042 port `0x60` into `SCANCODE_RING`.
+/// Must never allocate on the heap or block: drains ready bytes from i8042 port
+/// `0x60`, routing keyboard scancodes (`STATUS_AUX == 0`) into `SCANCODE_RING`
+/// and auxiliary mouse bytes (`STATUS_AUX != 0`) into `drivers::mouse`.
 pub fn on_irq() {
-    let mut ring = SCANCODE_RING.lock_irqsave();
     for _ in 0..16 {
         // SAFETY: Port 0x64 is the standard x86 i8042 status register (CPL0).
         let status = unsafe { inb(PS2_STATUS_PORT) };
@@ -182,9 +187,11 @@ pub fn on_irq() {
             break;
         }
         // SAFETY: OBF is set; port 0x60 returns the buffered byte (CPL0).
-        let scancode = unsafe { inb(PS2_DATA_PORT) };
+        let byte = unsafe { inb(PS2_DATA_PORT) };
         if (status & STATUS_AUX) == 0 {
-            ring.push_back(scancode);
+            push_scancode_from_irq(byte);
+        } else {
+            crate::drivers::mouse::push_aux_byte(byte);
         }
     }
 }

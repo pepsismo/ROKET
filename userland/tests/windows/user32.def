@@ -3,3 +3,20 @@ EXPORTS
     GetDC
     ReleaseDC
     FillRect
+    RegisterClassExA
+    CreateWindowExA
+    ShowWindow
+    UpdateWindow
+    DestroyWindow
+    GetMessageA
+    PeekMessageA
+    TranslateMessage
+    DispatchMessageA
+    PostMessageA
+    PostQuitMessage
+    DefWindowProcA
+    BeginPaint
+    EndPaint
+    InvalidateRect
+    GetClientRect
+    GetCursorPos

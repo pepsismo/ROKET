@@ -79,6 +79,7 @@ static IDT: SyncCell<IdtTable> = SyncCell(UnsafeCell::new(IdtTable {
 }));
 
 pub const KEYBOARD_VECTOR: u8 = 33;
+pub const MOUSE_VECTOR: u8 = 44;
 
 /// Count of `#BP` (vector 3) exceptions handled since boot.
 static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -86,6 +87,8 @@ static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
 static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 /// Count of IOAPIC PS/2 keyboard interrupts (`KEYBOARD_VECTOR` = 33) since boot.
 static KEYBOARD_IRQS: AtomicU64 = AtomicU64::new(0);
+/// Count of IOAPIC PS/2 mouse interrupts (`MOUSE_VECTOR` = 44) since boot.
+static MOUSE_IRQS: AtomicU64 = AtomicU64::new(0);
 /// Count of APIC spurious interrupts (`SPURIOUS_VECTOR` = 255) since boot.
 static SPURIOUS_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -162,6 +165,7 @@ unsafe extern "C" {
     static isr_stub_table: [u64; EXCEPTION_COUNT];
     fn irq_stub_timer();
     fn irq_stub_keyboard();
+    fn irq_stub_mouse();
     fn irq_stub_spurious();
 }
 
@@ -279,6 +283,12 @@ irq_stub_timer:
 irq_stub_keyboard:
     push 0
     push 33
+    jmp irq_common_stub
+
+.global irq_stub_mouse
+irq_stub_mouse:
+    push 0
+    push 44
     jmp irq_common_stub
 
 .global irq_stub_spurious
@@ -572,6 +582,16 @@ extern "C" fn irq_dispatch(
         return;
     }
 
+    if vector == u64::from(MOUSE_VECTOR) {
+        MOUSE_IRQS.fetch_add(1, Ordering::Relaxed);
+        crate::drivers::mouse::on_irq();
+        apic::eoi();
+        if cpl == 3 {
+            deliver_irq_return_hook(frame, regs);
+        }
+        return;
+    }
+
     if vector == u64::from(SPURIOUS_VECTOR) {
         // Intel SDM: do NOT send EOI for APIC spurious interrupts.
         SPURIOUS_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -621,6 +641,11 @@ pub fn init() {
             IdtEntry::interrupt_gate(irq_stub_timer as *const () as u64, KERNEL_CODE_SELECTOR, 0);
         idt.entries[usize::from(KEYBOARD_VECTOR)] = IdtEntry::interrupt_gate(
             irq_stub_keyboard as *const () as u64,
+            KERNEL_CODE_SELECTOR,
+            0,
+        );
+        idt.entries[usize::from(MOUSE_VECTOR)] = IdtEntry::interrupt_gate(
+            irq_stub_mouse as *const () as u64,
             KERNEL_CODE_SELECTOR,
             0,
         );
