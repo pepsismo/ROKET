@@ -149,6 +149,7 @@ EOF
 cat > "$SYSROOT/meson-cross.ini" <<EOF
 [binaries]
 c = '$ROOT_DIR/scripts/roket-musl-cc'
+cpp = '$ROOT_DIR/scripts/roket-musl-cxx'
 ar = 'ar'
 strip = 'strip'
 pkg-config = 'pkg-config'
@@ -361,17 +362,105 @@ if command -v meson >/dev/null 2>&1; then
         strip --strip-unneeded "$USER_DIR/libs/libpixman-1.so.0" 2>/dev/null || true
     fi
 
-    # cairo 1.18.4
-    if [[ ! -f "$SYSROOT/usr/lib/libcairo.so.2" ]]; then
+    # libpng 1.6.47
+    if [[ ! -f "$SYSROOT/usr/lib/libpng16.so.16" ]]; then
+        fetch_and_extract \
+            "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.47/libpng-1.6.47.tar.xz" \
+            "libpng-1.6.47.tar.xz" \
+            "libpng-1.6.47"
+        echo "[SYSROOT] Configurando y compilando libpng 1.6.47..."
+        mkdir -p "$BUILD_DIR/libpng-build"
+        (
+            cd "$BUILD_DIR/libpng-build"
+            if [[ ! -f Makefile ]]; then
+                CC="$ROOT_DIR/scripts/roket-musl-cc" \
+                CFLAGS="-O2 -I$SYSROOT/usr/include" \
+                LDFLAGS="-L$SYSROOT/usr/lib -L$SYSROOT/lib -Wl,-rpath-link,$SYSROOT/usr/lib" \
+                "$SRC_GFX/libpng-1.6.47/configure" \
+                    --host=x86_64-linux-musl --prefix=/usr --disable-static --with-zlib-prefix="$SYSROOT/usr"
+            fi
+            make -j"$(nproc)"
+            make DESTDIR="$SYSROOT" install
+        )
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libpng16.so.16" ]]; then
+        cp -L "$SYSROOT/usr/lib/libpng16.so.16" "$USER_DIR/libs/libpng16.so.16"
+        strip --strip-unneeded "$USER_DIR/libs/libpng16.so.16" 2>/dev/null || true
+    fi
+
+    # freetype 2.13.3
+    if [[ ! -f "$SYSROOT/usr/lib/libfreetype.so.6" ]]; then
+        fetch_and_extract \
+            "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz" \
+            "freetype-2.13.3.tar.xz" \
+            "freetype-2.13.3"
+        echo "[SYSROOT] Configurando y compilando freetype 2.13.3..."
+        meson setup "$BUILD_DIR/freetype-build" "$SRC_GFX/freetype-2.13.3" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dzlib=enabled -Dpng=enabled -Dbzip2=disabled -Dbrotli=disabled \
+            -Dharfbuzz=disabled -Dtests=disabled
+        ninja -C "$BUILD_DIR/freetype-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/freetype-build" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libfreetype.so.6" ]]; then
+        cp -L "$SYSROOT/usr/lib/libfreetype.so.6" "$USER_DIR/libs/libfreetype.so.6"
+        strip --strip-unneeded "$USER_DIR/libs/libfreetype.so.6" 2>/dev/null || true
+    fi
+
+    # fribidi 1.0.16
+    if [[ ! -f "$SYSROOT/usr/lib/libfribidi.so.0" ]]; then
+        fetch_and_extract \
+            "https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz" \
+            "fribidi-1.0.16.tar.xz" \
+            "fribidi-1.0.16"
+        echo "[SYSROOT] Configurando y compilando fribidi 1.0.16..."
+        meson setup "$BUILD_DIR/fribidi-build" "$SRC_GFX/fribidi-1.0.16" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Ddocs=false -Dtests=false -Dbin=false
+        ninja -C "$BUILD_DIR/fribidi-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/fribidi-build" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libfribidi.so.0" ]]; then
+        cp -L "$SYSROOT/usr/lib/libfribidi.so.0" "$USER_DIR/libs/libfribidi.so.0"
+        strip --strip-unneeded "$USER_DIR/libs/libfribidi.so.0" 2>/dev/null || true
+    fi
+
+    # harfbuzz 10.4.0
+    if [[ ! -f "$SYSROOT/usr/lib/libharfbuzz.so.0" ]]; then
+        fetch_and_extract \
+            "https://github.com/harfbuzz/harfbuzz/releases/download/10.4.0/harfbuzz-10.4.0.tar.xz" \
+            "harfbuzz-10.4.0.tar.xz" \
+            "harfbuzz-10.4.0"
+        echo "[SYSROOT] Configurando y compilando harfbuzz 10.4.0..."
+        meson setup "$BUILD_DIR/harfbuzz-build" "$SRC_GFX/harfbuzz-10.4.0" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dfreetype=enabled -Dglib=enabled -Dgobject=enabled \
+            -Dcairo=disabled -Dicu=disabled -Dgraphite=disabled \
+            -Dgraphite2=disabled -Dtests=disabled -Ddocs=disabled \
+            -Dutilities=disabled -Dintrospection=disabled
+        ninja -C "$BUILD_DIR/harfbuzz-build"
+        DESTDIR="$SYSROOT" ninja -C "$BUILD_DIR/harfbuzz-build" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libharfbuzz.so.0" ]]; then
+        cp -L "$SYSROOT/usr/lib/libharfbuzz.so.0" "$USER_DIR/libs/libharfbuzz.so.0"
+        strip --strip-unneeded "$USER_DIR/libs/libharfbuzz.so.0" 2>/dev/null || true
+    fi
+
+    # cairo 1.18.4 (with FreeType + PNG enabled)
+    if [[ ! -f "$SYSROOT/usr/lib/libcairo.so.2" || ! -f "$SYSROOT/usr/include/cairo/cairo-ft.h" ]]; then
         fetch_and_extract \
             "https://www.cairographics.org/releases/cairo-1.18.4.tar.xz" \
             "cairo-1.18.4.tar.xz" \
             "cairo-1.18.4"
-        echo "[SYSROOT] Configurando y compilando cairo 1.18.4..."
+        echo "[SYSROOT] Configurando y compilando cairo 1.18.4 (con FreeType+PNG)..."
+        rm -rf "$BUILD_DIR/cairo-build"
         meson setup "$BUILD_DIR/cairo-build" "$SRC_GFX/cairo-1.18.4" \
             --cross-file "$SYSROOT/meson-cross.ini" \
             --prefix=/usr --libdir=lib --buildtype=release \
-            -Dfontconfig=disabled -Dfreetype=disabled -Dpng=disabled \
+            -Dfontconfig=disabled -Dfreetype=enabled -Dpng=enabled \
             -Dxcb=disabled -Dxlib=disabled -Dglib=enabled \
             -Dtests=disabled -Dspectre=disabled -Dsymbol-lookup=disabled \
             -Dzlib=enabled
@@ -384,6 +473,17 @@ if command -v meson >/dev/null 2>&1; then
             strip --strip-unneeded "$USER_DIR/libs/$so" 2>/dev/null || true
         fi
     done
+
+    if [[ -f "$SYSROOT/usr/lib/libharfbuzz.so.0" && -f "$SYSROOT/usr/lib/libfreetype.so.6" && -f "$SYSROOT/usr/include/cairo/cairo-ft.h" ]]; then
+        echo "[SYSROOT] Compilando text_stack_test.elf..."
+        TXT_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig" pkg-config --cflags freetype2 harfbuzz fribidi libpng cairo)
+        TXT_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig" pkg-config --libs freetype2 harfbuzz fribidi libpng cairo)
+        "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $TXT_CFLAGS \
+            "$ROOT_DIR/userland/tests/linux/text_stack_test.c" \
+            -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+            $TXT_LIBS -lc \
+            -o "$USER_DIR/text_stack_test.elf"
+    fi
 
     if [[ -f "$SYSROOT/usr/lib/libcairo.so.2" && -f "$SYSROOT/usr/lib/libwayland-client.so.0" ]]; then
         echo "[SYSROOT] Compilando gfx_stack_test.elf..."

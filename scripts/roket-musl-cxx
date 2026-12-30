@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CXX_INC="$(ls -d /usr/include/c++/* 2>/dev/null | head -n 1)"
+CXX_INC_ARCH="$CXX_INC/$(g++ -dumpmachine)"
+exec g++ -specs "$ROOT_DIR/build/sysroot-musl/roket-musl.specs" \
+    -isystem "$CXX_INC" -isystem "$CXX_INC_ARCH" \
+    '-D__GLIBC_PREREQ(a,b)=0' -D_GLIBCXX_NO_OBSOLETE_ISINF_ISNAN_DYNAMIC=1 \
+    -fno-exceptions -fno-rtti -nostdlib++ "$@"

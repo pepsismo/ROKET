@@ -28,6 +28,7 @@ const SYS_RT_SIGRETURN: u64 = 15;
 const SYS_IOCTL: u64 = 16;
 const SYS_PREAD64: u64 = 17;
 const SYS_PWRITE64: u64 = 18;
+const SYS_READV: u64 = 19;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
 const SYS_PIPE: u64 = 22;
@@ -468,6 +469,52 @@ fn sys_write(ops: &dyn SyscallHost, fd_raw: u64, user_buf: u64, count_raw: u64) 
     }
 
     total_written as i64
+}
+
+fn sys_readv(ops: &dyn SyscallHost, fd_raw: u64, iov_ptr: u64, iovcnt_raw: u64) -> i64 {
+    let Some(_fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let iovcnt = match usize::try_from(iovcnt_raw) {
+        Ok(n) if n <= UIO_MAXIOV => n,
+        _ => return -EINVAL,
+    };
+    if iovcnt == 0 {
+        return sys_read(ops, fd_raw, 0, 0);
+    }
+
+    let mut total: i64 = 0;
+    let mut raw = [0u8; size_of::<IoVec>()];
+
+    for i in 0..iovcnt {
+        let Some(entry_off) = (i as u64).checked_mul(size_of::<IoVec>() as u64) else {
+            return -EFAULT;
+        };
+        let Some(entry_addr) = iov_ptr.checked_add(entry_off) else {
+            return -EFAULT;
+        };
+        if let Err(err) = ops.copy_from_user(&mut raw, entry_addr) {
+            return if total > 0 { total } else { to_neg_errno(err) };
+        }
+        let iov_base = u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let iov_len = u64::from_le_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]);
+        if iov_len == 0 {
+            continue;
+        }
+        let n = sys_read(ops, fd_raw, iov_base, iov_len);
+        if n < 0 {
+            return if total > 0 { total } else { n };
+        }
+        total = total.saturating_add(n);
+        if (n as u64) < iov_len {
+            break;
+        }
+    }
+    total
 }
 
 fn sys_writev(ops: &dyn SyscallHost, fd_raw: u64, iov_ptr: u64, iovcnt_raw: u64) -> i64 {
@@ -4326,6 +4373,7 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
         SYS_IOCTL => sys_ioctl(ops, args[0], args[1], args[2]),
         SYS_PREAD64 => sys_pread64(ops, args[0], args[1], args[2], args[3]),
         SYS_PWRITE64 => sys_pwrite64(ops, args[0], args[1], args[2], args[3]),
+        SYS_READV => sys_readv(ops, args[0], args[1], args[2]),
         SYS_WRITEV => sys_writev(ops, args[0], args[1], args[2]),
         SYS_ACCESS => sys_faccessat(ops, AT_FDCWD as i64 as u64, args[0], args[1]),
         SYS_PIPE => sys_pipe2(ops, args[0], 0),

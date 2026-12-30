@@ -76,6 +76,7 @@ USER_LIBSEAT_TEST_ELF="$USER_LINUX_DIR/libseat_test.elf"
 USER_GLIB_TEST_ELF="$USER_LINUX_DIR/glib_test.elf"
 USER_XFCE_CORE_TEST_ELF="$USER_LINUX_DIR/xfce_core_test.elf"
 USER_GFX_STACK_TEST_ELF="$USER_LINUX_DIR/gfx_stack_test.elf"
+USER_TEXT_STACK_TEST_ELF="$USER_LINUX_DIR/text_stack_test.elf"
 SYSROOT_MUSL="$BUILD_DIR/sysroot-musl"
 MUSL_SRC_DIR="/home/pep/Projects/refs/musl"
 MUSL_BUILD_DIR="$BUILD_DIR/musl-build"
@@ -420,6 +421,14 @@ if [[ -f "$USER_GLIB_TEST_ELF" ]]; then
     if [[ -f "$USER_GFX_STACK_TEST_ELF" ]]; then
         mcopy -i "$UEFI_IMG" "$USER_GFX_STACK_TEST_ELF" ::/bin/gfx_stack_test.elf
     fi
+    for libname in libpng16.so.16 libfreetype.so.6 libfribidi.so.0 libharfbuzz.so.0; do
+        if [[ -f "$USER_LINUX_DIR/libs/$libname" ]]; then
+            mcopy -i "$UEFI_IMG" "$USER_LINUX_DIR/libs/$libname" "::/usr/lib/$libname"
+        fi
+    done
+    if [[ -f "$USER_TEXT_STACK_TEST_ELF" ]]; then
+        mcopy -i "$UEFI_IMG" "$USER_TEXT_STACK_TEST_ELF" ::/bin/text_stack_test.elf
+    fi
 fi
 cat > "$BUILD_DIR/seatd.service" << 'EOF'
 [Unit]
@@ -604,6 +613,14 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             done
             if [[ -f "$USER_GFX_STACK_TEST_ELF" ]]; then
                 cp "$USER_GFX_STACK_TEST_ELF" "$ISO_ROOT/bin/gfx_stack_test.elf"
+            fi
+            for libname in libpng16.so.16 libfreetype.so.6 libfribidi.so.0 libharfbuzz.so.0; do
+                if [[ -f "$USER_LINUX_DIR/libs/$libname" ]]; then
+                    cp "$USER_LINUX_DIR/libs/$libname" "$ISO_ROOT/usr/lib/$libname"
+                fi
+            done
+            if [[ -f "$USER_TEXT_STACK_TEST_ELF" ]]; then
+                cp "$USER_TEXT_STACK_TEST_ELF" "$ISO_ROOT/bin/text_stack_test.elf"
             fi
         fi
         cp "$BUILD_DIR/roket-motd.service" "$ISO_ROOT/etc/systemd/system/roket-motd.service"
