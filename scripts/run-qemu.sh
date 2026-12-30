@@ -118,6 +118,7 @@ fi
 
 BASE_ARGS=(
     -machine q35
+    -smp 4
     -m 1024M
     -no-reboot
     -monitor none

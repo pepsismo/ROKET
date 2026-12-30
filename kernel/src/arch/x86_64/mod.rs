@@ -4,6 +4,7 @@ pub mod gdt;
 pub mod idt;
 pub mod ioapic;
 pub mod port;
+pub mod smp;
 pub mod syscall;
 
 use core::arch::asm;

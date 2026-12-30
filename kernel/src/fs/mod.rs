@@ -166,12 +166,19 @@ fn generate_procfs_bytes(rel: &str) -> Result<Vec<u8>, KernelError> {
             return Ok(s.into_bytes());
         }
         "cpuinfo" => {
-            let s = "processor\t: 0\n\
+            let count = crate::arch::x86_64::smp::online_cpus();
+            let mut s = String::new();
+            for cpu in 0..count {
+                s.push_str(&format!(
+                    "processor\t: {}\n\
                      vendor_id\t: RoketHybrid\n\
                      model name\t: roket x86_64 Multi-ABI Virtual CPU\n\
                      cpu MHz\t\t: 2000.000\n\
-                     flags\t\t: fpu sse sse2 syscall nx\n\n";
-            return Ok(Vec::from(s.as_bytes()));
+                     flags\t\t: fpu sse sse2 syscall nx\n\n",
+                    cpu
+                ));
+            }
+            return Ok(s.into_bytes());
         }
         "version" => {
             return Ok(Vec::from(

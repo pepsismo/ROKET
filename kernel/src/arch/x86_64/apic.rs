@@ -22,6 +22,8 @@ const REG_ID: usize = 0x020;
 const REG_TPR: usize = 0x080;
 const REG_EOI: usize = 0x0B0;
 const REG_SVR: usize = 0x0F0;
+const REG_ICR_LOW: usize = 0x300;
+const REG_ICR_HIGH: usize = 0x310;
 const REG_LVT_TIMER: usize = 0x320;
 const REG_TIMER_INIT_CNT: usize = 0x380;
 const REG_TIMER_CURR_CNT: usize = 0x390;
@@ -159,6 +161,39 @@ fn lapic_write(offset: usize, value: u32) {
 #[inline]
 pub fn eoi() {
     lapic_write(REG_EOI, 0);
+}
+
+/// Returns the current core's hardware Local APIC ID.
+#[inline]
+pub fn current_lapic_id() -> u32 {
+    lapic_read(REG_ID) >> 24
+}
+
+/// Sends a fixed-delivery Inter-Processor Interrupt (IPI) to `target_lapic_id`.
+pub fn send_ipi(target_lapic_id: u32, vector: u8) {
+    // Wait for any previous IPI delivery to finish (bit 12 = Delivery Status).
+    for _ in 0..100_000u32 {
+        if (lapic_read(REG_ICR_LOW) & (1 << 12)) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    lapic_write(REG_ICR_HIGH, target_lapic_id << 24);
+    // Level=Assert (1 << 14), Delivery=Fixed (0), Destination=Physical (0).
+    lapic_write(REG_ICR_LOW, (1 << 14) | u32::from(vector));
+}
+
+/// Enables the Local APIC and periodic timer on an Application Processor (AP).
+pub fn init_ap(ticks_per_10ms: u32) {
+    let mut apic_msr = rdmsr(IA32_APIC_BASE_MSR);
+    apic_msr = (apic_msr | APIC_BASE_ENABLE_BIT) & !APIC_BASE_X2APIC_BIT;
+    wrmsr(IA32_APIC_BASE_MSR, apic_msr);
+
+    lapic_write(REG_TPR, 0);
+    lapic_write(REG_SVR, SVR_APIC_ENABLE | u32::from(SPURIOUS_VECTOR));
+    lapic_write(REG_TIMER_DIV, TIMER_DIV_16);
+    lapic_write(REG_LVT_TIMER, LVT_TIMER_PERIODIC | u32::from(TIMER_VECTOR));
+    lapic_write(REG_TIMER_INIT_CNT, ticks_per_10ms);
 }
 
 /// Calibrates the LAPIC timer over a ~10 ms interval using PIT channel 2.

@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use limine::{
     BaseRevision, RequestsEndMarker, RequestsStartMarker, memmap,
-    request::{BootloaderInfoRequest, HhdmRequest, MemmapRequest},
+    request::{BootloaderInfoRequest, HhdmRequest, MemmapRequest, MpRequest},
 };
 
 #[used]
@@ -47,6 +47,10 @@ static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static MEMMAP_REQUEST: MemmapRequest = MemmapRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MP_REQUEST: MpRequest = MpRequest::new(0);
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
@@ -206,7 +210,7 @@ pub extern "C" fn _start() -> ! {
     }
     serial_println!("[TEST:mm-heap] PASS");
 
-    let lapic_id = match arch::x86_64::apic::init() {
+    let (lapic_id, timer_10ms) = match arch::x86_64::apic::init() {
         Ok(info) => {
             serial_println!(
                 "[BOOT] LAPIC initialized: id={} phys={:#010x} timer_10ms={}",
@@ -214,7 +218,7 @@ pub extern "C" fn _start() -> ! {
                 info.phys_base.as_u64(),
                 info.ticks_per_10ms
             );
-            info.lapic_id
+            (info.lapic_id, info.ticks_per_10ms)
         }
         Err(err) => {
             serial_println!("[BOOT] FAIL: LAPIC init failed: {:?}", err);
@@ -225,6 +229,48 @@ pub extern "C" fn _start() -> ! {
 
     drivers::keyboard::enable_ps2_irq();
     drivers::mouse::enable_ps2_mouse();
+    arch::x86_64::smp::init_bsp(lapic_id, timer_10ms);
+    if let Some(mp_resp) = MP_REQUEST.response() {
+        let (online, expected) = arch::x86_64::smp::start_aps(mp_resp);
+        serial_println!(
+            "[BOOT] SMP initialized: {}/{} CPUs online (bsp_lapic={})",
+            online,
+            expected,
+            mp_resp.bsp_lapic_id
+        );
+        if online > 1 {
+            let tlb_acks = arch::x86_64::smp::send_tlb_shootdown_all_aps();
+            let resched_acks = arch::x86_64::smp::send_reschedule_all_aps();
+            for _ in 0..2_000_000u32 {
+                if arch::x86_64::smp::ap_timer_ticks() > 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            let ap_ticks = arch::x86_64::smp::ap_timer_ticks();
+            if online == expected && tlb_acks == online - 1 && resched_acks == online - 1 && ap_ticks > 0 {
+                serial_println!(
+                    "[TEST:smp-ipi] PASS (cpus={}, tlb_acks={}, resched_acks={}, ap_ticks={})",
+                    online,
+                    tlb_acks,
+                    resched_acks,
+                    ap_ticks
+                );
+            } else {
+                serial_println!(
+                    "[TEST:smp-ipi] FAIL (cpus={}/{}, tlb_acks={}, resched_acks={}, ap_ticks={})",
+                    online,
+                    expected,
+                    tlb_acks,
+                    resched_acks,
+                    ap_ticks
+                );
+                qemu::exit(qemu::QemuExitCode::Failure);
+                arch::halt_loop();
+            }
+        }
+    }
+
     match arch::x86_64::ioapic::init(lapic_id) {
         Ok(ioinfo) => {
             serial_println!(

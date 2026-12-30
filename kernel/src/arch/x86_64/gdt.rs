@@ -182,3 +182,111 @@ pub fn set_kernel_stack(rsp0: u64) {
         ptr::write_unaligned(rsp_ptr, rsp0);
     }
 }
+
+const AP_MAX_SLOTS: usize = 8;
+static AP_TSS: [SyncCell<Tss64>; AP_MAX_SLOTS] = [
+    SyncCell(UnsafeCell::new(Tss64::new())),
+    SyncCell(UnsafeCell::new(Tss64::new())),
+    SyncCell(UnsafeCell::new(Tss64::new())),
+    SyncCell(UnsafeCell::new(Tss64::new())),
+    SyncCell(UnsafeCell::new(Tss64::new())),
+    SyncCell(UnsafeCell::new(Tss64::new())),
+    SyncCell(UnsafeCell::new(Tss64::new())),
+    SyncCell(UnsafeCell::new(Tss64::new())),
+];
+static AP_DF_STACKS: [SyncCell<AlignedStack>; AP_MAX_SLOTS] = [
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+];
+static AP_NMI_STACKS: [SyncCell<AlignedStack>; AP_MAX_SLOTS] = [
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+    SyncCell(UnsafeCell::new(AlignedStack([0; IST_STACK_SIZE]))),
+];
+const fn base_gdt() -> GdtTable {
+    GdtTable {
+        entries: [
+            0x0000_0000_0000_0000,
+            0x00AF_9A00_0000_FFFF,
+            0x00CF_9200_0000_FFFF,
+            0x00CF_F200_0000_FFFF,
+            0x00AF_FA00_0000_FFFF,
+            0x0000_0000_0000_0000,
+            0x0000_0000_0000_0000,
+        ],
+    }
+}
+static AP_GDTS: [SyncCell<GdtTable>; AP_MAX_SLOTS] = [
+    SyncCell(UnsafeCell::new(base_gdt())),
+    SyncCell(UnsafeCell::new(base_gdt())),
+    SyncCell(UnsafeCell::new(base_gdt())),
+    SyncCell(UnsafeCell::new(base_gdt())),
+    SyncCell(UnsafeCell::new(base_gdt())),
+    SyncCell(UnsafeCell::new(base_gdt())),
+    SyncCell(UnsafeCell::new(base_gdt())),
+    SyncCell(UnsafeCell::new(base_gdt())),
+];
+
+/// Initializes a dedicated GDT, TSS, and IST stacks for Application Processor `cpu_id`.
+pub fn init_ap(cpu_id: usize) {
+    let slot = cpu_id.min(AP_MAX_SLOTS - 1);
+    let df_top = stack_top(&AP_DF_STACKS[slot]);
+    let nmi_top = stack_top(&AP_NMI_STACKS[slot]);
+
+    // SAFETY: Each AP invokes `init_ap` with its own unique `cpu_id` slot.
+    let (tss_base, tss_limit) = unsafe {
+        let tss_ptr = AP_TSS[slot].0.get();
+        let ist_ptr = ptr::addr_of_mut!((*tss_ptr).ist) as *mut u64;
+        ptr::write_unaligned(ist_ptr.add((DOUBLE_FAULT_IST_INDEX - 1) as usize), df_top);
+        ptr::write_unaligned(ist_ptr.add((NMI_IST_INDEX - 1) as usize), nmi_top);
+        (tss_ptr as u64, (size_of::<Tss64>() - 1) as u32)
+    };
+    let (tss_low, tss_high) = encode_tss_descriptor(tss_base, tss_limit);
+
+    // SAFETY: Exclusive access to `AP_GDTS[slot]` for this AP.
+    let gdtr = unsafe {
+        let gdt = &mut *AP_GDTS[slot].0.get();
+        gdt.entries[5] = tss_low;
+        gdt.entries[6] = tss_high;
+        DescriptorTablePointer {
+            limit: (7 * size_of::<u64>() - 1) as u16,
+            base: gdt.entries.as_ptr() as u64,
+        }
+    };
+
+    // SAFETY: Reloading segment selectors and TR with this AP's valid GDT/TSS in CPL0.
+    unsafe {
+        asm!(
+            "lgdt [{gdtr}]",
+            "push {kcode}",
+            "lea {tmp}, [rip + 2f]",
+            "push {tmp}",
+            "retfq",
+            "2:",
+            "mov ax, {kdata}",
+            "mov ds, ax",
+            "mov es, ax",
+            "mov fs, ax",
+            "mov gs, ax",
+            "mov ss, ax",
+            "ltr {tss:x}",
+            gdtr = in(reg) &gdtr,
+            kcode = const KERNEL_CODE_SELECTOR as u64,
+            kdata = const KERNEL_DATA_SELECTOR,
+            tss = in(reg) TSS_SELECTOR,
+            tmp = lateout(reg) _,
+            out("rax") _,
+        );
+    }
+}

@@ -166,6 +166,8 @@ unsafe extern "C" {
     fn irq_stub_timer();
     fn irq_stub_keyboard();
     fn irq_stub_mouse();
+    fn irq_stub_ipi_resched();
+    fn irq_stub_ipi_tlb();
     fn irq_stub_spurious();
 }
 
@@ -289,6 +291,18 @@ irq_stub_keyboard:
 irq_stub_mouse:
     push 0
     push 44
+    jmp irq_common_stub
+
+.global irq_stub_ipi_resched
+irq_stub_ipi_resched:
+    push 0
+    push 48
+    jmp irq_common_stub
+
+.global irq_stub_ipi_tlb
+irq_stub_ipi_tlb:
+    push 0
+    push 49
     jmp irq_common_stub
 
 .global irq_stub_spurious
@@ -563,11 +577,16 @@ extern "C" fn irq_dispatch(
     regs: &mut SavedRegisters,
 ) {
     if vector == u64::from(TIMER_VECTOR) {
-        TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
-        apic::eoi();
-        if cpl == 3 {
-            crate::task::on_timer_tick_from_user();
-            deliver_irq_return_hook(frame, regs);
+        crate::arch::x86_64::smp::record_timer_tick();
+        if crate::arch::x86_64::smp::current_cpu_id() == 0 {
+            TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+            apic::eoi();
+            if cpl == 3 {
+                crate::task::on_timer_tick_from_user();
+                deliver_irq_return_hook(frame, regs);
+            }
+        } else {
+            apic::eoi();
         }
         return;
     }
@@ -589,6 +608,18 @@ extern "C" fn irq_dispatch(
         if cpl == 3 {
             deliver_irq_return_hook(frame, regs);
         }
+        return;
+    }
+
+    if vector == u64::from(crate::arch::x86_64::smp::IPI_RESCHEDULE_VECTOR) {
+        crate::arch::x86_64::smp::record_ipi_resched();
+        apic::eoi();
+        return;
+    }
+
+    if vector == u64::from(crate::arch::x86_64::smp::IPI_TLB_SHOOTDOWN_VECTOR) {
+        crate::arch::x86_64::smp::record_ipi_tlb();
+        apic::eoi();
         return;
     }
 
@@ -649,6 +680,18 @@ pub fn init() {
             KERNEL_CODE_SELECTOR,
             0,
         );
+        idt.entries[usize::from(crate::arch::x86_64::smp::IPI_RESCHEDULE_VECTOR)] =
+            IdtEntry::interrupt_gate(
+                irq_stub_ipi_resched as *const () as u64,
+                KERNEL_CODE_SELECTOR,
+                0,
+            );
+        idt.entries[usize::from(crate::arch::x86_64::smp::IPI_TLB_SHOOTDOWN_VECTOR)] =
+            IdtEntry::interrupt_gate(
+                irq_stub_ipi_tlb as *const () as u64,
+                KERNEL_CODE_SELECTOR,
+                0,
+            );
         idt.entries[usize::from(SPURIOUS_VECTOR)] = IdtEntry::interrupt_gate(
             irq_stub_spurious as *const () as u64,
             KERNEL_CODE_SELECTOR,
@@ -663,6 +706,22 @@ pub fn init() {
 
     // SAFETY: `idtr` references a valid, aligned 256-entry static IDT with
     // handlers for exceptions `0..32` pointing to valid CPL0 code.
+    unsafe {
+        asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
+    }
+}
+
+/// Loads the already-initialized shared IDT onto an Application Processor (AP).
+pub fn load() {
+    // SAFETY: `IDT` is fully populated by BSP before APs are started and treated as read-only.
+    let idtr = unsafe {
+        let idt = &*IDT.0.get();
+        DescriptorTablePointer {
+            limit: (size_of::<IdtTable>() - 1) as u16,
+            base: idt.entries.as_ptr() as u64,
+        }
+    };
+    // SAFETY: Loading the shared read-only IDT in CPL0 on an AP is safe.
     unsafe {
         asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
     }
