@@ -69,6 +69,9 @@ struct compositor_surface {
     int x;
     int y;
     int pos_init;
+    int maximized;
+    int saved_x;
+    int saved_y;
 
     /* zwlr_layer_surface_v1 state */
     uint32_t layer;
@@ -677,6 +680,41 @@ static void toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r, 
     (void)c; (void)r; (void)o;
 }
 
+static void toplevel_set_maximized(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (!s || !s->xdg_surface_res || !s->xdg_toplevel_res) return;
+    if (!s->maximized) {
+        s->saved_x = s->x;
+        s->saved_y = s->y;
+        s->maximized = 1;
+    }
+    s->x = 0;
+    s->y = 24;
+    struct wl_array states;
+    wl_array_init(&states);
+    uint32_t *st1 = wl_array_add(&states, sizeof(uint32_t));
+    if (st1) *st1 = XDG_TOPLEVEL_STATE_ACTIVATED;
+    uint32_t *st2 = wl_array_add(&states, sizeof(uint32_t));
+    if (st2) *st2 = XDG_TOPLEVEL_STATE_MAXIMIZED;
+    int32_t mw = (int32_t)g_state.fb_w;
+    int32_t mh = (int32_t)(g_state.fb_h > 24 ? g_state.fb_h - 24 : g_state.fb_h);
+    xdg_toplevel_send_configure(s->xdg_toplevel_res, mw, mh, &states);
+    wl_array_release(&states);
+    xdg_surface_send_configure(s->xdg_surface_res, next_serial());
+}
+static void toplevel_unset_maximized(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    struct compositor_surface *s = wl_resource_get_user_data(r);
+    if (!s || !s->xdg_surface_res || !s->xdg_toplevel_res) return;
+    if (s->maximized) {
+        s->x = s->saved_x;
+        s->y = s->saved_y;
+        s->maximized = 0;
+    }
+    send_toplevel_configure(s);
+}
+
 static const struct xdg_toplevel_interface g_toplevel_impl = {
     .destroy = toplevel_destroy,
     .set_parent = toplevel_set_parent,
@@ -687,8 +725,8 @@ static const struct xdg_toplevel_interface g_toplevel_impl = {
     .resize = toplevel_resize,
     .set_max_size = toplevel_set_size,
     .set_min_size = toplevel_set_size,
-    .set_maximized = toplevel_noop,
-    .unset_maximized = toplevel_noop,
+    .set_maximized = toplevel_set_maximized,
+    .unset_maximized = toplevel_unset_maximized,
     .set_fullscreen = toplevel_set_fullscreen,
     .unset_fullscreen = toplevel_noop,
     .set_minimized = toplevel_noop,

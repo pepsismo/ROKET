@@ -356,10 +356,13 @@ mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
     ::/usr/share ::/usr/share/fonts \
     ::/usr/share/icons ::/usr/share/icons/default ::/usr/share/icons/default/cursors \
     ::/usr/share/icons/Adwaita ::/usr/share/icons/Adwaita/cursors \
+    ::/usr/share/icons/Adwaita/16x16 ::/usr/share/icons/Adwaita/16x16/places ::/usr/share/icons/Adwaita/16x16/mimetypes ::/usr/share/icons/Adwaita/16x16/status \
+    ::/usr/share/icons/hicolor ::/usr/share/icons/hicolor/16x16 ::/usr/share/icons/hicolor/16x16/places ::/usr/share/icons/hicolor/16x16/mimetypes \
     ::/usr/share/X11 ::/usr/share/X11/xkb \
     ::/usr/share/X11/xkb/rules ::/usr/share/X11/xkb/keycodes \
     ::/usr/share/X11/xkb/types ::/usr/share/X11/xkb/compat ::/usr/share/X11/xkb/symbols \
     ::/etc ::/etc/dbus-1 ::/etc/fonts ::/etc/systemd ::/etc/systemd/system \
+    ::/var ::/var/lib ::/var/lib/dbus \
     ::/run ::/run/dbus \
     ::/Library ::/Library/LaunchDaemons ::/home ::/home/roket \
     ::/c ::/c/Windows ::/c/Windows/System32 ::/c/Windows/System32/config "::/c/Program Files" ::/c/Users ::/c/Users/roket ::/c/Temp
@@ -517,14 +520,49 @@ EOF
     cat > "$BUILD_DIR/icons-adwaita.theme" << 'EOF'
 [Icon Theme]
 Name=Adwaita
-Directories=cursors
+Directories=cursors,16x16/places,16x16/mimetypes,16x16/status
 
 [cursors]
 Size=24
 Context=Cursors
+
+[16x16/places]
+Size=16
+Context=Places
+Type=Fixed
+
+[16x16/mimetypes]
+Size=16
+Context=MimeTypes
+Type=Fixed
+
+[16x16/status]
+Size=16
+Context=Status
+Type=Fixed
 EOF
+    cat > "$BUILD_DIR/icons-hicolor.theme" << 'EOF'
+[Icon Theme]
+Name=Hicolor
+Inherits=Adwaita
+Directories=16x16/places,16x16/mimetypes
+
+[16x16/places]
+Size=16
+Context=Places
+Type=Fixed
+
+[16x16/mimetypes]
+Size=16
+Context=MimeTypes
+Type=Fixed
+EOF
+    printf '524f4b45544f53303030303030303031\n' > "$BUILD_DIR/machine-id"
+    mcopy -i "$UEFI_IMG" "$BUILD_DIR/machine-id" ::/etc/machine-id
+    mcopy -i "$UEFI_IMG" "$BUILD_DIR/machine-id" ::/var/lib/dbus/machine-id
     mcopy -i "$UEFI_IMG" "$BUILD_DIR/icons-default.theme" ::/usr/share/icons/default/index.theme
     mcopy -i "$UEFI_IMG" "$BUILD_DIR/icons-adwaita.theme" ::/usr/share/icons/Adwaita/index.theme
+    mcopy -i "$UEFI_IMG" "$BUILD_DIR/icons-hicolor.theme" ::/usr/share/icons/hicolor/index.theme
     mcopy -i "$UEFI_IMG" /usr/share/icons/Adwaita/cursors/default ::/usr/share/icons/default/cursors/default
     mcopy -i "$UEFI_IMG" /usr/share/icons/Adwaita/cursors/default ::/usr/share/icons/default/cursors/left_ptr
     for cname in default left_ptr text pointer hand2 nw-resize n-resize ne-resize w-resize e-resize sw-resize s-resize se-resize; do
@@ -532,6 +570,19 @@ EOF
             mcopy -i "$UEFI_IMG" "/usr/share/icons/Adwaita/cursors/$cname" "::/usr/share/icons/Adwaita/cursors/$cname"
         fi
     done
+    for iname in folder.png user-home.png folder-documents.png folder-download.png; do
+        if [[ -f "/usr/share/icons/Adwaita/16x16/places/$iname" ]]; then
+            mcopy -i "$UEFI_IMG" "/usr/share/icons/Adwaita/16x16/places/$iname" "::/usr/share/icons/Adwaita/16x16/places/$iname"
+        fi
+    done
+    for iname in inode-directory.png inode-symlink.png text-x-generic.png text-x-script.png application-x-executable.png application-x-sharedlib.png application-x-generic.png image-x-generic.png; do
+        if [[ -f "/usr/share/icons/Adwaita/16x16/mimetypes/$iname" ]]; then
+            mcopy -i "$UEFI_IMG" "/usr/share/icons/Adwaita/16x16/mimetypes/$iname" "::/usr/share/icons/Adwaita/16x16/mimetypes/$iname"
+        fi
+    done
+    if [[ -f "/usr/share/icons/Adwaita/16x16/mimetypes/image-x-generic.png" ]]; then
+        mcopy -i "$UEFI_IMG" "/usr/share/icons/Adwaita/16x16/mimetypes/image-x-generic.png" "::/usr/share/icons/Adwaita/16x16/status/image-missing.png"
+    fi
 fi
 XKB_ROOT="/usr/share/X11/xkb"
 if [[ -d "$XKB_ROOT/rules" ]]; then
@@ -830,9 +881,19 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             cp /usr/share/fonts/liberation/LiberationSans-Regular.ttf "$ISO_ROOT/usr/share/fonts/LiberationSans-Regular.ttf"
         fi
         if [[ -f /usr/share/icons/Adwaita/cursors/default ]]; then
-            mkdir -p "$ISO_ROOT/usr/share/icons/default/cursors" "$ISO_ROOT/usr/share/icons/Adwaita/cursors"
+            mkdir -p "$ISO_ROOT/usr/share/icons/default/cursors" \
+                "$ISO_ROOT/usr/share/icons/Adwaita/cursors" \
+                "$ISO_ROOT/usr/share/icons/Adwaita/16x16/places" \
+                "$ISO_ROOT/usr/share/icons/Adwaita/16x16/mimetypes" \
+                "$ISO_ROOT/usr/share/icons/Adwaita/16x16/status" \
+                "$ISO_ROOT/usr/share/icons/hicolor/16x16/places" \
+                "$ISO_ROOT/usr/share/icons/hicolor/16x16/mimetypes" \
+                "$ISO_ROOT/var/lib/dbus"
+            cp "$BUILD_DIR/machine-id" "$ISO_ROOT/etc/machine-id"
+            cp "$BUILD_DIR/machine-id" "$ISO_ROOT/var/lib/dbus/machine-id"
             cp "$BUILD_DIR/icons-default.theme" "$ISO_ROOT/usr/share/icons/default/index.theme"
             cp "$BUILD_DIR/icons-adwaita.theme" "$ISO_ROOT/usr/share/icons/Adwaita/index.theme"
+            cp "$BUILD_DIR/icons-hicolor.theme" "$ISO_ROOT/usr/share/icons/hicolor/index.theme"
             cp -L /usr/share/icons/Adwaita/cursors/default "$ISO_ROOT/usr/share/icons/default/cursors/default"
             cp -L /usr/share/icons/Adwaita/cursors/default "$ISO_ROOT/usr/share/icons/default/cursors/left_ptr"
             for cname in default left_ptr text pointer hand2 nw-resize n-resize ne-resize w-resize e-resize sw-resize s-resize se-resize; do
@@ -840,6 +901,19 @@ if [[ "$BUILD_ISO" != "no" ]]; then
                     cp -L "/usr/share/icons/Adwaita/cursors/$cname" "$ISO_ROOT/usr/share/icons/Adwaita/cursors/$cname"
                 fi
             done
+            for iname in folder.png user-home.png folder-documents.png folder-download.png; do
+                if [[ -f "/usr/share/icons/Adwaita/16x16/places/$iname" ]]; then
+                    cp -L "/usr/share/icons/Adwaita/16x16/places/$iname" "$ISO_ROOT/usr/share/icons/Adwaita/16x16/places/$iname"
+                fi
+            done
+            for iname in inode-directory.png inode-symlink.png text-x-generic.png text-x-script.png application-x-executable.png application-x-sharedlib.png application-x-generic.png image-x-generic.png; do
+                if [[ -f "/usr/share/icons/Adwaita/16x16/mimetypes/$iname" ]]; then
+                    cp -L "/usr/share/icons/Adwaita/16x16/mimetypes/$iname" "$ISO_ROOT/usr/share/icons/Adwaita/16x16/mimetypes/$iname"
+                fi
+            done
+            if [[ -f "/usr/share/icons/Adwaita/16x16/mimetypes/image-x-generic.png" ]]; then
+                cp -L "/usr/share/icons/Adwaita/16x16/mimetypes/image-x-generic.png" "$ISO_ROOT/usr/share/icons/Adwaita/16x16/status/image-missing.png"
+            fi
         fi
         if [[ -d "$XKB_ROOT/rules" ]]; then
             for sub in rules keycodes types compat symbols; do
