@@ -286,6 +286,60 @@ pub trait SyscallHost {
         timeout_ns: Option<u64>,
     ) -> Result<bool, HostError>;
     fn futex_wake(&self, uaddr: u64, max_wake: usize) -> Result<usize, HostError>;
+    fn futex_wait_bitset(
+        &self,
+        uaddr: u64,
+        expected: u32,
+        timeout_ns: Option<u64>,
+        _bitset: u32,
+    ) -> Result<bool, HostError> {
+        self.futex_wait(uaddr, expected, timeout_ns)
+    }
+    fn futex_wake_bitset(
+        &self,
+        uaddr: u64,
+        max_wake: usize,
+        _bitset: u32,
+    ) -> Result<usize, HostError> {
+        self.futex_wake(uaddr, max_wake)
+    }
+    fn futex_requeue(
+        &self,
+        _uaddr: u64,
+        _uaddr2: u64,
+        _max_wake: usize,
+        _max_requeue: usize,
+        _cmp_val: Option<u32>,
+    ) -> Result<usize, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn create_timer(&self, _cloexec: bool, _nonblock: bool) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn timer_set(
+        &self,
+        _handle: u32,
+        _abstime: bool,
+        _value_ns: u64,
+        _interval_ns: u64,
+    ) -> Result<(u64, u64), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn timer_get(&self, _handle: u32) -> Result<(u64, u64), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn create_fswatch(&self, _cloexec: bool, _nonblock: bool) -> Result<u32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn fswatch_add(&self, _handle: u32, _path: &str, _mask: u32) -> Result<i32, HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn fswatch_rm(&self, _handle: u32, _wd: i32) -> Result<(), HostError> {
+        Err(HostError::NotSupported)
+    }
+    fn fswatch_pop(&self, _handle: u32, _name_out: &mut [u8]) -> Result<Option<(i32, u32, usize)>, HostError> {
+        Err(HostError::NotSupported)
+    }
     fn close_handle(&self, handle: u32) -> Result<(), HostError>;
     fn map_anonymous(
         &self,

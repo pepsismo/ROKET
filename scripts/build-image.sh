@@ -64,6 +64,7 @@ USER_SYSTEMD_ELF="$USER_LINUX_DIR/roket-systemd.elf"
 USER_SYSTEMCTL_ELF="$USER_LINUX_DIR/systemctl.elf"
 USER_WAYLAND_ELF="$USER_LINUX_DIR/roket-wayland.elf"
 USER_WL_CLIENT_ELF="$USER_LINUX_DIR/wl_client.elf"
+USER_GUI_IPC_TEST_ELF="$USER_LINUX_DIR/gui_ipc_test.elf"
 USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
 EDIT_SRC="${EDIT_SRC:-$HOME/Projects/refs/edit/target/x86_64-unknown-linux-musl/release/edit}"
 USER_WIN_EXE="$USER_LINUX_DIR/hello_win.exe"
@@ -147,6 +148,9 @@ gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/desktop/wl_client.c" -o "$USER_WL_CLIENT_ELF"
+gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
+    -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+    "$ROOT_DIR/userland/tests/linux/gui_ipc_test.c" -o "$USER_GUI_IPC_TEST_ELF"
 
 MINGW_CC="$(command -v x86_64-w64-mingw32-gcc || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-gcc)"
 MINGW_DLLTOOL="$(command -v x86_64-w64-mingw32-dlltool || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-dlltool)"
@@ -325,6 +329,7 @@ mcopy -i "$UEFI_IMG" "$USER_SYSTEMD_ELF" ::/bin/roket-systemd.elf
 mcopy -i "$UEFI_IMG" "$USER_SYSTEMCTL_ELF" ::/bin/systemctl.elf
 mcopy -i "$UEFI_IMG" "$USER_WAYLAND_ELF" ::/bin/roket-wayland.elf
 mcopy -i "$UEFI_IMG" "$USER_WL_CLIENT_ELF" ::/bin/wl_client.elf
+mcopy -i "$UEFI_IMG" "$USER_GUI_IPC_TEST_ELF" ::/bin/gui_ipc_test.elf
 cat > "$BUILD_DIR/roket-motd.service" << 'EOF'
 [Unit]
 Description=Roket MOTD Banner Service
@@ -451,6 +456,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_SYSTEMCTL_ELF" "$ISO_ROOT/bin/systemctl.elf"
         cp "$USER_WAYLAND_ELF" "$ISO_ROOT/bin/roket-wayland.elf"
         cp "$USER_WL_CLIENT_ELF" "$ISO_ROOT/bin/wl_client.elf"
+        cp "$USER_GUI_IPC_TEST_ELF" "$ISO_ROOT/bin/gui_ipc_test.elf"
         cp "$BUILD_DIR/roket-motd.service" "$ISO_ROOT/etc/systemd/system/roket-motd.service"
         cp "$BUILD_DIR/roket-wayland.service" "$ISO_ROOT/etc/systemd/system/roket-wayland.service"
         cp "$BUILD_DIR/com.roket.agent.plist" "$ISO_ROOT/Library/LaunchDaemons/com.roket.agent.plist"

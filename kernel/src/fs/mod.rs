@@ -372,6 +372,12 @@ fn open_tmpfs(
     if let Some((_, backing)) = tmp.files.iter().find(|(p, _)| p == rel) {
         if truncate && writable {
             backing.lock_irqsave().clear();
+            let mut full = String::from("/tmp/");
+            full.push_str(rel);
+            let obj = Arc::new(FileObject::from_shared(Arc::clone(backing), writable));
+            drop(tmp);
+            crate::object::fswatch::notify(&full, crate::object::fswatch::FS_EVENT_MODIFY);
+            return Ok(obj);
         }
         return Ok(Arc::new(FileObject::from_shared(
             Arc::clone(backing),
@@ -384,6 +390,10 @@ fn open_tmpfs(
         }
         let backing = Arc::new(SpinLock::new(Vec::new()));
         tmp.files.push((String::from(rel), Arc::clone(&backing)));
+        drop(tmp);
+        let mut full = String::from("/tmp/");
+        full.push_str(rel);
+        crate::object::fswatch::notify(&full, crate::object::fswatch::FS_EVENT_CREATE);
         return Ok(Arc::new(FileObject::from_shared(backing, true)));
     }
     Err(KernelError::NotFound)
@@ -461,6 +471,7 @@ pub fn open_file(
                 }
                 Err(KernelError::NotFound) if create && writable => {
                     ext4::write_file(rel, &[])?;
+                    crate::object::fswatch::notify(&norm, crate::object::fswatch::FS_EVENT_CREATE);
                     Ok(Arc::new(FileObject::new_persistent(norm, Vec::new())))
                 }
                 Err(err) => Err(err),
@@ -491,9 +502,15 @@ pub fn create_dir(path: &str) -> Result<(), KernelError> {
                 return Err(KernelError::NotFound);
             }
             tmp.dirs.push(String::from(rel));
+            drop(tmp);
+            crate::object::fswatch::notify(&norm, crate::object::fswatch::FS_EVENT_CREATE);
             Ok(())
         }
-        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::create_dir(&norm),
+        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => {
+            fat32::create_dir(&norm)?;
+            crate::object::fswatch::notify(&norm, crate::object::fswatch::FS_EVENT_CREATE);
+            Ok(())
+        }
     }
 }
 
@@ -511,6 +528,8 @@ pub fn remove(path: &str) -> Result<(), KernelError> {
             let mut tmp = TMPFS.lock_irqsave();
             if let Some(idx) = tmp.files.iter().position(|(p, _)| p == rel) {
                 tmp.files.remove(idx);
+                drop(tmp);
+                crate::object::fswatch::notify(&norm, crate::object::fswatch::FS_EVENT_DELETE);
                 return Ok(());
             }
             if let Some(idx) = tmp.dirs.iter().position(|d| d == rel) {
@@ -526,7 +545,11 @@ pub fn remove(path: &str) -> Result<(), KernelError> {
             }
             Err(KernelError::NotFound)
         }
-        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => fat32::remove_entry(&norm),
+        (MountBackend::Fat32Subtree | MountBackend::Fat32Root, _) => {
+            fat32::remove_entry(&norm)?;
+            crate::object::fswatch::notify(&norm, crate::object::fswatch::FS_EVENT_DELETE);
+            Ok(())
+        }
     }
 }
 
@@ -590,6 +613,9 @@ pub fn rename(old_path: &str, new_path: &str, replace_existing: bool) -> Result<
 
             if let Some(src_f_idx) = tmp.files.iter().position(|(p, _)| p == old_rel) {
                 tmp.files[src_f_idx].0 = String::from(new_rel);
+                drop(tmp);
+                crate::object::fswatch::notify(&old_norm, crate::object::fswatch::FS_EVENT_DELETE);
+                crate::object::fswatch::notify(&new_norm, crate::object::fswatch::FS_EVENT_MOVED_TO);
                 return Ok(());
             }
             if let Some(src_d_idx) = tmp.dirs.iter().position(|d| d == old_rel) {

@@ -12,6 +12,7 @@ use crate::task;
 
 struct AddrWaiter {
     phys_key: u64,
+    bitset: u32,
     woken: Arc<AtomicBool>,
 }
 
@@ -59,6 +60,20 @@ pub fn wait_on_user_addr(
     expected: u64,
     timeout_ns: Option<u64>,
 ) -> Result<bool, KernelError> {
+    wait_on_user_addr_bitset(user_addr, width_bytes, expected, timeout_ns, u32::MAX)
+}
+
+/// Same as `wait_on_user_addr`, filtering wakeups by `bitset` (`FUTEX_WAIT_BITSET`).
+pub fn wait_on_user_addr_bitset(
+    user_addr: u64,
+    width_bytes: usize,
+    expected: u64,
+    timeout_ns: Option<u64>,
+    bitset: u32,
+) -> Result<bool, KernelError> {
+    if bitset == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     let phys_key = resolve_user_phys_key(user_addr, width_bytes)?;
 
     let woken = {
@@ -81,6 +96,7 @@ pub fn wait_on_user_addr(
         let flag = Arc::new(AtomicBool::new(false));
         queue.push(AddrWaiter {
             phys_key,
+            bitset,
             woken: Arc::clone(&flag),
         });
         flag
@@ -117,6 +133,19 @@ pub fn wake_user_addr(
     width_bytes: usize,
     max_wake: usize,
 ) -> Result<usize, KernelError> {
+    wake_user_addr_bitset(user_addr, width_bytes, max_wake, u32::MAX)
+}
+
+/// Same as `wake_user_addr`, matching only waiters whose `bitset & mask != 0`.
+pub fn wake_user_addr_bitset(
+    user_addr: u64,
+    width_bytes: usize,
+    max_wake: usize,
+    bitset: u32,
+) -> Result<usize, KernelError> {
+    if bitset == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     let phys_key = resolve_user_phys_key(user_addr, width_bytes)?;
     if max_wake == 0 {
         return Ok(0);
@@ -126,13 +155,56 @@ pub fn wake_user_addr(
     let mut woken_count = 0usize;
     let mut idx = 0usize;
     while idx < queue.len() && woken_count < max_wake {
-        if queue[idx].phys_key == phys_key {
+        if queue[idx].phys_key == phys_key && (queue[idx].bitset & bitset) != 0 {
             let entry = queue.remove(idx);
             entry.woken.store(true, Ordering::Release);
             woken_count += 1;
         } else {
             idx += 1;
         }
+    }
+    Ok(woken_count)
+}
+
+/// Atomically verifies `*uaddr == cmp_val` (if `Some`), wakes up to `max_wake`
+/// waiters on `uaddr`, and requeues up to `max_requeue` remaining waiters onto `uaddr2`.
+pub fn requeue_user_addr(
+    uaddr: u64,
+    uaddr2: u64,
+    width_bytes: usize,
+    max_wake: usize,
+    max_requeue: usize,
+    cmp_val: Option<u32>,
+) -> Result<usize, KernelError> {
+    let key1 = resolve_user_phys_key(uaddr, width_bytes)?;
+    let key2 = resolve_user_phys_key(uaddr2, width_bytes)?;
+
+    let mut queue = ADDR_WAITERS.lock_irqsave();
+    if let Some(expected) = cmp_val {
+        let mut raw = [0u8; 4];
+        uaccess::copy_from_user(&mut raw, uaddr)?;
+        if u32::from_le_bytes(raw) != expected {
+            return Err(KernelError::WouldBlock);
+        }
+    }
+
+    let mut woken_count = 0usize;
+    let mut requeued_count = 0usize;
+    let mut idx = 0usize;
+    while idx < queue.len() && (woken_count < max_wake || requeued_count < max_requeue) {
+        if queue[idx].phys_key == key1 {
+            if woken_count < max_wake {
+                let entry = queue.remove(idx);
+                entry.woken.store(true, Ordering::Release);
+                woken_count += 1;
+                continue;
+            }
+            if requeued_count < max_requeue {
+                queue[idx].phys_key = key2;
+                requeued_count += 1;
+            }
+        }
+        idx += 1;
     }
     Ok(woken_count)
 }

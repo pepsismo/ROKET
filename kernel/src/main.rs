@@ -2109,6 +2109,158 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
         sync::wait::wake_user_addr(uaddr, 4, max_wake).map_err(map_kernel_err)
     }
 
+    fn futex_wait_bitset(
+        &self,
+        uaddr: u64,
+        expected: u32,
+        timeout_ns: Option<u64>,
+        bitset: u32,
+    ) -> Result<bool, roket_linux::HostError> {
+        sync::wait::wait_on_user_addr_bitset(uaddr, 4, u64::from(expected), timeout_ns, bitset)
+            .map_err(map_kernel_err)
+    }
+
+    fn futex_wake_bitset(
+        &self,
+        uaddr: u64,
+        max_wake: usize,
+        bitset: u32,
+    ) -> Result<usize, roket_linux::HostError> {
+        sync::wait::wake_user_addr_bitset(uaddr, 4, max_wake, bitset).map_err(map_kernel_err)
+    }
+
+    fn futex_requeue(
+        &self,
+        uaddr: u64,
+        uaddr2: u64,
+        max_wake: usize,
+        max_requeue: usize,
+        cmp_val: Option<u32>,
+    ) -> Result<usize, roket_linux::HostError> {
+        sync::wait::requeue_user_addr(uaddr, uaddr2, 4, max_wake, max_requeue, cmp_val)
+            .map_err(map_kernel_err)
+    }
+
+    fn create_timer(
+        &self,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<u32, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::OutOfMemory)?;
+        let obj: Arc<dyn object::KernelObject> = object::timer::TimerObject::new();
+        let status_bits = if nonblock {
+            object::HandleStatus::NONBLOCK
+        } else {
+            0
+        };
+        let rights =
+            object::Rights::READ | object::Rights::WAIT | object::Rights::DUP | object::Rights::CLOSE;
+        let hid = proc
+            .objects
+            .lock_irqsave()
+            .insert_from_with_flags(0, obj, rights, cloexec, status_bits)
+            .map_err(map_kernel_err)?;
+        Ok(hid.0)
+    }
+
+    fn timer_set(
+        &self,
+        handle: u32,
+        abstime: bool,
+        value_ns: u64,
+        interval_ns: u64,
+    ) -> Result<(u64, u64), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        obj.timer_set(abstime, value_ns, interval_ns)
+            .map_err(map_kernel_err)
+    }
+
+    fn timer_get(&self, handle: u32) -> Result<(u64, u64), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        obj.timer_get().map_err(map_kernel_err)
+    }
+
+    fn create_fswatch(
+        &self,
+        cloexec: bool,
+        nonblock: bool,
+    ) -> Result<u32, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::OutOfMemory)?;
+        let obj: Arc<dyn object::KernelObject> = object::fswatch::FsWatchObject::new();
+        let status_bits = if nonblock {
+            object::HandleStatus::NONBLOCK
+        } else {
+            0
+        };
+        let rights =
+            object::Rights::READ | object::Rights::WAIT | object::Rights::DUP | object::Rights::CLOSE;
+        let hid = proc
+            .objects
+            .lock_irqsave()
+            .insert_from_with_flags(0, obj, rights, cloexec, status_bits)
+            .map_err(map_kernel_err)?;
+        Ok(hid.0)
+    }
+
+    fn fswatch_add(
+        &self,
+        handle: u32,
+        path: &str,
+        mask: u32,
+    ) -> Result<i32, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        let cwd = proc.cwd.lock_irqsave().clone();
+        let norm = fs::resolve_path(&cwd, path);
+        obj.fswatch_add(&norm, mask).map_err(map_kernel_err)
+    }
+
+    fn fswatch_rm(&self, handle: u32, wd: i32) -> Result<(), roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        obj.fswatch_rm(wd).map_err(map_kernel_err)
+    }
+
+    fn fswatch_pop(
+        &self,
+        handle: u32,
+        name_out: &mut [u8],
+    ) -> Result<Option<(i32, u32, usize)>, roket_linux::HostError> {
+        let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
+        let obj = proc
+            .objects
+            .lock_irqsave()
+            .get(object::HandleId(handle), object::Rights::READ)
+            .map_err(map_kernel_err)?;
+        match obj.fswatch_pop().map_err(map_kernel_err)? {
+            None => Ok(None),
+            Some((wd, mask, name)) => {
+                let bytes = name.as_bytes();
+                let n = bytes.len().min(name_out.len());
+                name_out[..n].copy_from_slice(&bytes[..n]);
+                Ok(Some((wd, mask, n)))
+            }
+        }
+    }
+
     fn close_handle(&self, handle: u32) -> Result<(), roket_linux::HostError> {
         let proc = task::current_process().ok_or(roket_linux::HostError::BadHandle)?;
         proc.objects

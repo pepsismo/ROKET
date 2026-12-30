@@ -7,9 +7,11 @@ use crate::drivers::serial;
 use crate::error::KernelError;
 use crate::sync::spinlock::SpinLock;
 
+pub mod fswatch;
 pub mod local_ipc;
 pub mod memfd;
 pub mod pty;
+pub mod timer;
 
 /// Neutral handle index inside a process's `ObjectTable`.
 ///
@@ -74,6 +76,8 @@ pub enum ObjectKind {
     Socket,
     EventCounter,
     IoMux,
+    Timer,
+    FsWatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +262,31 @@ pub trait KernelObject: Send + Sync {
     }
 
     fn pty_set_locked(&self, _locked: bool) -> Result<(), KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn timer_set(
+        &self,
+        _abstime: bool,
+        _value_ns: u64,
+        _interval_ns: u64,
+    ) -> Result<(u64, u64), KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn timer_get(&self) -> Result<(u64, u64), KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn fswatch_add(&self, _path: &str, _mask: u32) -> Result<i32, KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn fswatch_rm(&self, _wd: i32) -> Result<(), KernelError> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn fswatch_pop(&self) -> Result<Option<(i32, u32, alloc::string::String)>, KernelError> {
         Err(KernelError::NotSupported)
     }
 }

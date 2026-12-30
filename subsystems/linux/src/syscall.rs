@@ -105,6 +105,23 @@ const SYS_PPOLL: u64 = 271;
 const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_EVENTFD: u64 = 284;
+const SYS_TIMERFD_CREATE: u64 = 283;
+const SYS_TIMERFD_SETTIME: u64 = 286;
+const SYS_TIMERFD_GETTIME: u64 = 287;
+const SYS_INOTIFY_INIT: u64 = 253;
+const SYS_INOTIFY_INIT1: u64 = 294;
+const SYS_INOTIFY_ADD_WATCH: u64 = 254;
+const SYS_INOTIFY_RM_WATCH: u64 = 255;
+const TFD_CLOEXEC: u64 = 0x8_0000;
+const TFD_NONBLOCK: u64 = 0x800;
+const TFD_TIMER_ABSTIME: u64 = 0x1;
+const IN_CLOEXEC: u64 = 0x8_0000;
+const IN_NONBLOCK: u64 = 0x800;
+const FUTEX_REQUEUE: u64 = 3;
+const FUTEX_CMP_REQUEUE: u64 = 4;
+const FUTEX_WAIT_BITSET: u64 = 9;
+const FUTEX_WAKE_BITSET: u64 = 10;
+
 const SYS_ACCEPT4: u64 = 288;
 const SYS_SENDMSG: u64 = 46;
 const SYS_RECVMSG: u64 = 47;
@@ -322,6 +339,37 @@ fn sys_read(ops: &dyn SyscallHost, fd_raw: u64, user_buf: u64, count_raw: u64) -
         ops.stat_handle(fd).map(|s| s.kind),
         Ok(HandleKind::Pipe | HandleKind::Console | HandleKind::Socket)
     );
+    if matches!(ops.stat_handle(fd).map(|s| s.kind), Ok(HandleKind::Other)) {
+        let mut name_buf = [0u8; 256];
+        match ops.fswatch_pop(fd, &mut name_buf) {
+            Ok(Some((wd, mask, name_len))) => {
+                let padded = if name_len == 0 {
+                    0usize
+                } else {
+                    (name_len + 1 + 3) & !3usize
+                };
+                let total = 16usize + padded;
+                if count < total {
+                    return -EINVAL;
+                }
+                let mut ev = [0u8; 16 + 260];
+                ev[0..4].copy_from_slice(&wd.to_le_bytes());
+                ev[4..8].copy_from_slice(&mask.to_le_bytes());
+                ev[8..12].copy_from_slice(&0u32.to_le_bytes());
+                ev[12..16].copy_from_slice(&(padded as u32).to_le_bytes());
+                if name_len > 0 {
+                    ev[16..16 + name_len].copy_from_slice(&name_buf[..name_len]);
+                }
+                if let Err(err) = ops.copy_to_user(user_buf, &ev[..total]) {
+                    return to_neg_errno(err);
+                }
+                return total as i64;
+            }
+            Ok(None) => return -EAGAIN,
+            Err(HostError::NotSupported) => {}
+            Err(err) => return to_neg_errno(err),
+        }
+    }
     let mut total_read: usize = 0;
     let mut chunk = [0u8; IO_CHUNK_SIZE];
 
@@ -1007,16 +1055,161 @@ fn sys_fcntl(ops: &dyn SyscallHost, fd_raw: u64, cmd: u64, arg: u64) -> i64 {
     }
 }
 
+fn sys_timerfd_create(ops: &dyn SyscallHost, _clockid: u64, flags: u64) -> i64 {
+    let cloexec = (flags & TFD_CLOEXEC) != 0;
+    let nonblock = (flags & TFD_NONBLOCK) != 0;
+    match ops.create_timer(cloexec, nonblock) {
+        Ok(fd) => fd as i64,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn read_itimerspec(ops: &dyn SyscallHost, ptr: u64) -> Result<(u64, u64), i64> {
+    let mut raw = [0u8; 32];
+    ops.copy_from_user(&mut raw, ptr).map_err(to_neg_errno)?;
+    let parse_ts = |off: usize| -> Result<u64, i64> {
+        let sec = i64::from_le_bytes([
+            raw[off],
+            raw[off + 1],
+            raw[off + 2],
+            raw[off + 3],
+            raw[off + 4],
+            raw[off + 5],
+            raw[off + 6],
+            raw[off + 7],
+        ]);
+        let nsec = i64::from_le_bytes([
+            raw[off + 8],
+            raw[off + 9],
+            raw[off + 10],
+            raw[off + 11],
+            raw[off + 12],
+            raw[off + 13],
+            raw[off + 14],
+            raw[off + 15],
+        ]);
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return Err(-EINVAL);
+        }
+        Ok((sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as u64))
+    };
+    let interval_ns = parse_ts(0)?;
+    let value_ns = parse_ts(16)?;
+    Ok((value_ns, interval_ns))
+}
+
+fn write_itimerspec(ops: &dyn SyscallHost, ptr: u64, value_ns: u64, interval_ns: u64) -> Result<(), i64> {
+    if ptr == 0 {
+        return Ok(());
+    }
+    let mut raw = [0u8; 32];
+    let put_ts = |dst: &mut [u8], ns: u64| {
+        let sec = (ns / 1_000_000_000) as i64;
+        let rem = (ns % 1_000_000_000) as i64;
+        dst[0..8].copy_from_slice(&sec.to_le_bytes());
+        dst[8..16].copy_from_slice(&rem.to_le_bytes());
+    };
+    put_ts(&mut raw[0..16], interval_ns);
+    put_ts(&mut raw[16..32], value_ns);
+    ops.copy_to_user(ptr, &raw).map_err(to_neg_errno)
+}
+
+fn sys_timerfd_settime(
+    ops: &dyn SyscallHost,
+    fd_raw: u64,
+    flags: u64,
+    new_ptr: u64,
+    old_ptr: u64,
+) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    if new_ptr == 0 {
+        return -EFAULT;
+    }
+    let (value_ns, interval_ns) = match read_itimerspec(ops, new_ptr) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let abstime = (flags & TFD_TIMER_ABSTIME) != 0;
+    match ops.timer_set(fd, abstime, value_ns, interval_ns) {
+        Ok((old_val, old_int)) => {
+            if let Err(rc) = write_itimerspec(ops, old_ptr, old_val, old_int) {
+                return rc;
+            }
+            0
+        }
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_timerfd_gettime(ops: &dyn SyscallHost, fd_raw: u64, curr_ptr: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    if curr_ptr == 0 {
+        return -EFAULT;
+    }
+    match ops.timer_get(fd) {
+        Ok((val, int)) => match write_itimerspec(ops, curr_ptr, val, int) {
+            Ok(()) => 0,
+            Err(rc) => rc,
+        },
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_inotify_init1(ops: &dyn SyscallHost, flags: u64) -> i64 {
+    let cloexec = (flags & IN_CLOEXEC) != 0;
+    let nonblock = (flags & IN_NONBLOCK) != 0;
+    match ops.create_fswatch(cloexec, nonblock) {
+        Ok(fd) => fd as i64,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_inotify_add_watch(ops: &dyn SyscallHost, fd_raw: u64, path_ptr: u64, mask: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    let mut path_buf = [0u8; MAX_PATH_LEN];
+    let path_len = match copy_user_cstr(ops, path_ptr, &mut path_buf) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    let Ok(path) = core::str::from_utf8(&path_buf[..path_len]) else {
+        return -EINVAL;
+    };
+    match ops.fswatch_add(fd, path, mask as u32) {
+        Ok(wd) => wd as i64,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
+fn sys_inotify_rm_watch(ops: &dyn SyscallHost, fd_raw: u64, wd_raw: u64) -> i64 {
+    let Some(fd) = parse_fd(fd_raw) else {
+        return -EBADF;
+    };
+    match ops.fswatch_rm(fd, wd_raw as i32) {
+        Ok(()) => 0,
+        Err(err) => to_neg_errno(err),
+    }
+}
+
 fn sys_futex(
     ops: &dyn SyscallHost,
     uaddr: u64,
     futex_op: u64,
     val_raw: u64,
     timeout_ptr: u64,
+    uaddr2: u64,
+    val3: u64,
 ) -> i64 {
     let cmd = (futex_op & 0xFFFF_FFFF) & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     match cmd {
-        FUTEX_WAIT => {
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let timeout_ns = if timeout_ptr == 0 {
                 None
             } else {
@@ -1039,15 +1232,38 @@ fn sys_futex(
                         .saturating_add(nsec as u64),
                 )
             };
-            match ops.futex_wait(uaddr, val_raw as u32, timeout_ns) {
+            let bitset = if cmd == FUTEX_WAIT_BITSET {
+                val3 as u32
+            } else {
+                u32::MAX
+            };
+            match ops.futex_wait_bitset(uaddr, val_raw as u32, timeout_ns, bitset) {
                 Ok(true) => 0,
                 Ok(false) => -EAGAIN,
                 Err(err) => to_neg_errno(err),
             }
         }
-        FUTEX_WAKE => {
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => {
             let max_wake = (val_raw as i32).max(0) as usize;
-            match ops.futex_wake(uaddr, max_wake) {
+            let bitset = if cmd == FUTEX_WAKE_BITSET {
+                val3 as u32
+            } else {
+                u32::MAX
+            };
+            match ops.futex_wake_bitset(uaddr, max_wake, bitset) {
+                Ok(woken) => woken as i64,
+                Err(err) => to_neg_errno(err),
+            }
+        }
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+            let max_wake = (val_raw as i32).max(0) as usize;
+            let max_requeue = (timeout_ptr as i32).max(0) as usize;
+            let cmp = if cmd == FUTEX_CMP_REQUEUE {
+                Some(val3 as u32)
+            } else {
+                None
+            };
+            match ops.futex_requeue(uaddr, uaddr2, max_wake, max_requeue, cmp) {
                 Ok(woken) => woken as i64,
                 Err(err) => to_neg_errno(err),
             }
@@ -3744,7 +3960,14 @@ pub fn dispatch(ops: &dyn SyscallHost, nr: u64, args: [u64; 6]) -> i64 {
             ops.set_clear_child_tid(args[0]);
             ops.current_tid() as i64
         }
-        SYS_FUTEX => sys_futex(ops, args[0], args[1], args[2], args[3]),
+        SYS_FUTEX => sys_futex(ops, args[0], args[1], args[2], args[3], args[4], args[5]),
+        SYS_TIMERFD_CREATE => sys_timerfd_create(ops, args[0], args[1]),
+        SYS_TIMERFD_SETTIME => sys_timerfd_settime(ops, args[0], args[1], args[2], args[3]),
+        SYS_TIMERFD_GETTIME => sys_timerfd_gettime(ops, args[0], args[1]),
+        SYS_INOTIFY_INIT => sys_inotify_init1(ops, 0),
+        SYS_INOTIFY_INIT1 => sys_inotify_init1(ops, args[0]),
+        SYS_INOTIFY_ADD_WATCH => sys_inotify_add_watch(ops, args[0], args[1], args[2]),
+        SYS_INOTIFY_RM_WATCH => sys_inotify_rm_watch(ops, args[0], args[1]),
         SYS_SCHED_SETAFFINITY => 0,
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(ops, args[0], args[1], args[2]),
         SYS_EPOLL_CREATE => sys_epoll_create(ops, args[0]),
