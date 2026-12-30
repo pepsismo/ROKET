@@ -1203,6 +1203,30 @@ pub fn resolve_dll_export_by_name(
     Err(HostError::NotSupported)
 }
 
+/// Redirects Windows API Set contracts and CRT aliases onto their concrete DLLs.
+pub fn canonicalize_dll_name(dll_name: &str) -> &str {
+    let base = dll_name.rsplit(['\\', '/']).next().unwrap_or(dll_name);
+    if base.len() >= 16 && base[..16].eq_ignore_ascii_case("api-ms-win-core-") {
+        "kernel32.dll"
+    } else if (base.len() >= 20 && base[..20].eq_ignore_ascii_case("api-ms-win-security-"))
+        || (base.len() >= 19 && base[..19].eq_ignore_ascii_case("api-ms-win-service-"))
+    {
+        "advapi32.dll"
+    } else if (base.len() >= 15 && base[..15].eq_ignore_ascii_case("api-ms-win-crt-"))
+        || base.eq_ignore_ascii_case("ucrtbase.dll")
+        || base.eq_ignore_ascii_case("vcruntime140.dll")
+        || base.eq_ignore_ascii_case("msvcr120.dll")
+    {
+        "msvcrt.dll"
+    } else if base.len() >= 18 && base[..18].eq_ignore_ascii_case("ext-ms-win-ntuser-") {
+        "user32.dll"
+    } else if base.len() >= 15 && base[..15].eq_ignore_ascii_case("ext-ms-win-gdi-") {
+        "gdi32.dll"
+    } else {
+        dll_name
+    }
+}
+
 pub fn resolve_iat_with_loader<F>(
     parsed: &BinaryImage<'_>,
     mem: &mut dyn ImageMemory,
@@ -1241,23 +1265,17 @@ where
         let mut dll_buf = [0u8; 64];
         let dll_len = read_c_string(mem, parsed.image_base + u64::from(name_rva), &mut dll_buf)?;
         let dll_name = core::str::from_utf8(&dll_buf[..dll_len]).map_err(|_| HostError::InvalidArgument)?;
-        let is_ntdll = dll_name.eq_ignore_ascii_case("ntdll.dll");
-        let is_kernel32 = dll_name.eq_ignore_ascii_case("kernel32.dll")
-            || dll_name.eq_ignore_ascii_case("kernelbase.dll");
-        let is_advapi32 = dll_name.eq_ignore_ascii_case("advapi32.dll");
-        let is_user32 = dll_name.eq_ignore_ascii_case("user32.dll");
-        let is_gdi32 = dll_name.eq_ignore_ascii_case("gdi32.dll");
-        let is_ws2 = dll_name.eq_ignore_ascii_case("ws2_32.dll");
-        let effective_ext_name = if dll_name.eq_ignore_ascii_case("ucrtbase.dll")
-            || (dll_name.len() >= 15 && dll_name[..15].eq_ignore_ascii_case("api-ms-win-crt-"))
-        {
-            "msvcrt.dll"
-        } else {
-            dll_name
-        };
+        let canon = canonicalize_dll_name(dll_name);
+        let is_ntdll = canon.eq_ignore_ascii_case("ntdll.dll");
+        let is_kernel32 = canon.eq_ignore_ascii_case("kernel32.dll")
+            || canon.eq_ignore_ascii_case("kernelbase.dll");
+        let is_advapi32 = canon.eq_ignore_ascii_case("advapi32.dll");
+        let is_user32 = canon.eq_ignore_ascii_case("user32.dll");
+        let is_gdi32 = canon.eq_ignore_ascii_case("gdi32.dll");
+        let is_ws2 = canon.eq_ignore_ascii_case("ws2_32.dll");
         let ext_dll =
             if !is_ntdll && !is_kernel32 && !is_advapi32 && !is_user32 && !is_gdi32 && !is_ws2 {
-                Some(load_external_dll(effective_ext_name, mem)?)
+                Some(load_external_dll(canon, mem)?)
             } else {
                 None
             };
@@ -1378,6 +1396,33 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonicalizes_windows_api_sets() {
+        assert_eq!(
+            canonicalize_dll_name("api-ms-win-core-synch-l1-2-0.dll"),
+            "kernel32.dll"
+        );
+        assert_eq!(
+            canonicalize_dll_name("api-ms-win-security-base-l1-1-0.dll"),
+            "advapi32.dll"
+        );
+        assert_eq!(
+            canonicalize_dll_name("api-ms-win-crt-string-l1-1-0.dll"),
+            "msvcrt.dll"
+        );
+        assert_eq!(canonicalize_dll_name("ucrtbase.dll"), "msvcrt.dll");
+        assert_eq!(canonicalize_dll_name("vcruntime140.dll"), "msvcrt.dll");
+        assert_eq!(
+            canonicalize_dll_name("ext-ms-win-ntuser-window-l1-1-0.dll"),
+            "user32.dll"
+        );
+        assert_eq!(
+            canonicalize_dll_name("ext-ms-win-gdi-dc-l1-2-0.dll"),
+            "gdi32.dll"
+        );
+        assert_eq!(canonicalize_dll_name("roket_ext.dll"), "roket_ext.dll");
+    }
 
     struct VecMem {
         base: u64,

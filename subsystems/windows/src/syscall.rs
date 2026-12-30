@@ -2562,7 +2562,8 @@ fn k32_virtual_query(ops: &dyn SyscallHost, addr: u64, buf_ptr: u64, len_raw: u6
 }
 
 fn is_builtin_system_dll(name: &str) -> bool {
-    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    let canon = crate::pe32plus::canonicalize_dll_name(name);
+    let base = canon.rsplit(['\\', '/']).next().unwrap_or(canon);
     base.eq_ignore_ascii_case("kernel32.dll")
         || base.eq_ignore_ascii_case("kernel32")
         || base.eq_ignore_ascii_case("kernelbase.dll")
@@ -2581,10 +2582,11 @@ fn is_builtin_system_dll(name: &str) -> bool {
 
 fn k32_get_module_handle_by_str(ops: &dyn SyscallHost, name: &str) -> u64 {
     const STUB_BASE: u64 = 0x0000_7FFF_D000_0000;
-    if is_builtin_system_dll(name) {
+    let canon = crate::pe32plus::canonicalize_dll_name(name);
+    if is_builtin_system_dll(canon) {
         return STUB_BASE;
     }
-    if let Some(base) = ops.find_loaded_module(name) {
+    if let Some(base) = ops.find_loaded_module(canon) {
         return base;
     }
     set_teb_last_error(ops, ERROR_MOD_NOT_FOUND);
@@ -2593,13 +2595,14 @@ fn k32_get_module_handle_by_str(ops: &dyn SyscallHost, name: &str) -> u64 {
 
 fn k32_load_library_by_str(ops: &dyn SyscallHost, name: &str) -> u64 {
     const STUB_BASE: u64 = 0x0000_7FFF_D000_0000;
-    if is_builtin_system_dll(name) {
+    let canon = crate::pe32plus::canonicalize_dll_name(name);
+    if is_builtin_system_dll(canon) {
         return STUB_BASE;
     }
-    if let Some(base) = ops.find_loaded_module(name) {
+    if let Some(base) = ops.find_loaded_module(canon) {
         return base;
     }
-    match ops.load_library(name) {
+    match ops.load_library(canon) {
         Ok(base) => base,
         Err(_) => {
             set_teb_last_error(ops, ERROR_MOD_NOT_FOUND);

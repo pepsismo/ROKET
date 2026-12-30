@@ -693,6 +693,7 @@ mcopy -i "$UEFI_IMG" "$USER_MAC_DYLIB" ::/usr/lib/libroket.dylib
 mcopy -i "$UEFI_IMG" "$SYSTEM_INI" ::/c/Windows/system.ini
 mcopy -i "$UEFI_IMG" "$USER_ROKET_EXT_DLL" ::/c/Windows/System32/roket_ext.dll
 mcopy -i "$UEFI_IMG" "$USER_MSVCRT_DLL" ::/c/Windows/System32/msvcrt.dll
+mcopy -i "$UEFI_IMG" "$USER_MSVCRT_DLL" ::/c/Windows/System32/ucrtbase.dll
 mcopy -i "$UEFI_IMG" "$USER_WIN_EXE" ::/c/Windows/System32/hello_win.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN32_EXE" ::/c/Windows/System32/win32_app.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_STD_EXE" ::/c/Windows/System32/win_std_app.exe
@@ -949,6 +950,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$SYSTEM_INI" "$ISO_ROOT/c/Windows/system.ini"
         cp "$USER_ROKET_EXT_DLL" "$ISO_ROOT/c/Windows/System32/roket_ext.dll"
         cp "$USER_MSVCRT_DLL" "$ISO_ROOT/c/Windows/System32/msvcrt.dll"
+        cp "$USER_MSVCRT_DLL" "$ISO_ROOT/c/Windows/System32/ucrtbase.dll"
         cp "$USER_WIN_EXE" "$ISO_ROOT/c/Windows/System32/hello_win.exe"
         cp "$USER_WIN32_EXE" "$ISO_ROOT/c/Windows/System32/win32_app.exe"
         cp "$USER_WIN_STD_EXE" "$ISO_ROOT/c/Windows/System32/win_std_app.exe"

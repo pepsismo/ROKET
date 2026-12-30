@@ -11,6 +11,17 @@
 #include <windows.h>
 #include <winreg.h>
 
+static int cmp_ints(const void *a, const void *b) {
+    int va = *(const int *)a;
+    int vb = *(const int *)b;
+    return (va > vb) - (va < vb);
+}
+
+static int g_atexit_ok = 0;
+static void on_win_atexit(void) {
+    g_atexit_ok = 1;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || argv[0] == NULL || strcmp(argv[1], "--from-shell") != 0) {
         return 10;
@@ -219,7 +230,40 @@ int main(int argc, char **argv) {
     if (fn_by_name(4ULL, 13ULL) != 420ULL) return 54;
     FreeLibrary(hExt);
 
-    const WCHAR *pass_w = L"[TEST:win32-std-crt] PASS (mingw-crt-main+msvcrt+unicode-W+console+LoadLibraryW+advapi32-reg)\n";
+    /* 8. Phase 3: UCRT extensions (qsort/bsearch, strtol, _stricmp, strdup, fgets, _errno, atexit) & API Sets */
+    int arr[5] = { 42, 7, 19, 3, 25 };
+    qsort(arr, 5, sizeof(int), cmp_ints);
+    if (arr[0] != 3 || arr[4] != 42) return 56;
+    int key = 19;
+    int *found = (int *)bsearch(&key, arr, 5, sizeof(int), cmp_ints);
+    if (!found || *found != 19) return 57;
+
+    if (strtol("0x1a", NULL, 0) != 26) return 58;
+    if (_stricmp("RoKeT", "roket") != 0) return 59;
+    char *dup = _strdup("ucrt-ok");
+    if (!dup || strcmp(dup, "ucrt-ok") != 0) return 60;
+    free(dup);
+
+    FILE *rf = fopen("C:\\Temp\\msvcrt_stdio.txt", "rb");
+    if (!rf) return 61;
+    char line_buf[128];
+    if (!fgets(line_buf, (int)sizeof(line_buf), rf) || strstr(line_buf, "crt-ok") == NULL) {
+        fclose(rf);
+        return 62;
+    }
+    fclose(rf);
+
+    int *ep = _errno();
+    if (!ep) return 63;
+    *ep = 0;
+    atexit(on_win_atexit);
+
+    HMODULE hApiCore = LoadLibraryA("api-ms-win-core-synch-l1-2-0.dll");
+    if (!hApiCore || GetProcAddress(hApiCore, "AcquireSRWLockExclusive") == NULL) return 64;
+    HMODULE hApiCrt = LoadLibraryA("api-ms-win-crt-string-l1-1-0.dll");
+    if (!hApiCrt || GetProcAddress(hApiCrt, "qsort") == NULL) return 65;
+
+    const WCHAR *pass_w = L"[TEST:win32-std-crt] PASS (mingw-crt+ucrt+apisets+qsort+bsearch+unicode-W+LoadLibraryW+advapi32-reg)\n";
     DWORD wc_written = 0;
     if (!WriteConsoleW(hConOut, pass_w, (DWORD)wcslen(pass_w), &wc_written, NULL)
         || wc_written != (DWORD)wcslen(pass_w)) {

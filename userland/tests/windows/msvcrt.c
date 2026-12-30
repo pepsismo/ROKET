@@ -55,6 +55,19 @@ __declspec(dllimport) DWORD SetFilePointer(
     DWORD dwMoveMethod
 );
 __declspec(dllimport) BOOL CloseHandle(HANDLE hObject);
+__declspec(dllimport) BOOL DeleteFileA(LPCSTR lpFileName);
+__declspec(dllimport) BOOL MoveFileA(LPCSTR lpExistingFileName, LPCSTR lpNewFileName);
+__declspec(dllimport) DWORD GetEnvironmentVariableA(LPCSTR lpName, char *lpBuffer, DWORD nSize);
+__declspec(dllimport) uint64_t GetTickCount64(void);
+__declspec(dllimport) HANDLE CreateThread(
+    void *lpThreadAttributes,
+    size_t dwStackSize,
+    uint32_t (*lpStartAddress)(void *),
+    void *lpParameter,
+    DWORD dwCreationFlags,
+    DWORD *lpThreadId
+);
+__declspec(dllimport) __attribute__((noreturn)) void ExitThread(uint32_t dwExitCode);
 __declspec(dllimport) __attribute__((noreturn)) void ExitProcess(uint32_t uExitCode);
 
 /* ---------- String & Memory Primitives ---------- */
@@ -767,6 +780,279 @@ __declspec(dllexport) __attribute__((noreturn)) void exit(int status) {
 
 __declspec(dllexport) __attribute__((noreturn)) void abort(void) {
     ExitProcess(134);
+}
+
+/* ---------- Phase 3 UCRT Extensions (docs/specs/windows-ucrt-and-apisets.md) ---------- */
+
+static int g_crt_errno = 0;
+static char g_getenv_buf[260];
+
+__declspec(dllexport) int *_errno(void) {
+    return &g_crt_errno;
+}
+
+__declspec(dllexport) void *memchr(const void *s, int c, size_t n) {
+    const uint8_t *p = (const uint8_t *)s;
+    uint8_t want = (uint8_t)c;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == want) return (void *)(p + i);
+    }
+    return NULL;
+}
+
+__declspec(dllexport) size_t strnlen(const char *s, size_t maxlen) {
+    size_t n = 0;
+    while (n < maxlen && s[n]) n++;
+    return n;
+}
+
+__declspec(dllexport) int tolower(int c) {
+    return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+__declspec(dllexport) int toupper(int c) {
+    return (c >= 'a' && c <= 'z') ? (c - ('a' - 'A')) : c;
+}
+
+__declspec(dllexport) int isdigit(int c) {
+    return (c >= '0' && c <= '9');
+}
+
+__declspec(dllexport) int isspace(int c) {
+    return (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f');
+}
+
+__declspec(dllexport) int isalpha(int c) {
+    return ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+}
+
+__declspec(dllexport) int isalnum(int c) {
+    return isalpha(c) || isdigit(c);
+}
+
+__declspec(dllexport) int isxdigit(int c) {
+    return isdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+__declspec(dllexport) int _stricmp(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+__declspec(dllexport) int _strnicmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb) return ca - cb;
+        if (ca == 0) return 0;
+    }
+    return 0;
+}
+
+__declspec(dllexport) char *_strdup(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *copy = (char *)malloc(n);
+    if (!copy) return NULL;
+    memcpy(copy, s, n);
+    return copy;
+}
+
+__declspec(dllexport) char *strdup(const char *s) {
+    return _strdup(s);
+}
+
+static int digit_val(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+    return -1;
+}
+
+__declspec(dllexport) unsigned long long strtoull(const char *s, char **endptr, int base) {
+    const char *p = s;
+    while (isspace((unsigned char)*p)) p++;
+    int neg = 0;
+    if (*p == '+') p++;
+    else if (*p == '-') { neg = 1; p++; }
+
+    if (base == 0) {
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+        else if (p[0] == '0') { base = 8; p += 1; }
+        else { base = 10; }
+    } else if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+    }
+
+    unsigned long long acc = 0;
+    int any = 0;
+    while (*p) {
+        int d = digit_val((unsigned char)*p);
+        if (d < 0 || d >= base) break;
+        acc = acc * (unsigned long long)base + (unsigned long long)d;
+        any = 1;
+        p++;
+    }
+    if (endptr) *endptr = (char *)(any ? p : s);
+    return neg ? (0ULL - acc) : acc;
+}
+
+__declspec(dllexport) long long strtoll(const char *s, char **endptr, int base) {
+    return (long long)strtoull(s, endptr, base);
+}
+
+__declspec(dllexport) unsigned long strtoul(const char *s, char **endptr, int base) {
+    return (unsigned long)strtoull(s, endptr, base);
+}
+
+__declspec(dllexport) long strtol(const char *s, char **endptr, int base) {
+    return (long)strtoull(s, endptr, base);
+}
+
+static void swap_bytes(uint8_t *a, uint8_t *b, size_t size) {
+    uint8_t tmp[64];
+    size_t off = 0;
+    while (off < size) {
+        size_t chunk = (size - off) < sizeof(tmp) ? (size - off) : sizeof(tmp);
+        memcpy(tmp, a + off, chunk);
+        memcpy(a + off, b + off, chunk);
+        memcpy(b + off, tmp, chunk);
+        off += chunk;
+    }
+}
+
+/* Iterative shell sort: zero recursion depth, safe on minimal stacks. */
+__declspec(dllexport) void qsort(void *base, size_t nmemb, size_t size,
+                                 int (*compar)(const void *, const void *)) {
+    if (!base || !compar || nmemb < 2 || size == 0) return;
+    uint8_t *b = (uint8_t *)base;
+    for (size_t gap = nmemb / 2; gap > 0; gap /= 2) {
+        for (size_t i = gap; i < nmemb; i++) {
+            size_t j = i;
+            while (j >= gap && compar(b + (j - gap) * size, b + j * size) > 0) {
+                swap_bytes(b + (j - gap) * size, b + j * size, size);
+                j -= gap;
+            }
+        }
+    }
+}
+
+__declspec(dllexport) void *bsearch(const void *key, const void *base, size_t nmemb,
+                                   size_t size, int (*compar)(const void *, const void *)) {
+    if (!key || !base || !compar || size == 0) return NULL;
+    const uint8_t *b = (const uint8_t *)base;
+    size_t lo = 0, hi = nmemb;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const void *elem = b + mid * size;
+        int cmp = compar(key, elem);
+        if (cmp == 0) return (void *)elem;
+        if (cmp < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return NULL;
+}
+
+__declspec(dllexport) int fgetc(void *stream) {
+    unsigned char ch = 0;
+    if (fread(&ch, 1, 1, stream) != 1) return -1;
+    return (int)ch;
+}
+
+__declspec(dllexport) char *fgets(char *s, int size, void *stream) {
+    if (!s || size <= 0 || !stream) return NULL;
+    int i = 0;
+    while (i + 1 < size) {
+        int ch = fgetc(stream);
+        if (ch < 0) {
+            if (i == 0) return NULL;
+            break;
+        }
+        s[i++] = (char)ch;
+        if (ch == '\n') break;
+    }
+    s[i] = '\0';
+    return s;
+}
+
+__declspec(dllexport) int fputc(int c, void *stream) {
+    unsigned char ch = (unsigned char)c;
+    if (fwrite(&ch, 1, 1, stream) != 1) return -1;
+    return (int)ch;
+}
+
+__declspec(dllexport) int feof(void *stream) {
+    (void)stream;
+    return 0;
+}
+
+__declspec(dllexport) int ferror(void *stream) {
+    (void)stream;
+    return 0;
+}
+
+__declspec(dllexport) void clearerr(void *stream) {
+    (void)stream;
+}
+
+__declspec(dllexport) int remove(const char *path) {
+    return DeleteFileA(path) ? 0 : -1;
+}
+
+__declspec(dllexport) int rename(const char *oldpath, const char *newpath) {
+    return MoveFileA(oldpath, newpath) ? 0 : -1;
+}
+
+__declspec(dllexport) char *getenv(const char *name) {
+    if (!name || !name[0]) return NULL;
+    DWORD n = GetEnvironmentVariableA(name, g_getenv_buf, sizeof(g_getenv_buf));
+    if (n == 0 || n >= sizeof(g_getenv_buf)) return NULL;
+    return g_getenv_buf;
+}
+
+__declspec(dllexport) uintptr_t _beginthreadex(
+    void *security,
+    unsigned stack_size,
+    unsigned (__stdcall *start_address)(void *),
+    void *arglist,
+    unsigned initflag,
+    unsigned *thrdaddr
+) {
+    DWORD tid = 0;
+    HANDLE h = CreateThread(
+        security,
+        (size_t)stack_size,
+        (uint32_t (*)(void *))(void *)start_address,
+        arglist,
+        (DWORD)initflag,
+        &tid
+    );
+    if (thrdaddr) *thrdaddr = (unsigned)tid;
+    return (uintptr_t)h;
+}
+
+__declspec(dllexport) __attribute__((noreturn)) void _endthreadex(unsigned retval) {
+    ExitThread((uint32_t)retval);
+}
+
+__declspec(dllexport) int64_t _time64(int64_t *tloc) {
+    int64_t secs = (int64_t)(GetTickCount64() / 1000ULL);
+    if (tloc) *tloc = secs;
+    return secs;
+}
+
+__declspec(dllexport) int64_t time(int64_t *tloc) {
+    return _time64(tloc);
+}
+
+__declspec(dllexport) long clock(void) {
+    return (long)GetTickCount64();
 }
 
 BOOL __stdcall DllMain(HANDLE hInst, DWORD reason, LPVOID reserved) {
