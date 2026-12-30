@@ -51,6 +51,11 @@ USER_LD_ROKET_SO="$USER_LINUX_DIR/ld-roket.so"
 USER_DYN_APP_ELF="$USER_LINUX_DIR/dyn_app.elf"
 USER_NET_OPTS_ELF="$USER_LINUX_DIR/net_opts.elf"
 USER_STD_APP_ELF="$USER_LINUX_DIR/std_app.elf"
+USER_GREP_ELF="$USER_LINUX_DIR/grep.elf"
+USER_WC_ELF="$USER_LINUX_DIR/wc.elf"
+USER_HEAD_ELF="$USER_LINUX_DIR/head.elf"
+USER_HEXDUMP_ELF="$USER_LINUX_DIR/hexdump.elf"
+USER_ROKET_BOX_ELF="$USER_LINUX_DIR/roket-box.elf"
 USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
 EDIT_SRC="${EDIT_SRC:-$HOME/Projects/refs/edit/target/x86_64-unknown-linux-musl/release/edit}"
 USER_WIN_EXE="$USER_LINUX_DIR/hello_win.exe"
@@ -60,6 +65,9 @@ USER_MSVCRT_DLL="$USER_LINUX_DIR/msvcrt.dll"
 USER_WIN_STD_EXE="$USER_LINUX_DIR/win_std_app.exe"
 USER_WIN_GFX_EXE="$USER_LINUX_DIR/win_gfx.exe"
 USER_WIN_NET_EXE="$USER_LINUX_DIR/win_net.exe"
+USER_WIN_SYSINFO_EXE="$USER_LINUX_DIR/sysinfo.exe"
+USER_WIN_REG_EXE="$USER_LINUX_DIR/reg.exe"
+USER_WIN_FINDSTR_EXE="$USER_LINUX_DIR/findstr.exe"
 USER_MAC_BIN="$USER_LINUX_DIR/hello_mac.macho"
 USER_MAC_DYLIB="$USER_LINUX_DIR/libroket.dylib"
 USER_MAC_C_BIN="$USER_LINUX_DIR/mac_app.macho"
@@ -100,6 +108,15 @@ gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
 rustc --edition 2024 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=symbols \
     "$ROOT_DIR/userland/tests/linux/std_app.rs" -o "$USER_STD_APP_ELF"
 
+echo "[BUILD] Compilando utilidades CLI POSIX (/bin: grep, wc, head, hexdump, roket-box)..."
+for util in grep wc head hexdump; do
+    gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
+        -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+        "$ROOT_DIR/userland/utils/posix/${util}.c" -o "$USER_LINUX_DIR/${util}.elf"
+done
+rustc --edition 2024 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=symbols \
+    "$ROOT_DIR/userland/utils/roket_box.rs" -o "$USER_ROKET_BOX_ELF"
+
 MINGW_CC="$(command -v x86_64-w64-mingw32-gcc || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-gcc)"
 MINGW_DLLTOOL="$(command -v x86_64-w64-mingw32-dlltool || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-dlltool)"
 echo "[BUILD] Compilando binarios de prueba Windows PE32+ (hello_win.exe, win32_app.exe, win_gfx.exe)..."
@@ -137,6 +154,20 @@ echo "[BUILD] Compilando binarios de prueba Windows PE32+ (hello_win.exe, win32_
     -Wl,--dynamicbase \
     -o "$USER_WIN_NET_EXE" "$ROOT_DIR/userland/tests/windows/win_net.c" \
     "$USER_LINUX_DIR/libws2_32.a" "$USER_LINUX_DIR/libkernel32.a"
+
+echo "[BUILD] Compilando utilidades CLI Win32 (sysinfo.exe, reg.exe, findstr.exe)..."
+"$MINGW_CC" -O2 -nostdlib -fno-builtin -fno-stack-protector -e _start \
+    -Wl,--dynamicbase \
+    -o "$USER_WIN_SYSINFO_EXE" "$ROOT_DIR/userland/utils/win32/sysinfo.c" \
+    "$USER_LINUX_DIR/libadvapi32.a" "$USER_LINUX_DIR/libkernel32.a"
+"$MINGW_CC" -O2 -nostdlib -fno-builtin -fno-stack-protector -e _start \
+    -Wl,--dynamicbase \
+    -o "$USER_WIN_REG_EXE" "$ROOT_DIR/userland/utils/win32/reg.c" \
+    "$USER_LINUX_DIR/libadvapi32.a" "$USER_LINUX_DIR/libkernel32.a"
+"$MINGW_CC" -O2 -nostdlib -fno-builtin -fno-stack-protector -e _start \
+    -Wl,--dynamicbase \
+    -o "$USER_WIN_FINDSTR_EXE" "$ROOT_DIR/userland/utils/win32/findstr.c" \
+    "$USER_LINUX_DIR/libkernel32.a"
 
 echo "[BUILD] Compilando binarios de prueba macOS Mach-O 64-bit (hello_mac.macho, libroket.dylib, mac_app.macho)..."
 as --64 "$ROOT_DIR/userland/tests/macos/hello_mac.S" -o "$USER_LINUX_DIR/hello_mac.o"
@@ -236,6 +267,11 @@ mcopy -i "$UEFI_IMG" "$USER_FB_DEMO_ELF" ::/bin/fb_demo.elf
 mcopy -i "$UEFI_IMG" "$USER_DYN_APP_ELF" ::/bin/dyn_app.elf
 mcopy -i "$UEFI_IMG" "$USER_NET_OPTS_ELF" ::/bin/net_opts.elf
 mcopy -i "$UEFI_IMG" "$USER_STD_APP_ELF" ::/bin/std_app.elf
+mcopy -i "$UEFI_IMG" "$USER_GREP_ELF" ::/bin/grep.elf
+mcopy -i "$UEFI_IMG" "$USER_WC_ELF" ::/bin/wc.elf
+mcopy -i "$UEFI_IMG" "$USER_HEAD_ELF" ::/bin/head.elf
+mcopy -i "$UEFI_IMG" "$USER_HEXDUMP_ELF" ::/bin/hexdump.elf
+mcopy -i "$UEFI_IMG" "$USER_ROKET_BOX_ELF" ::/bin/roket-box.elf
 if [[ -f "$USER_EDIT_ELF" ]]; then
     printf 'roket-edit-test\nsegunda linea\n' > "$BUILD_DIR/edit-test.txt"
     mcopy -i "$UEFI_IMG" "$USER_EDIT_ELF" ::/bin/edit.elf
@@ -256,6 +292,9 @@ mcopy -i "$UEFI_IMG" "$USER_WIN32_EXE" ::/c/Windows/System32/win32_app.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_STD_EXE" ::/c/Windows/System32/win_std_app.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_GFX_EXE" ::/c/Windows/System32/win_gfx.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_NET_EXE" ::/c/Windows/System32/win_net.exe
+mcopy -i "$UEFI_IMG" "$USER_WIN_SYSINFO_EXE" ::/c/Windows/System32/sysinfo.exe
+mcopy -i "$UEFI_IMG" "$USER_WIN_REG_EXE" ::/c/Windows/System32/reg.exe
+mcopy -i "$UEFI_IMG" "$USER_WIN_FINDSTR_EXE" ::/c/Windows/System32/findstr.exe
 
 # 2. Imagen ISO híbrida UEFI+BIOS (si xorriso está disponible o se pidió explícitamente)
 if [[ "$BUILD_ISO" != "no" ]]; then
@@ -290,6 +329,11 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_DYN_APP_ELF" "$ISO_ROOT/bin/dyn_app.elf"
         cp "$USER_NET_OPTS_ELF" "$ISO_ROOT/bin/net_opts.elf"
         cp "$USER_STD_APP_ELF" "$ISO_ROOT/bin/std_app.elf"
+        cp "$USER_GREP_ELF" "$ISO_ROOT/bin/grep.elf"
+        cp "$USER_WC_ELF" "$ISO_ROOT/bin/wc.elf"
+        cp "$USER_HEAD_ELF" "$ISO_ROOT/bin/head.elf"
+        cp "$USER_HEXDUMP_ELF" "$ISO_ROOT/bin/hexdump.elf"
+        cp "$USER_ROKET_BOX_ELF" "$ISO_ROOT/bin/roket-box.elf"
         if [[ -f "$USER_EDIT_ELF" ]]; then
             cp "$USER_EDIT_ELF" "$ISO_ROOT/bin/edit.elf"
             printf 'roket-edit-test\nsegunda linea\n' > "$ISO_ROOT/home/roket/edit-test.txt"
@@ -308,6 +352,9 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_WIN_STD_EXE" "$ISO_ROOT/c/Windows/System32/win_std_app.exe"
         cp "$USER_WIN_GFX_EXE" "$ISO_ROOT/c/Windows/System32/win_gfx.exe"
         cp "$USER_WIN_NET_EXE" "$ISO_ROOT/c/Windows/System32/win_net.exe"
+        cp "$USER_WIN_SYSINFO_EXE" "$ISO_ROOT/c/Windows/System32/sysinfo.exe"
+        cp "$USER_WIN_REG_EXE" "$ISO_ROOT/c/Windows/System32/reg.exe"
+        cp "$USER_WIN_FINDSTR_EXE" "$ISO_ROOT/c/Windows/System32/findstr.exe"
 
         xorriso -as mkisofs -R -r -J \
             -b boot/limine/limine-bios-cd.bin \

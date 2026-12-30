@@ -893,6 +893,14 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         char l35[] = "std_app";
         char l36[] = "win_std_app --from-shell";
         char l37[] = "cat /c/Windows/System32/config/system.reg";
+        char l38[] = "cat /etc/os-release | grep roket";
+        char l39[] = "wc /etc/os-release";
+        char l40[] = "head -n 2 /etc/os-release";
+        char l41[] = "hexdump -n 16 /etc/hostname";
+        char l42[] = "roket-box find /c/Windows";
+        char l43[] = "sysinfo | findstr ProductName";
+        char l44[] = "reg add HKLM\\Software\\Roket\\Cli /v Status /t REG_SZ /d phase6-ok";
+        char l45[] = "reg query HKLM\\Software\\Roket\\Cli /v Status | grep phase6-ok";
         if (run_line(l1) != 0) sys_exit(1);
         if (run_line(l2) != 0) sys_exit(2);
         if (run_line(l3) != 0) sys_exit(3);
@@ -930,7 +938,15 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l35) != 0) sys_exit(35);
         if (run_line(l36) != 0) sys_exit(36);
         if (run_line(l37) != 0) sys_exit(37);
-        puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net)\n");
+        if (run_line(l38) != 0) sys_exit(38);
+        if (run_line(l39) != 0) sys_exit(39);
+        if (run_line(l40) != 0) sys_exit(40);
+        if (run_line(l41) != 0) sys_exit(41);
+        if (run_line(l42) != 0) sys_exit(42);
+        if (run_line(l43) != 0) sys_exit(43);
+        if (run_line(l44) != 0) sys_exit(44);
+        if (run_line(l45) != 0) sys_exit(45);
+        puts_raw("[TEST:roket-sh] PASS (fhs+procfs+rust-std+win32-crt+registry+pipes-3os+devfs+gfx+net+cli-suite)\n");
         sys_exit(0);
     }
 

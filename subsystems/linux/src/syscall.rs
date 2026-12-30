@@ -1343,13 +1343,13 @@ fn sys_execve(ops: &dyn SyscallHost, path_ptr: u64, argv_ptr: u64, envp_ptr: u64
         return -EINVAL;
     };
 
-    // Copy up to 8 argv strings from user space (128 bytes each).
-    let mut arg_storage = [[0u8; 128]; 8];
-    let mut arg_lens = [0usize; 8];
+    // Copy up to 16 argv strings from user space (128 bytes each).
+    let mut arg_storage = [[0u8; 128]; 16];
+    let mut arg_lens = [0usize; 16];
     let mut argc = 0usize;
 
     if argv_ptr != 0 {
-        for i in 0..8usize {
+        for i in 0..16usize {
             let Some(slot_addr) = argv_ptr.checked_add((i * 8) as u64) else {
                 return -EFAULT;
             };
@@ -1371,7 +1371,7 @@ fn sys_execve(ops: &dyn SyscallHost, path_ptr: u64, argv_ptr: u64, envp_ptr: u64
         }
     }
 
-    let mut arg_refs: [&str; 8] = [""; 8];
+    let mut arg_refs: [&str; 16] = [""; 16];
     if argc == 0 {
         arg_refs[0] = path;
         argc = 1;
