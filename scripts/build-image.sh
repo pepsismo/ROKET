@@ -66,6 +66,13 @@ USER_WAYLAND_ELF="$USER_LINUX_DIR/roket-wayland.elf"
 USER_WL_CLIENT_ELF="$USER_LINUX_DIR/wl_client.elf"
 USER_GUI_IPC_TEST_ELF="$USER_LINUX_DIR/gui_ipc_test.elf"
 USER_DRM_INPUT_TEST_ELF="$USER_LINUX_DIR/drm_input_test.elf"
+USER_SEATD_ELF="$USER_LINUX_DIR/seatd.elf"
+USER_DBUS_ELF="$USER_LINUX_DIR/dbus-daemon.elf"
+USER_SERVICES_TEST_ELF="$USER_LINUX_DIR/services_test.elf"
+USER_LIBMUSL_DEMO_SO="$USER_LINUX_DIR/libmusl_demo.so"
+USER_MUSL_DYN_TEST_ELF="$USER_LINUX_DIR/musl_dyn_test.elf"
+MUSL_SRC_DIR="/home/pep/Projects/refs/musl"
+MUSL_BUILD_DIR="$BUILD_DIR/musl-build"
 USER_EDIT_ELF="$USER_LINUX_DIR/edit.elf"
 EDIT_SRC="${EDIT_SRC:-$HOME/Projects/refs/edit/target/x86_64-unknown-linux-musl/release/edit}"
 USER_WIN_EXE="$USER_LINUX_DIR/hello_win.exe"
@@ -155,6 +162,36 @@ gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
 gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
     -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
     "$ROOT_DIR/userland/tests/linux/drm_input_test.c" -o "$USER_DRM_INPUT_TEST_ELF"
+gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
+    -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+    "$ROOT_DIR/userland/services/seatd.c" -o "$USER_SEATD_ELF"
+gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
+    -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+    "$ROOT_DIR/userland/services/dbus_daemon.c" -o "$USER_DBUS_ELF"
+gcc -O2 -nostdlib -fno-builtin -fPIE -pie -fno-stack-protector \
+    -Wl,--build-id=none -Wl,--no-dynamic-linker -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+    "$ROOT_DIR/userland/tests/linux/services_test.c" -o "$USER_SERVICES_TEST_ELF"
+
+if [[ -d "$MUSL_SRC_DIR" ]]; then
+    if [[ ! -f "$MUSL_BUILD_DIR/lib/libc.so" ]]; then
+        echo "[BUILD] Compilando ld-musl-x86_64.so.1 desde $MUSL_SRC_DIR..."
+        mkdir -p "$MUSL_BUILD_DIR"
+        (cd "$MUSL_BUILD_DIR" && "$MUSL_SRC_DIR/configure" --prefix=/usr --syslibdir=/lib --disable-static >/dev/null && make -j"$(nproc)" lib/libc.so lib/Scrt1.o lib/crti.o lib/crtn.o >/dev/null)
+    fi
+    gcc -O2 -shared -fPIC -nostdlib -fno-builtin -fno-stack-protector \
+        -Wl,--build-id=none -Wl,-soname,libmusl_demo.so \
+        "$ROOT_DIR/userland/tests/linux/libmusl_demo.c" -o "$USER_LIBMUSL_DEMO_SO"
+    gcc -O2 -fPIE -pie -nostdinc -nostdlib -fno-stack-protector \
+        -I"$MUSL_BUILD_DIR/obj/include" -I"$MUSL_SRC_DIR/include" \
+        -I"$MUSL_SRC_DIR/arch/x86_64" -I"$MUSL_SRC_DIR/arch/generic" \
+        -Wl,--dynamic-linker=/lib/ld-musl-x86_64.so.1 -Wl,-z,separate-code -Wl,-z,max-page-size=0x1000 \
+        "$MUSL_BUILD_DIR/lib/Scrt1.o" "$MUSL_BUILD_DIR/lib/crti.o" \
+        "$ROOT_DIR/userland/tests/linux/musl_dyn_test.c" \
+        "$MUSL_BUILD_DIR/lib/crtn.o" \
+        -L"$USER_LINUX_DIR" -lmusl_demo \
+        -L"$MUSL_BUILD_DIR/lib" -lc \
+        -o "$USER_MUSL_DYN_TEST_ELF"
+fi
 
 MINGW_CC="$(command -v x86_64-w64-mingw32-gcc || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-gcc)"
 MINGW_DLLTOOL="$(command -v x86_64-w64-mingw32-dlltool || echo /opt/llvm-mingw/bin/x86_64-w64-mingw32-dlltool)"
@@ -297,6 +334,7 @@ dd if=/dev/zero of="$UEFI_IMG" bs=1M count=64 status=none
 mkfs.fat -F 32 -n ROKET "$UEFI_IMG" >/dev/null
 mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
     ::/bin ::/lib ::/usr ::/usr/lib ::/etc ::/etc/systemd ::/etc/systemd/system \
+    ::/run ::/run/dbus \
     ::/Library ::/Library/LaunchDaemons ::/home ::/home/roket \
     ::/c ::/c/Windows ::/c/Windows/System32 ::/c/Windows/System32/config "::/c/Program Files" ::/c/Users ::/c/Users/roket ::/c/Temp
 
@@ -335,6 +373,31 @@ mcopy -i "$UEFI_IMG" "$USER_WAYLAND_ELF" ::/bin/roket-wayland.elf
 mcopy -i "$UEFI_IMG" "$USER_WL_CLIENT_ELF" ::/bin/wl_client.elf
 mcopy -i "$UEFI_IMG" "$USER_GUI_IPC_TEST_ELF" ::/bin/gui_ipc_test.elf
 mcopy -i "$UEFI_IMG" "$USER_DRM_INPUT_TEST_ELF" ::/bin/drm_input_test.elf
+mcopy -i "$UEFI_IMG" "$USER_SEATD_ELF" ::/bin/seatd.elf
+mcopy -i "$UEFI_IMG" "$USER_DBUS_ELF" ::/bin/dbus-daemon.elf
+mcopy -i "$UEFI_IMG" "$USER_SERVICES_TEST_ELF" ::/bin/services_test.elf
+if [[ -f "$MUSL_BUILD_DIR/lib/libc.so" ]]; then
+    echo "/lib:/usr/lib" > "$BUILD_DIR/ld-musl-x86_64.path"
+    mcopy -i "$UEFI_IMG" "$MUSL_BUILD_DIR/lib/libc.so" ::/lib/ld-musl-x86_64.so.1
+    mcopy -i "$UEFI_IMG" "$MUSL_BUILD_DIR/lib/libc.so" ::/lib/libc.musl-x86_64.so.1
+    mcopy -i "$UEFI_IMG" "$BUILD_DIR/ld-musl-x86_64.path" ::/etc/ld-musl-x86_64.path
+    mcopy -i "$UEFI_IMG" "$USER_LIBMUSL_DEMO_SO" ::/usr/lib/libmusl_demo.so
+    mcopy -i "$UEFI_IMG" "$USER_MUSL_DYN_TEST_ELF" ::/bin/musl_dyn_test.elf
+fi
+cat > "$BUILD_DIR/seatd.service" << 'EOF'
+[Unit]
+Description=Roket Seat Management Daemon
+[Service]
+ExecStart=/bin/seatd.elf
+EOF
+cat > "$BUILD_DIR/dbus.service" << 'EOF'
+[Unit]
+Description=Roket D-Bus System Message Bus
+[Service]
+ExecStart=/bin/dbus-daemon.elf
+EOF
+mcopy -i "$UEFI_IMG" "$BUILD_DIR/seatd.service" ::/etc/systemd/system/seatd.service
+mcopy -i "$UEFI_IMG" "$BUILD_DIR/dbus.service" ::/etc/systemd/system/dbus.service
 cat > "$BUILD_DIR/roket-motd.service" << 'EOF'
 [Unit]
 Description=Roket MOTD Banner Service
@@ -424,6 +487,7 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT" \
             "$ISO_ROOT/bin" "$ISO_ROOT/lib" "$ISO_ROOT/usr/lib" \
             "$ISO_ROOT/etc" "$ISO_ROOT/etc/systemd/system" \
+            "$ISO_ROOT/run" "$ISO_ROOT/run/dbus" \
             "$ISO_ROOT/Library/LaunchDaemons" "$ISO_ROOT/home/roket" \
             "$ISO_ROOT/c/Windows/System32/config" "$ISO_ROOT/c/Program Files" \
             "$ISO_ROOT/c/Users/roket" "$ISO_ROOT/c/Temp"
@@ -463,6 +527,18 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         cp "$USER_WL_CLIENT_ELF" "$ISO_ROOT/bin/wl_client.elf"
         cp "$USER_GUI_IPC_TEST_ELF" "$ISO_ROOT/bin/gui_ipc_test.elf"
         cp "$USER_DRM_INPUT_TEST_ELF" "$ISO_ROOT/bin/drm_input_test.elf"
+        cp "$USER_SEATD_ELF" "$ISO_ROOT/bin/seatd.elf"
+        cp "$USER_DBUS_ELF" "$ISO_ROOT/bin/dbus-daemon.elf"
+        cp "$USER_SERVICES_TEST_ELF" "$ISO_ROOT/bin/services_test.elf"
+        cp "$BUILD_DIR/seatd.service" "$ISO_ROOT/etc/systemd/system/seatd.service"
+        cp "$BUILD_DIR/dbus.service" "$ISO_ROOT/etc/systemd/system/dbus.service"
+        if [[ -f "$MUSL_BUILD_DIR/lib/libc.so" ]]; then
+            cp "$MUSL_BUILD_DIR/lib/libc.so" "$ISO_ROOT/lib/ld-musl-x86_64.so.1"
+            cp "$MUSL_BUILD_DIR/lib/libc.so" "$ISO_ROOT/lib/libc.musl-x86_64.so.1"
+            cp "$BUILD_DIR/ld-musl-x86_64.path" "$ISO_ROOT/etc/ld-musl-x86_64.path"
+            cp "$USER_LIBMUSL_DEMO_SO" "$ISO_ROOT/usr/lib/libmusl_demo.so"
+            cp "$USER_MUSL_DYN_TEST_ELF" "$ISO_ROOT/bin/musl_dyn_test.elf"
+        fi
         cp "$BUILD_DIR/roket-motd.service" "$ISO_ROOT/etc/systemd/system/roket-motd.service"
         cp "$BUILD_DIR/roket-wayland.service" "$ISO_ROOT/etc/systemd/system/roket-wayland.service"
         cp "$BUILD_DIR/com.roket.agent.plist" "$ISO_ROOT/Library/LaunchDaemons/com.roket.agent.plist"

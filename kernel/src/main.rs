@@ -2662,10 +2662,43 @@ impl roket_linux::SyscallHost for NeutralSyscallHost {
             vma_perms = vma_perms | VmaPerms::EXEC;
         }
         let proc = task::current_process().ok_or(roket_linux::HostError::InvalidArgument)?;
-        proc.address_space
+        let res = proc
+            .address_space
             .lock_irqsave()
-            .protect(mm::VirtAddr(addr), len, vma_perms)
-            .map_err(map_kernel_err)
+            .protect(mm::VirtAddr(addr), len, vma_perms);
+        match res {
+            Ok(()) => Ok(()),
+            Err(error::KernelError::NotFound) => {
+                // Support mprotect on eagerly mapped ELF PT_LOAD / PT_INTERP pages (e.g. PT_GNU_RELRO).
+                if len == 0
+                    || (len % mm::PAGE_SIZE) != 0
+                    || (addr % mm::PAGE_SIZE as u64) != 0
+                {
+                    return Err(roket_linux::HostError::InvalidArgument);
+                }
+                let Some(end) = addr.checked_add(len as u64) else {
+                    return Err(roket_linux::HostError::BadAddress);
+                };
+                if end > mm::USER_MAX_ADDR.saturating_add(1) {
+                    return Err(roket_linux::HostError::BadAddress);
+                }
+                let page_flags = vma_perms.to_page_flags().map_err(map_kernel_err)?;
+                let pages = len / mm::PAGE_SIZE;
+                for i in 0..pages {
+                    let vaddr = mm::VirtAddr(addr + (i * mm::PAGE_SIZE) as u64);
+                    if mm::paging::translate(vaddr).is_none() {
+                        return Err(roket_linux::HostError::OutOfMemory);
+                    }
+                }
+                for i in 0..pages {
+                    let vaddr = mm::VirtAddr(addr + (i * mm::PAGE_SIZE) as u64);
+                    mm::paging::protect_page(vaddr, page_flags)
+                        .map_err(|e| map_kernel_err(e.into()))?;
+                }
+                Ok(())
+            }
+            Err(err) => Err(map_kernel_err(err)),
+        }
     }
 
     fn unmap_memory(&self, addr: u64, len: usize) -> Result<(), roket_linux::HostError> {

@@ -13,6 +13,13 @@ const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_CLKTCK: u64 = 17;
+const AT_SECURE: u64 = 23;
+const AT_RANDOM: u64 = 25;
 const PAGE_SIZE: u64 = 4096;
 
 /// Neutral error codes exchanged at the boundary between `kernel/` and `subsystems/linux/`.
@@ -580,11 +587,23 @@ pub fn build_initial_stack_with_aux(
         argv_ptrs[i] = stack_top_vaddr - (page_len - cursor) as u64;
     }
 
+    // Place 16-byte AT_RANDOM seed right below the string area.
+    if cursor < 16 {
+        return Err(HostError::OutOfMemory);
+    }
+    cursor -= 16;
+    let rand_seed: [u8; 16] = [
+        0x52, 0x4f, 0x4b, 0x45, 0x54, 0x2d, 0x41, 0x55,
+        0x58, 0x56, 0x2d, 0x53, 0x45, 0x45, 0x44, 0x01,
+    ];
+    stack_page[cursor..cursor + 16].copy_from_slice(&rand_seed);
+    let at_random_ptr = stack_top_vaddr - (page_len - cursor) as u64;
+
     // Align downward to 16 bytes before laying out the pointer/auxv frame.
     cursor &= !0xF;
 
-    // Total qwords: 1 (argc) + argc + 1 (NULL) + envc + 1 (NULL) + 14 (7 auxv pairs)
-    let total_words = 1 + argc + 1 + envc + 1 + 14;
+    // Total qwords: 1 (argc) + argc + 1 (NULL) + envc + 1 (NULL) + 28 (14 auxv pairs)
+    let total_words = 1 + argc + 1 + envc + 1 + 28;
     // Pad by 1 qword if odd so final RSP is 16-byte aligned.
     let aligned_words = (total_words + 1) & !1;
     let frame_bytes = aligned_words * 8;
@@ -622,6 +641,20 @@ pub fn build_initial_stack_with_aux(
     push_word(aux.interp_base);
     push_word(AT_ENTRY);
     push_word(aux.entry_ip);
+    push_word(AT_UID);
+    push_word(0);
+    push_word(AT_EUID);
+    push_word(0);
+    push_word(AT_GID);
+    push_word(0);
+    push_word(AT_EGID);
+    push_word(0);
+    push_word(AT_CLKTCK);
+    push_word(100);
+    push_word(AT_SECURE);
+    push_word(0);
+    push_word(AT_RANDOM);
+    push_word(at_random_ptr);
     push_word(AT_NULL);
     push_word(0);
 
@@ -668,5 +701,9 @@ mod stack_tests {
         let entry_val = u64::from_le_bytes(page[off + 136..off + 144].try_into().unwrap());
         assert_eq!(at_entry, AT_ENTRY);
         assert_eq!(entry_val, 0x401000);
+        let at_rand = u64::from_le_bytes(page[off + 240..off + 248].try_into().unwrap());
+        let rand_ptr = u64::from_le_bytes(page[off + 248..off + 256].try_into().unwrap());
+        assert_eq!(at_rand, AT_RANDOM);
+        assert!(rand_ptr >= top - 4096 && rand_ptr + 16 <= top);
     }
 }
