@@ -1453,6 +1453,14 @@ __attribute__((used)) static void sh_main(uint64_t *initial_sp) {
         if (run_line(l90) != 0) sys_exit(90);
         if (run_line(l91) != 0) sys_exit(91);
         if (run_line(l92) != 0) sys_exit(92);
+        char l_reshell[] = "reshell --help";
+        int rrc = run_line(l_reshell);
+        if (rrc == 2) {
+            puts_raw("[TEST:winrust-reshell] PASS (reshell.exe+rust-std+pe32+-146-imports+exit=2)\n");
+        } else {
+            puts_raw("[TEST:winrust-reshell] FAIL\n");
+            sys_exit(93);
+        }
         if (run_line(l93) != 0) sys_exit(93);
         long ext4_probe_fd = syscall6(257, -100, (long)(uintptr_t)"/mnt/ext4/hello.txt", 0, 0, 0, 0);
         if (ext4_probe_fd >= 0) {

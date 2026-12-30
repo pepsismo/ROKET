@@ -14,6 +14,32 @@ const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
 const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
 const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
 const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
+const IMAGE_DIRECTORY_ENTRY_TLS: usize = 9;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageTlsDirectory64 {
+    pub start_address_of_raw_data: u64,
+    pub end_address_of_raw_data: u64,
+    pub address_of_index: u64,
+    pub address_of_callbacks: u64,
+    pub size_of_zero_fill: u32,
+    pub characteristics: u32,
+}
+
+const _: () = assert!(size_of::<ImageTlsDirectory64>() == 40);
+const _: () = assert!(offset_of!(ImageTlsDirectory64, address_of_index) == 16);
+const _: () = assert!(offset_of!(ImageTlsDirectory64, size_of_zero_fill) == 32);
+
+/// Parsed PE32+ static TLS template metadata (`IMAGE_DIRECTORY_ENTRY_TLS`).
+#[derive(Debug, Clone, Copy)]
+pub struct TlsTemplateInfo {
+    pub raw_start: u64,
+    pub raw_len: usize,
+    pub zero_fill: usize,
+    pub index_vaddr: u64,
+    pub callbacks_vaddr: u64,
+}
 
 const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
 const IMAGE_REL_BASED_DIR64: u16 = 10;
@@ -240,6 +266,7 @@ pub fn parse_pe32plus<'a>(
     let export_dd = opt.data_directory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     let reloc_dd = opt.data_directory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
     let import_dd = opt.data_directory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    let tls_dd = opt.data_directory[IMAGE_DIRECTORY_ENTRY_TLS];
 
     let mut segments: [Option<BinarySegment<'a>>; MAX_SECTIONS] = [None; MAX_SECTIONS];
     let mut segment_count = 0usize;
@@ -344,12 +371,52 @@ pub fn parse_pe32plus<'a>(
         export_dir: (export_dd.virtual_address, export_dd.size),
         reloc_dir: (reloc_dd.virtual_address, reloc_dd.size),
         import_dir: (import_dd.virtual_address, import_dd.size),
+        tls_dir: (tls_dd.virtual_address, tls_dd.size),
         segment_count,
         segments,
     })
 }
 
-const NTDLL_EXPORTS: [(&str, u32, u64); 7] = [
+/// Reads the relocated `IMAGE_TLS_DIRECTORY64` from mapped user memory after base
+/// relocations have been applied.
+pub fn read_tls_directory(
+    parsed: &BinaryImage<'_>,
+    mem: &dyn ImageMemory,
+) -> Result<Option<TlsTemplateInfo>, HostError> {
+    let (tls_rva, tls_size) = parsed.tls_dir;
+    if tls_rva == 0 || (tls_size as usize) < size_of::<ImageTlsDirectory64>() {
+        return Ok(None);
+    }
+    let dir_va = parsed
+        .image_base
+        .checked_add(u64::from(tls_rva))
+        .ok_or(HostError::BadAddress)?;
+    let mut raw = [0u8; size_of::<ImageTlsDirectory64>()];
+    mem.read_bytes(dir_va, &mut raw)?;
+    // SAFETY: `raw` is exactly `size_of::<ImageTlsDirectory64>()` bytes of plain integers.
+    let dir: ImageTlsDirectory64 =
+        unsafe { ptr::read_unaligned(raw.as_ptr() as *const ImageTlsDirectory64) };
+    if dir.end_address_of_raw_data < dir.start_address_of_raw_data {
+        return Err(HostError::InvalidArgument);
+    }
+    let raw_len = dir
+        .end_address_of_raw_data
+        .saturating_sub(dir.start_address_of_raw_data) as usize;
+    let zero_fill = dir.size_of_zero_fill as usize;
+    // Cap absurd/corrupt templates to 64 KiB for kernel safety.
+    if raw_len.saturating_add(zero_fill) > 64 * 1024 {
+        return Err(HostError::InvalidArgument);
+    }
+    Ok(Some(TlsTemplateInfo {
+        raw_start: dir.start_address_of_raw_data,
+        raw_len,
+        zero_fill,
+        index_vaddr: dir.address_of_index,
+        callbacks_vaddr: dir.address_of_callbacks,
+    }))
+}
+
+const NTDLL_EXPORTS: [(&str, u32, u64); 10] = [
     ("NtReadFile", 0x0006, 0x00),
     ("NtWriteFile", 0x0008, 0x10),
     ("NtClose", 0x000F, 0x20),
@@ -357,6 +424,9 @@ const NTDLL_EXPORTS: [(&str, u32, u64); 7] = [
     ("NtTerminateProcess", 0x002C, 0x40),
     ("NtOpenFile", 0x0033, 0x50),
     ("NtCreateFile", 0x0055, 0x60),
+    ("RtlNtStatusToDosError", 0x10CD, 0x1000),
+    ("NtCreateNamedPipeFile", 0x10CE, 0x1010),
+    ("NtQueryVolumeInformationFile", 0x10CF, 0x1020),
 ];
 
 /// `ws2_32.dll` exports: `(name, SSN, stub offset)`.
@@ -396,7 +466,7 @@ const ADVAPI32_EXPORTS: [(&str, u32, u64); 11] = [
 ];
 
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 105] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 153] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
@@ -502,9 +572,57 @@ const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 105] = [
     ("FlushConsoleInputBuffer", 0x10CA, 0xF80),
     ("GetConsoleCursorInfo", 0x10CB, 0xF90),
     ("SetConsoleCursorInfo", 0x10CC, 0xFA0),
+    ("WaitOnAddress", 0x10D7, 0x10A0),
+    ("WakeByAddressSingle", 0x10D8, 0x10B0),
+    ("WakeByAddressAll", 0x10D9, 0x10C0),
+    ("AddVectoredExceptionHandler", 0x10DA, 0x10D0),
+    ("CancelIo", 0x10DB, 0x10E0),
+    ("CompareStringOrdinal", 0x10DC, 0x10F0),
+    ("CreateEventW", 0x10DD, 0x1100),
+    ("CreateMutexW", 0x10DE, 0x1110),
+    ("CreateToolhelp32Snapshot", 0x10DF, 0x1120),
+    ("CreateWaitableTimerExW", 0x10E0, 0x1130),
+    ("FindFirstFileExW", 0x10E1, 0x1140),
+    ("FlsAlloc", 0x10E2, 0x1150),
+    ("FlsFree", 0x10E3, 0x1160),
+    ("FlsSetValue", 0x10E4, 0x1170),
+    ("FormatMessageW", 0x10E5, 0x1180),
+    ("FreeConsole", 0x10E6, 0x1190),
+    ("GetEnvironmentStringsW", 0x10E7, 0x11A0),
+    ("FreeEnvironmentStringsW", 0x10E8, 0x11B0),
+    ("GetCurrentProcess", 0x10E9, 0x11C0),
+    ("GetCurrentThread", 0x10EA, 0x11D0),
+    ("GetFileInformationByHandle", 0x10EB, 0x11E0),
+    ("GetFileInformationByHandleEx", 0x10EC, 0x11F0),
+    ("GetLocalTime", 0x10ED, 0x1200),
+    ("GetModuleHandleExW", 0x10EE, 0x1210),
+    ("GetOverlappedResult", 0x10EF, 0x1220),
+    ("GetSystemDirectoryW", 0x10F0, 0x1230),
+    ("GetSystemTimePreciseAsFileTime", 0x10F1, 0x1240),
+    ("GetUserDefaultUILanguage", 0x10F2, 0x1250),
+    ("GetWindowsDirectoryW", 0x10F3, 0x1260),
+    ("IsThreadAFiber", 0x10F4, 0x1270),
+    ("Module32FirstW", 0x10F5, 0x1280),
+    ("Module32NextW", 0x10F6, 0x1290),
+    ("OpenProcess", 0x10F7, 0x12A0),
+    ("QueryFullProcessImageNameW", 0x10F8, 0x12B0),
+    ("RaiseException", 0x10F9, 0x12C0),
+    ("ReadFileEx", 0x10FA, 0x12D0),
+    ("RtlCaptureContext", 0x10FB, 0x12E0),
+    ("RtlLookupFunctionEntry", 0x10FC, 0x12F0),
+    ("RtlUnwindEx", 0x10FD, 0x1300),
+    ("RtlVirtualUnwind", 0x10FE, 0x1310),
+    ("SetFileInformationByHandle", 0x10FF, 0x1320),
+    ("SetFileTime", 0x1100, 0x1330),
+    ("SetStdHandle", 0x1101, 0x1340),
+    ("SetThreadStackGuarantee", 0x1102, 0x1350),
+    ("SetWaitableTimer", 0x1103, 0x1360),
+    ("SleepEx", 0x1104, 0x1370),
+    ("WriteFileEx", 0x1105, 0x1380),
+    ("__C_specific_handler", 0x1106, 0x1390),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 125] = [
+const KERNEL32_EXPORTS: [(&str, u64); 173] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -630,9 +748,57 @@ const KERNEL32_EXPORTS: [(&str, u64); 125] = [
     ("FlushConsoleInputBuffer", 0xF80),
     ("GetConsoleCursorInfo", 0xF90),
     ("SetConsoleCursorInfo", 0xFA0),
+    ("WaitOnAddress", 0x10A0),
+    ("WakeByAddressSingle", 0x10B0),
+    ("WakeByAddressAll", 0x10C0),
+    ("AddVectoredExceptionHandler", 0x10D0),
+    ("CancelIo", 0x10E0),
+    ("CompareStringOrdinal", 0x10F0),
+    ("CreateEventW", 0x1100),
+    ("CreateMutexW", 0x1110),
+    ("CreateToolhelp32Snapshot", 0x1120),
+    ("CreateWaitableTimerExW", 0x1130),
+    ("FindFirstFileExW", 0x1140),
+    ("FlsAlloc", 0x1150),
+    ("FlsFree", 0x1160),
+    ("FlsSetValue", 0x1170),
+    ("FormatMessageW", 0x1180),
+    ("FreeConsole", 0x1190),
+    ("GetEnvironmentStringsW", 0x11A0),
+    ("FreeEnvironmentStringsW", 0x11B0),
+    ("GetCurrentProcess", 0x11C0),
+    ("GetCurrentThread", 0x11D0),
+    ("GetFileInformationByHandle", 0x11E0),
+    ("GetFileInformationByHandleEx", 0x11F0),
+    ("GetLocalTime", 0x1200),
+    ("GetModuleHandleExW", 0x1210),
+    ("GetOverlappedResult", 0x1220),
+    ("GetSystemDirectoryW", 0x1230),
+    ("GetSystemTimePreciseAsFileTime", 0x1240),
+    ("GetUserDefaultUILanguage", 0x1250),
+    ("GetWindowsDirectoryW", 0x1260),
+    ("IsThreadAFiber", 0x1270),
+    ("Module32FirstW", 0x1280),
+    ("Module32NextW", 0x1290),
+    ("OpenProcess", 0x12A0),
+    ("QueryFullProcessImageNameW", 0x12B0),
+    ("RaiseException", 0x12C0),
+    ("ReadFileEx", 0x12D0),
+    ("RtlCaptureContext", 0x12E0),
+    ("RtlLookupFunctionEntry", 0x12F0),
+    ("RtlUnwindEx", 0x1300),
+    ("RtlVirtualUnwind", 0x1310),
+    ("SetFileInformationByHandle", 0x1320),
+    ("SetFileTime", 0x1330),
+    ("SetStdHandle", 0x1340),
+    ("SetThreadStackGuarantee", 0x1350),
+    ("SetWaitableTimer", 0x1360),
+    ("SleepEx", 0x1370),
+    ("WriteFileEx", 0x1380),
+    ("__C_specific_handler", 0x1390),
 ];
 
-const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 18] = [
+const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 25] = [
     ("GetDC", 0x1091, 0x300),
     ("RegisterClassExA", 0x1080, 0xAB0),
     ("CreateWindowExA", 0x1081, 0xAC0),
@@ -651,9 +817,16 @@ const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 18] = [
     ("GetClientRect", 0x108F, 0xB90),
     ("GetCursorPos", 0x1090, 0xBA0),
     ("DrawTextA", 0x109D, 0xCB0),
+    ("FindWindowW", 0x10D0, 0x1030),
+    ("FindWindowExW", 0x10D1, 0x1040),
+    ("GetShellWindow", 0x10D2, 0x1050),
+    ("GetWindowThreadProcessId", 0x10D3, 0x1060),
+    ("IsWindowVisible", 0x10D4, 0x1070),
+    ("ChangeDisplaySettingsW", 0x10D5, 0x1080),
+    ("EnumDisplaySettingsW", 0x10D6, 0x1090),
 ];
 
-const USER32_EXPORTS: [(&str, u64); 21] = [
+const USER32_EXPORTS: [(&str, u64); 28] = [
     ("GetDC", 0x300),
     ("ReleaseDC", 0x310),
     ("FillRect", 0x320),
@@ -675,6 +848,13 @@ const USER32_EXPORTS: [(&str, u64); 21] = [
     ("GetCursorPos", 0xBA0),
     ("DispatchMessageA", 0xBB0),
     ("DrawTextA", 0xCB0),
+    ("FindWindowW", 0x1030),
+    ("FindWindowExW", 0x1040),
+    ("GetShellWindow", 0x1050),
+    ("GetWindowThreadProcessId", 0x1060),
+    ("IsWindowVisible", 0x1070),
+    ("ChangeDisplaySettingsW", 0x1080),
+    ("EnumDisplaySettingsW", 0x1090),
 ];
 
 const GDI32_SYSCALL_EXPORTS: [(&str, u32, u64); 15] = [
@@ -718,7 +898,7 @@ const GDI32_EXPORTS: [(&str, u64); 17] = [
 /// Emits Win64 Ring 3 syscall stubs for `ntdll.dll` (`0x00..0x60`) and minimal
 /// Win32 wrappers for `kernel32.dll` (`0x100..0x260`) into a 4 KiB RX page.
 pub fn build_ntdll_stubs(page: &mut [u8]) -> Result<(), HostError> {
-    if page.len() < 4096 {
+    if page.len() < 8192 {
         return Err(HostError::InvalidArgument);
     }
     for &(_name, ssn, offset) in NTDLL_EXPORTS
@@ -1254,6 +1434,8 @@ pub fn canonicalize_dll_name(dll_name: &str) -> &str {
         || base.eq_ignore_ascii_case("msvcr120.dll")
     {
         "msvcrt.dll"
+    } else if base.eq_ignore_ascii_case("combase.dll") {
+        "ole32.dll"
     } else if base.len() >= 18 && base[..18].eq_ignore_ascii_case("ext-ms-win-ntuser-") {
         "user32.dll"
     } else if base.len() >= 15 && base[..15].eq_ignore_ascii_case("ext-ms-win-gdi-") {
@@ -1508,6 +1690,7 @@ mod tests {
             export_dir: (0, 0),
             reloc_dir: (0x200, 12),
             import_dir: (0, 0),
+            tls_dir: (0, 0),
             segment_count: 0,
             segments: [None; MAX_SECTIONS],
         };

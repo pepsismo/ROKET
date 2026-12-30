@@ -731,6 +731,7 @@ __declspec(dllexport) void __set_app_type(int t) { (void)t; }
 __declspec(dllexport) int _set_new_mode(int m) { int old = g_new_mode; g_new_mode = m; return old; }
 __declspec(dllexport) int _configthreadlocale(int f) { (void)f; return 0; }
 __declspec(dllexport) void __setusermatherr(void *fn) { (void)fn; }
+__declspec(dllexport) void _fpreset(void) {}
 __declspec(dllexport) void *_set_invalid_parameter_handler(void *fn) { (void)fn; return NULL; }
 __declspec(dllexport) void *signal(int sig, void *fn) { (void)sig; (void)fn; return NULL; }
 __declspec(dllexport) int __C_specific_handler(void) { return 0; }

@@ -6294,25 +6294,30 @@ fn load_binary_image(
                 )?;
             }
 
-            // Map Ring 3 RX ntdll syscall stub page and apply .reloc + IAT resolution.
+            // Map 8 KiB Ring 3 RX ntdll/win32 syscall stub region and apply .reloc + IAT resolution.
             let ntdll_stub_vaddr: u64 = 0x0000_7FFF_D000_0000;
-            let stub_frame =
-                mm::frame::alloc_zeroed_frame().map_err(|_| "alloc ntdll stub frame failed")?;
-            let stub_hhdm =
-                mm::phys_to_virt(stub_frame).map_err(|_| "phys_to_virt stub failed")?;
-            // SAFETY: `stub_frame` is a freshly allocated, exclusively owned 4 KiB frame.
-            let stub_slice = unsafe {
-                core::slice::from_raw_parts_mut(stub_hhdm.as_mut_ptr::<u8>(), mm::PAGE_SIZE)
-            };
-            roket_windows::build_ntdll_stub_page(stub_slice)
+            let mut stub_buf = alloc::vec![0u8; mm::PAGE_SIZE * 2];
+            roket_windows::build_ntdll_stub_page(&mut stub_buf)
                 .map_err(|_| "build_ntdll_stub_page failed")?;
-            mm::paging::map_page_in(
-                user_pml4,
-                mm::VirtAddr(ntdll_stub_vaddr),
-                stub_frame,
-                PageFlags::PRESENT | PageFlags::USER,
-            )
-            .map_err(|_| "map ntdll stub page failed")?;
+            for page_idx in 0..2usize {
+                let stub_frame = mm::frame::alloc_zeroed_frame()
+                    .map_err(|_| "alloc ntdll stub frame failed")?;
+                let stub_hhdm =
+                    mm::phys_to_virt(stub_frame).map_err(|_| "phys_to_virt stub failed")?;
+                // SAFETY: `stub_frame` is a freshly allocated, exclusively owned 4 KiB frame.
+                let stub_slice = unsafe {
+                    core::slice::from_raw_parts_mut(stub_hhdm.as_mut_ptr::<u8>(), mm::PAGE_SIZE)
+                };
+                let start = page_idx * mm::PAGE_SIZE;
+                stub_slice.copy_from_slice(&stub_buf[start..start + mm::PAGE_SIZE]);
+                mm::paging::map_page_in(
+                    user_pml4,
+                    mm::VirtAddr(ntdll_stub_vaddr + start as u64),
+                    stub_frame,
+                    PageFlags::PRESENT | PageFlags::USER,
+                )
+                .map_err(|_| "map ntdll stub page failed")?;
+            }
 
             let mut img_mem = Pml4ImageMemory { pml4: user_pml4 };
             let reloc_count = roket_windows::apply_relocations(&parsed, &mut img_mem)
@@ -6416,6 +6421,64 @@ fn load_binary_image(
                 envp,
             )
             .map_err(|_| "init_runtime_blocks failed")?;
+
+            // Initialize static PE32+ `.tls` block (`IMAGE_DIRECTORY_ENTRY_TLS`) if present
+            // and point `TEB.ThreadLocalStoragePointer` (`gs:0x58`) slot 0 at it.
+            let img_mem_tls = Pml4ImageMemory { pml4: user_pml4 };
+            if let Ok(Some(tls_info)) = roket_windows::read_tls_directory(&parsed, &img_mem_tls) {
+                let tls_block_vaddr: u64 = 0x0000_7FFF_E000_2000;
+                let total_bytes = tls_info.raw_len.saturating_add(tls_info.zero_fill).max(16);
+                let num_pages = (total_bytes + mm::PAGE_SIZE - 1) / mm::PAGE_SIZE;
+                for p in 0..num_pages {
+                    let frame = mm::frame::alloc_zeroed_frame()
+                        .map_err(|_| "alloc tls frame failed")?;
+                    let va = tls_block_vaddr + (p * mm::PAGE_SIZE) as u64;
+                    mm::paging::map_page_in(user_pml4, mm::VirtAddr(va), frame, stack_flags)
+                        .map_err(|_| "map tls frame failed")?;
+                }
+                for i in 0..tls_info.raw_len {
+                    let mut b = [0u8; 1];
+                    if roket_windows::ImageMemory::read_bytes(
+                        &img_mem_tls,
+                        tls_info.raw_start + i as u64,
+                        &mut b,
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    if let Some(pa) = mm::paging::translate_in(
+                        user_pml4,
+                        mm::VirtAddr(tls_block_vaddr + i as u64),
+                    ) {
+                        if let Ok(hhdm) = mm::phys_to_virt(pa) {
+                            // SAFETY: `pa` is a freshly allocated writable TLS frame in `user_pml4`.
+                            unsafe { core::ptr::write_volatile(hhdm.as_mut_ptr::<u8>(), b[0]) };
+                        }
+                    }
+                }
+                // Write module `_tls_index = 0` (`u32`) at `AddressOfIndex`.
+                if tls_info.index_vaddr != 0 {
+                    for off in 0..4u64 {
+                        if let Some(pa) = mm::paging::translate_in(
+                            user_pml4,
+                            mm::VirtAddr(tls_info.index_vaddr + off),
+                        ) {
+                            if let Ok(hhdm) = mm::phys_to_virt(pa) {
+                                // SAFETY: `pa` belongs to `user_pml4`'s mapped `.data`/`.bss` image.
+                                unsafe { core::ptr::write_volatile(hhdm.as_mut_ptr::<u8>(), 0u8) };
+                            }
+                        }
+                    }
+                }
+                let _ = roket_windows::set_teb_tls_slot0(teb_slice, teb_vaddr, tls_block_vaddr);
+                serial_println!(
+                    "[BOOT] PE32+ TLS initialized at {:#x} (raw={}, zero_fill={})",
+                    tls_block_vaddr,
+                    tls_info.raw_len,
+                    tls_info.zero_fill
+                );
+            }
 
             if !arch::x86_64::syscall::register_handler(
                 roket_windows::PERSONALITY_ID,

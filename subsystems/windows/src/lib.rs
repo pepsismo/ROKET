@@ -52,6 +52,7 @@ pub struct BinaryImage<'a> {
     pub export_dir: (u32, u32),
     pub reloc_dir: (u32, u32),
     pub import_dir: (u32, u32),
+    pub tls_dir: (u32, u32),
     pub segment_count: usize,
     segments: [Option<BinarySegment<'a>>; pe32plus::MAX_SECTIONS],
 }
@@ -422,10 +423,10 @@ pub fn init_runtime_blocks(
 }
 
 pub use pe32plus::{
-    NTDLL_THREAD_START_OFFSET, lookup_builtin_export, resolve_dll_export_by_name,
-    resolve_dll_export_by_ordinal,
+    NTDLL_THREAD_START_OFFSET, TlsTemplateInfo, lookup_builtin_export, read_tls_directory,
+    resolve_dll_export_by_name, resolve_dll_export_by_ordinal,
 };
-pub use teb::init_thread_teb;
+pub use teb::{TEB_TLS_ARRAY_OFFSET, init_thread_teb, set_teb_tls_slot0};
 
 /// Dispatches an NT x64 syscall (`RAX` = SSN, `R10, RDX, R8, R9` + `user_rsp + 0x28..`).
 pub fn dispatch_syscall(

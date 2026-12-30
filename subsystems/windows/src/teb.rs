@@ -105,6 +105,27 @@ const _: () = assert!(offset_of!(Teb64, client_id) == 0x40);
 const _: () = assert!(offset_of!(Teb64, peb) == 0x60);
 const _: () = assert!(offset_of!(Teb64, last_error_value) == 0x68);
 
+/// Offset inside the 4 KiB user `TEB64` page reserved for the module TLS pointer
+/// array (`TEB.ThreadLocalStoragePointer`, `gs:[0x58]`), supporting up to 32 modules.
+pub const TEB_TLS_ARRAY_OFFSET: usize = 0x0F00;
+
+/// Sets `TEB.ThreadLocalStoragePointer` (`gs:[0x58]`) to `teb_vaddr + TEB_TLS_ARRAY_OFFSET`
+/// and populates module TLS index `0` with `tls_block_vaddr`.
+pub fn set_teb_tls_slot0(
+    teb_page: &mut [u8],
+    teb_vaddr: u64,
+    tls_block_vaddr: u64,
+) -> Result<(), HostError> {
+    if teb_page.len() < TEB_TLS_ARRAY_OFFSET + 8 {
+        return Err(HostError::InvalidArgument);
+    }
+    let array_va = teb_vaddr + TEB_TLS_ARRAY_OFFSET as u64;
+    teb_page[0x58..0x60].copy_from_slice(&array_va.to_le_bytes());
+    teb_page[TEB_TLS_ARRAY_OFFSET..TEB_TLS_ARRAY_OFFSET + 8]
+        .copy_from_slice(&tls_block_vaddr.to_le_bytes());
+    Ok(())
+}
+
 const DEFAULT_WIN_ENV: [&str; 6] = [
     "PATH=C:\\Windows\\System32;Z:\\bin",
     "SYSTEMROOT=C:\\Windows",
@@ -250,7 +271,11 @@ pub fn init_teb_peb(
             unique_thread: tid,
         },
         active_rpc_handle: 0,
-        thread_local_storage_ptr: 0,
+        thread_local_storage_ptr: if teb_page.len() >= TEB_TLS_ARRAY_OFFSET + 8 {
+            teb_vaddr + TEB_TLS_ARRAY_OFFSET as u64
+        } else {
+            0
+        },
         peb: peb_vaddr,
         last_error_value: 0,
         count_of_owned_crit_sections: 0,
@@ -300,7 +325,11 @@ pub fn init_thread_teb(
             unique_thread: tid,
         },
         active_rpc_handle: 0,
-        thread_local_storage_ptr: 0,
+        thread_local_storage_ptr: if teb_page.len() >= TEB_TLS_ARRAY_OFFSET + 8 {
+            teb_vaddr + TEB_TLS_ARRAY_OFFSET as u64
+        } else {
+            0
+        },
         peb: peb_vaddr,
         last_error_value: 0,
         count_of_owned_crit_sections: 0,

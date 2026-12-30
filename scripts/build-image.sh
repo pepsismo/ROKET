@@ -704,6 +704,10 @@ mcopy -i "$UEFI_IMG" "$USER_MSVCRT_DLL" ::/c/Windows/System32/ucrtbase.dll
 for sysdll in shlwapi shell32 ole32 dwmapi comctl32; do
     mcopy -i "$UEFI_IMG" "$USER_LINUX_DIR/${sysdll}.dll" "::/c/Windows/System32/${sysdll}.dll"
 done
+RESHELL_EXE="/home/pep/Projects/refs/WinRust/target/x86_64-pc-windows-gnu/release/reshell.exe"
+if [ -f "$RESHELL_EXE" ]; then
+    mcopy -i "$UEFI_IMG" "$RESHELL_EXE" ::/c/Windows/System32/reshell.exe
+fi
 mcopy -i "$UEFI_IMG" "$USER_WIN_EXE" ::/c/Windows/System32/hello_win.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN32_EXE" ::/c/Windows/System32/win32_app.exe
 mcopy -i "$UEFI_IMG" "$USER_WIN_STD_EXE" ::/c/Windows/System32/win_std_app.exe
@@ -964,6 +968,9 @@ if [[ "$BUILD_ISO" != "no" ]]; then
         for sysdll in shlwapi shell32 ole32 dwmapi comctl32; do
             cp "$USER_LINUX_DIR/${sysdll}.dll" "$ISO_ROOT/c/Windows/System32/${sysdll}.dll"
         done
+        if [ -f "$RESHELL_EXE" ]; then
+            cp "$RESHELL_EXE" "$ISO_ROOT/c/Windows/System32/reshell.exe"
+        fi
         cp "$USER_WIN_EXE" "$ISO_ROOT/c/Windows/System32/hello_win.exe"
         cp "$USER_WIN32_EXE" "$ISO_ROOT/c/Windows/System32/win32_app.exe"
         cp "$USER_WIN_STD_EXE" "$ISO_ROOT/c/Windows/System32/win_std_app.exe"
