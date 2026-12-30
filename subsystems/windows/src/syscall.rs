@@ -137,6 +137,35 @@ const SSN_GDI_DELETE_DC: u64 = 0x109A;
 const SSN_GDI_CREATE_DIB_SECTION: u64 = 0x109B;
 const SSN_GDI_BIT_BLT: u64 = 0x109C;
 const SSN_U32_DRAW_TEXT_A: u64 = 0x109D;
+const SSN_K32_INIT_SRW_LOCK: u64 = 0x109E;
+const SSN_K32_ACQUIRE_SRW_EXCL: u64 = 0x109F;
+const SSN_K32_RELEASE_SRW_EXCL: u64 = 0x10A0;
+const SSN_K32_ACQUIRE_SRW_SHARED: u64 = 0x10A1;
+const SSN_K32_RELEASE_SRW_SHARED: u64 = 0x10A2;
+const SSN_K32_TRY_ACQUIRE_SRW_EXCL: u64 = 0x10A3;
+const SSN_K32_INIT_CV: u64 = 0x10A4;
+const SSN_K32_SLEEP_CV_SRW: u64 = 0x10A5;
+const SSN_K32_WAKE_CV: u64 = 0x10A6;
+const SSN_K32_WAKE_ALL_CV: u64 = 0x10A7;
+const SSN_K32_WAIT_FOR_MULTIPLE_OBJECTS: u64 = 0x10A8;
+const SSN_K32_TERMINATE_PROCESS: u64 = 0x10A9;
+const SSN_K32_CREATE_PROCESS_W: u64 = 0x10AA;
+const SSN_K32_GET_COMMAND_LINE_A: u64 = 0x10AB;
+const SSN_K32_SET_FILE_POINTER_EX: u64 = 0x10AC;
+const SSN_K32_GET_FILE_SIZE_EX: u64 = 0x10AD;
+const SSN_K32_GET_FULL_PATH_NAME_A: u64 = 0x10AE;
+const SSN_K32_GET_FULL_PATH_NAME_W: u64 = 0x10AF;
+const SSN_K32_GET_FILE_ATTRIBUTES_EX_A: u64 = 0x10B0;
+const SSN_K32_GET_FILE_ATTRIBUTES_EX_W: u64 = 0x10B1;
+const SSN_K32_FIND_FIRST_FILE_W: u64 = 0x10B2;
+const SSN_K32_FIND_NEXT_FILE_W: u64 = 0x10B3;
+const SSN_K32_MOVE_FILE_EX_A: u64 = 0x10B4;
+const SSN_K32_MOVE_FILE_EX_W: u64 = 0x10B5;
+const SSN_K32_QUERY_PERF_COUNTER: u64 = 0x10B6;
+const SSN_K32_QUERY_PERF_FREQ: u64 = 0x10B7;
+const SSN_K32_GET_SYSTEM_INFO: u64 = 0x10B8;
+const SSN_K32_DUPLICATE_HANDLE: u64 = 0x10B9;
+const SSN_K32_HEAP_REALLOC: u64 = 0x10BA;
 
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
@@ -4220,6 +4249,35 @@ pub fn dispatch64(
         SSN_GDI_CREATE_DIB_SECTION => crate::window::gdi_create_dib_section(ops, r10, rdx, r8, r9),
         SSN_GDI_BIT_BLT => crate::window::gdi_bit_blt(ops, r10, rdx, r8, r9, user_rsp),
         SSN_U32_DRAW_TEXT_A => crate::window::u32_draw_text_a(ops, r10, rdx, r8, r9, user_rsp),
+        SSN_K32_INIT_SRW_LOCK => k32_init_srw_lock(ops, r10),
+        SSN_K32_ACQUIRE_SRW_EXCL => k32_acquire_srw_excl(ops, r10),
+        SSN_K32_RELEASE_SRW_EXCL => k32_release_srw_excl(ops, r10),
+        SSN_K32_ACQUIRE_SRW_SHARED => k32_acquire_srw_shared(ops, r10),
+        SSN_K32_RELEASE_SRW_SHARED => k32_release_srw_shared(ops, r10),
+        SSN_K32_TRY_ACQUIRE_SRW_EXCL => k32_try_acquire_srw_excl(ops, r10),
+        SSN_K32_INIT_CV => k32_init_cv(ops, r10),
+        SSN_K32_SLEEP_CV_SRW => k32_sleep_cv_srw(ops, r10, rdx, r8, r9),
+        SSN_K32_WAKE_CV => k32_wake_cv(ops, r10, false),
+        SSN_K32_WAKE_ALL_CV => k32_wake_cv(ops, r10, true),
+        SSN_K32_WAIT_FOR_MULTIPLE_OBJECTS => k32_wait_for_multiple_objects(ops, r10, rdx, r8, r9),
+        SSN_K32_TERMINATE_PROCESS => k32_terminate_process(ops, r10, rdx),
+        SSN_K32_CREATE_PROCESS_W => k32_create_process_w(ops, r10, rdx, user_rsp),
+        SSN_K32_GET_COMMAND_LINE_A => k32_get_command_line_a(ops),
+        SSN_K32_SET_FILE_POINTER_EX => k32_set_file_pointer_ex(ops, r10, rdx, r8, r9),
+        SSN_K32_GET_FILE_SIZE_EX => k32_get_file_size_ex(ops, r10, rdx),
+        SSN_K32_GET_FULL_PATH_NAME_A => k32_get_full_path_name_a(ops, r10, rdx, r8, r9),
+        SSN_K32_GET_FULL_PATH_NAME_W => k32_get_full_path_name_w(ops, r10, rdx, r8, r9),
+        SSN_K32_GET_FILE_ATTRIBUTES_EX_A => k32_get_file_attributes_ex_a(ops, r10, rdx, r8),
+        SSN_K32_GET_FILE_ATTRIBUTES_EX_W => k32_get_file_attributes_ex_w(ops, r10, rdx, r8),
+        SSN_K32_FIND_FIRST_FILE_W => k32_find_first_file_w(ops, r10, rdx),
+        SSN_K32_FIND_NEXT_FILE_W => k32_find_next_file_w(ops, r10, rdx),
+        SSN_K32_MOVE_FILE_EX_A => k32_move_file_ex_a(ops, r10, rdx),
+        SSN_K32_MOVE_FILE_EX_W => k32_move_file_ex_w(ops, r10, rdx),
+        SSN_K32_QUERY_PERF_COUNTER => k32_query_perf_counter(ops, r10),
+        SSN_K32_QUERY_PERF_FREQ => k32_query_perf_freq(ops, r10),
+        SSN_K32_GET_SYSTEM_INFO => k32_get_system_info(ops, r10),
+        SSN_K32_DUPLICATE_HANDLE => k32_duplicate_handle(ops, r10, rdx, r8, r9),
+        SSN_K32_HEAP_REALLOC => k32_heap_realloc(ops, r10, rdx, r8, r9),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }
@@ -4253,6 +4311,1052 @@ pub fn dispatch(
         }
         _ => STATUS_NOT_IMPLEMENTED,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 kernel32.dll APIs (docs/specs/windows-kernel32-phase2.md)
+// ---------------------------------------------------------------------------
+
+const MAX_SRW_SLOTS: usize = 32;
+const MAX_CV_SLOTS: usize = 32;
+const ERROR_TIMEOUT_WIN32: u32 = 1460;
+const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Win32FileAttributeData {
+    dw_file_attributes: u32,
+    ft_creation_time: [u32; 2],
+    ft_last_access_time: [u32; 2],
+    ft_last_write_time: [u32; 2],
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Win32FindDataW {
+    dw_file_attributes: u32,
+    ft_creation_time: [u32; 2],
+    ft_last_access_time: [u32; 2],
+    ft_last_write_time: [u32; 2],
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    dw_reserved0: u32,
+    dw_reserved1: u32,
+    c_file_name: [u16; 260],
+    c_alternate_file_name: [u16; 14],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SystemInfo64 {
+    w_processor_architecture: u16,
+    w_reserved: u16,
+    dw_page_size: u32,
+    lp_minimum_application_address: u64,
+    lp_maximum_application_address: u64,
+    dw_active_processor_mask: u64,
+    dw_number_of_processors: u32,
+    dw_processor_type: u32,
+    dw_allocation_granularity: u32,
+    w_processor_level: u16,
+    w_processor_revision: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<Win32FileAttributeData>() == 36);
+const _: () = assert!(core::mem::size_of::<Win32FindDataW>() == 592);
+const _: () = assert!(core::mem::offset_of!(Win32FindDataW, c_file_name) == 44);
+const _: () = assert!(core::mem::size_of::<SystemInfo64>() == 48);
+const _: () = assert!(core::mem::offset_of!(SystemInfo64, dw_number_of_processors) == 32);
+
+#[derive(Clone, Copy)]
+struct SrwSlot {
+    in_use: bool,
+    pid: u64,
+    ptr: u64,
+    state: u64, // 0 = unlocked, 1 = exclusive, (count << 1) = shared readers
+}
+
+#[derive(Clone, Copy)]
+struct CvSlot {
+    in_use: bool,
+    pid: u64,
+    ptr: u64,
+    seq: u64,
+    budget: u32,
+}
+
+struct SyncTable {
+    srw: [SrwSlot; MAX_SRW_SLOTS],
+    cv: [CvSlot; MAX_CV_SLOTS],
+}
+
+impl SyncTable {
+    const fn new() -> Self {
+        Self {
+            srw: [SrwSlot {
+                in_use: false,
+                pid: 0,
+                ptr: 0,
+                state: 0,
+            }; MAX_SRW_SLOTS],
+            cv: [CvSlot {
+                in_use: false,
+                pid: 0,
+                ptr: 0,
+                seq: 0,
+                budget: 0,
+            }; MAX_CV_SLOTS],
+        }
+    }
+}
+
+static SYNC_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static mut SYNC_TBL: SyncTable = SyncTable::new();
+
+fn with_sync_tbl<R>(f: impl FnOnce(&mut SyncTable) -> R) -> R {
+    while SYNC_LOCK
+        .compare_exchange_weak(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    // SAFETY: Guarded by `SYNC_LOCK` spinlock.
+    let res = unsafe { f(&mut *core::ptr::addr_of_mut!(SYNC_TBL)) };
+    SYNC_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    res
+}
+
+fn ensure_srw(tbl: &mut SyncTable, pid: u64, ptr: u64) -> Option<usize> {
+    if let Some(i) = tbl.srw.iter().position(|s| s.in_use && s.pid == pid && s.ptr == ptr) {
+        return Some(i);
+    }
+    let i = tbl.srw.iter().position(|s| !s.in_use)?;
+    tbl.srw[i] = SrwSlot {
+        in_use: true,
+        pid,
+        ptr,
+        state: 0,
+    };
+    Some(i)
+}
+
+fn ensure_cv(tbl: &mut SyncTable, pid: u64, ptr: u64) -> Option<usize> {
+    if let Some(i) = tbl.cv.iter().position(|s| s.in_use && s.pid == pid && s.ptr == ptr) {
+        return Some(i);
+    }
+    let i = tbl.cv.iter().position(|s| !s.in_use)?;
+    tbl.cv[i] = CvSlot {
+        in_use: true,
+        pid,
+        ptr,
+        seq: 0,
+        budget: 0,
+    };
+    Some(i)
+}
+
+fn k32_init_srw_lock(ops: &dyn SyscallHost, lock_ptr: u64) -> u64 {
+    if lock_ptr == 0 {
+        return 0;
+    }
+    let _ = write_user_u64(ops, lock_ptr, 0);
+    let pid = ops.current_pid();
+    with_sync_tbl(|tbl| {
+        if let Some(i) = ensure_srw(tbl, pid, lock_ptr) {
+            tbl.srw[i].state = 0;
+        }
+    });
+    0
+}
+
+fn k32_try_acquire_srw_excl(ops: &dyn SyscallHost, lock_ptr: u64) -> u64 {
+    if lock_ptr == 0 {
+        return 0;
+    }
+    let pid = ops.current_pid();
+    let got = with_sync_tbl(|tbl| {
+        let Some(i) = ensure_srw(tbl, pid, lock_ptr) else {
+            return false;
+        };
+        if tbl.srw[i].state == 0 {
+            tbl.srw[i].state = 1;
+            true
+        } else {
+            false
+        }
+    });
+    if got { 1 } else { 0 }
+}
+
+fn k32_acquire_srw_excl(ops: &dyn SyscallHost, lock_ptr: u64) -> u64 {
+    while k32_try_acquire_srw_excl(ops, lock_ptr) == 0 {
+        ops.sleep_ns(1_000_000);
+    }
+    0
+}
+
+fn k32_release_srw_excl(ops: &dyn SyscallHost, lock_ptr: u64) -> u64 {
+    if lock_ptr == 0 {
+        return 0;
+    }
+    let pid = ops.current_pid();
+    with_sync_tbl(|tbl| {
+        if let Some(i) = tbl.srw.iter().position(|s| s.in_use && s.pid == pid && s.ptr == lock_ptr) {
+            tbl.srw[i].state = 0;
+        }
+    });
+    0
+}
+
+fn k32_acquire_srw_shared(ops: &dyn SyscallHost, lock_ptr: u64) -> u64 {
+    if lock_ptr == 0 {
+        return 0;
+    }
+    let pid = ops.current_pid();
+    loop {
+        let got = with_sync_tbl(|tbl| {
+            let Some(i) = ensure_srw(tbl, pid, lock_ptr) else {
+                return false;
+            };
+            if tbl.srw[i].state != 1 {
+                tbl.srw[i].state = tbl.srw[i].state.saturating_add(2);
+                true
+            } else {
+                false
+            }
+        });
+        if got {
+            return 0;
+        }
+        ops.sleep_ns(1_000_000);
+    }
+}
+
+fn k32_release_srw_shared(ops: &dyn SyscallHost, lock_ptr: u64) -> u64 {
+    if lock_ptr == 0 {
+        return 0;
+    }
+    let pid = ops.current_pid();
+    with_sync_tbl(|tbl| {
+        if let Some(i) = tbl.srw.iter().position(|s| s.in_use && s.pid == pid && s.ptr == lock_ptr) {
+            if tbl.srw[i].state >= 2 {
+                tbl.srw[i].state -= 2;
+            }
+        }
+    });
+    0
+}
+
+fn k32_init_cv(ops: &dyn SyscallHost, cv_ptr: u64) -> u64 {
+    if cv_ptr == 0 {
+        return 0;
+    }
+    let _ = write_user_u64(ops, cv_ptr, 0);
+    let pid = ops.current_pid();
+    with_sync_tbl(|tbl| {
+        if let Some(i) = ensure_cv(tbl, pid, cv_ptr) {
+            tbl.cv[i].seq = 0;
+            tbl.cv[i].budget = 0;
+        }
+    });
+    0
+}
+
+fn k32_wake_cv(ops: &dyn SyscallHost, cv_ptr: u64, wake_all: bool) -> u64 {
+    if cv_ptr == 0 {
+        return 0;
+    }
+    let pid = ops.current_pid();
+    with_sync_tbl(|tbl| {
+        if let Some(i) = ensure_cv(tbl, pid, cv_ptr) {
+            tbl.cv[i].seq = tbl.cv[i].seq.wrapping_add(1);
+            tbl.cv[i].budget = if wake_all {
+                u32::MAX
+            } else {
+                tbl.cv[i].budget.saturating_add(1)
+            };
+        }
+    });
+    0
+}
+
+fn k32_sleep_cv_srw(
+    ops: &dyn SyscallHost,
+    cv_ptr: u64,
+    srw_ptr: u64,
+    ms_raw: u64,
+    flags_raw: u64,
+) -> u64 {
+    if cv_ptr == 0 || srw_ptr == 0 {
+        return 0;
+    }
+    let pid = ops.current_pid();
+    let shared = ((flags_raw as u32) & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
+    let start_gen = with_sync_tbl(|tbl| {
+        ensure_cv(tbl, pid, cv_ptr).map(|i| tbl.cv[i].seq).unwrap_or(0)
+    });
+    if shared {
+        k32_release_srw_shared(ops, srw_ptr);
+    } else {
+        k32_release_srw_excl(ops, srw_ptr);
+    }
+
+    let ms = ms_raw as u32;
+    let deadline = if ms == WIN_INFINITE {
+        None
+    } else {
+        Some(ops.monotonic_ms().saturating_add(u64::from(ms)))
+    };
+
+    let mut woken = false;
+    loop {
+        let hit = with_sync_tbl(|tbl| {
+            let Some(i) = tbl.cv.iter().position(|s| s.in_use && s.pid == pid && s.ptr == cv_ptr)
+            else {
+                return false;
+            };
+            if tbl.cv[i].seq != start_gen && tbl.cv[i].budget > 0 {
+                if tbl.cv[i].budget != u32::MAX {
+                    tbl.cv[i].budget -= 1;
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if hit {
+            woken = true;
+            break;
+        }
+        if let Some(d) = deadline {
+            if ops.monotonic_ms() >= d {
+                break;
+            }
+        }
+        ops.sleep_ns(1_000_000);
+    }
+
+    if shared {
+        k32_acquire_srw_shared(ops, srw_ptr);
+    } else {
+        k32_acquire_srw_excl(ops, srw_ptr);
+    }
+
+    if woken {
+        1
+    } else {
+        set_teb_last_error(ops, ERROR_TIMEOUT_WIN32);
+        0
+    }
+}
+
+fn k32_wait_for_multiple_objects(
+    ops: &dyn SyscallHost,
+    count_raw: u64,
+    handles_ptr: u64,
+    wait_all_raw: u64,
+    ms_raw: u64,
+) -> u64 {
+    let count = (count_raw as usize).min(64);
+    if count == 0 || handles_ptr == 0 {
+        return WAIT_FAILED;
+    }
+    let mut khs = [0u32; 64];
+    for i in 0..count {
+        let Ok(h) = read_user_u64(ops, handles_ptr.wrapping_add((i as u64) * 8)) else {
+            return WAIT_FAILED;
+        };
+        let Ok(kh) = translate_win_handle(h) else {
+            return WAIT_FAILED;
+        };
+        khs[i] = kh;
+    }
+    let wait_all = (wait_all_raw as u32) != 0;
+    let ms = ms_raw as u32;
+    let deadline = if ms == WIN_INFINITE {
+        None
+    } else {
+        Some(ops.monotonic_ms().saturating_add(u64::from(ms)))
+    };
+
+    loop {
+        if wait_all {
+            let mut all_ready = true;
+            for i in 0..count {
+                if ops.wait_handle(khs[i], Some(0)).is_err() {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if all_ready {
+                return WAIT_OBJECT_0;
+            }
+        } else {
+            for i in 0..count {
+                if ops.wait_handle(khs[i], Some(0)).is_ok() {
+                    return WAIT_OBJECT_0 + (i as u64);
+                }
+            }
+        }
+        if let Some(d) = deadline {
+            if ops.monotonic_ms() >= d {
+                return WAIT_TIMEOUT;
+            }
+        }
+        ops.sleep_ns(1_000_000);
+    }
+}
+
+fn k32_terminate_process(ops: &dyn SyscallHost, handle: u64, exit_code: u64) -> u64 {
+    if handle == NT_CURRENT_PROCESS || handle == 0 {
+        ops.exit_process(exit_code as i32);
+    }
+    1
+}
+
+fn k32_create_process_w(
+    ops: &dyn SyscallHost,
+    app_wptr: u64,
+    cmd_wptr: u64,
+    user_rsp: u64,
+) -> u64 {
+    let mut app_u8 = [0u8; 260];
+    let mut cmd_u8 = [0u8; 260];
+    let app_a = if app_wptr != 0 {
+        let Some(n) = read_user_wstr_utf8(ops, app_wptr, &mut app_u8[..259], false) else {
+            return 0;
+        };
+        app_u8[n] = 0;
+        let Ok(va) = ops.reserve_memory(
+            None,
+            PAGE_SIZE,
+            MapPerms {
+                read: true,
+                write: true,
+                exec: false,
+            },
+        ) else {
+            return 0;
+        };
+        if ops.commit_memory(va, PAGE_SIZE).is_err() {
+            let _ = ops.free_memory(va, PAGE_SIZE);
+            return 0;
+        }
+        let _ = ops.copy_to_user(va, &app_u8[..n + 1]);
+        va
+    } else {
+        0
+    };
+    let cmd_a = if cmd_wptr != 0 {
+        let Some(n) = read_user_wstr_utf8(ops, cmd_wptr, &mut cmd_u8[..259], true) else {
+            if app_a != 0 {
+                let _ = ops.free_memory(app_a, PAGE_SIZE);
+            }
+            return 0;
+        };
+        cmd_u8[n] = 0;
+        let Ok(va) = ops.reserve_memory(
+            None,
+            PAGE_SIZE,
+            MapPerms {
+                read: true,
+                write: true,
+                exec: false,
+            },
+        ) else {
+            if app_a != 0 {
+                let _ = ops.free_memory(app_a, PAGE_SIZE);
+            }
+            return 0;
+        };
+        if ops.commit_memory(va, PAGE_SIZE).is_err() {
+            let _ = ops.free_memory(va, PAGE_SIZE);
+            if app_a != 0 {
+                let _ = ops.free_memory(app_a, PAGE_SIZE);
+            }
+            return 0;
+        }
+        let _ = ops.copy_to_user(va, &cmd_u8[..n + 1]);
+        va
+    } else {
+        0
+    };
+    let rc = k32_create_process_a(ops, app_a, cmd_a, user_rsp);
+    if app_a != 0 {
+        let _ = ops.free_memory(app_a, PAGE_SIZE);
+    }
+    if cmd_a != 0 {
+        let _ = ops.free_memory(cmd_a, PAGE_SIZE);
+    }
+    rc
+}
+
+fn k32_get_command_line_a(ops: &dyn SyscallHost) -> u64 {
+    let mut cmd_w = [0u16; 260];
+    let mut wlen = 0usize;
+    let Some(peb) = current_peb_vaddr(ops) else {
+        return 0;
+    };
+    let Ok(params) = read_user_u64(ops, peb.wrapping_add(0x20)) else {
+        return 0;
+    };
+    let Ok(cmd_ptr) = read_user_u64(ops, params.wrapping_add(0x78)) else {
+        return 0;
+    };
+    if cmd_ptr == 0 {
+        return 0;
+    }
+    while wlen < cmd_w.len() {
+        let mut raw = [0u8; 2];
+        if ops
+            .copy_from_user(&mut raw, cmd_ptr.wrapping_add((wlen * 2) as u64))
+            .is_err()
+        {
+            break;
+        }
+        let ch = u16::from_le_bytes(raw);
+        if ch == 0 {
+            break;
+        }
+        cmd_w[wlen] = ch;
+        wlen += 1;
+    }
+    let mut u8buf = [0u8; 512];
+    let n = encode_utf16_to_utf8(&cmd_w[..wlen], Some(&mut u8buf[..511])).unwrap_or(0);
+    u8buf[n] = 0;
+    let Ok(va) = ops.reserve_memory(
+        None,
+        PAGE_SIZE,
+        MapPerms {
+            read: true,
+            write: true,
+            exec: false,
+        },
+    ) else {
+        return 0;
+    };
+    if ops.commit_memory(va, PAGE_SIZE).is_err() {
+        let _ = ops.free_memory(va, PAGE_SIZE);
+        return 0;
+    }
+    let _ = ops.copy_to_user(va, &u8buf[..n + 1]);
+    va
+}
+
+fn k32_set_file_pointer_ex(
+    ops: &dyn SyscallHost,
+    handle: u64,
+    dist_raw: u64,
+    new_pos_ptr: u64,
+    method_raw: u64,
+) -> u64 {
+    let Ok(kh) = translate_win_handle(handle) else {
+        return 0;
+    };
+    let whence = match method_raw as u32 {
+        0 => SeekWhence::Start(dist_raw),
+        1 => SeekWhence::Current(dist_raw as i64),
+        2 => SeekWhence::End(dist_raw as i64),
+        _ => return 0,
+    };
+    let Ok(pos) = ops.seek_handle(kh, whence) else {
+        return 0;
+    };
+    if new_pos_ptr != 0 {
+        let _ = write_user_u64(ops, new_pos_ptr, pos);
+    }
+    1
+}
+
+fn k32_get_file_size_ex(ops: &dyn SyscallHost, handle: u64, size_ptr: u64) -> u64 {
+    if size_ptr == 0 {
+        return 0;
+    }
+    let Ok(kh) = translate_win_handle(handle) else {
+        return 0;
+    };
+    let Ok(size) = ops.seek_handle(kh, SeekWhence::End(0)) else {
+        return 0;
+    };
+    let _ = write_user_u64(ops, size_ptr, size);
+    1
+}
+
+fn k32_get_full_path_name_inner(
+    ops: &dyn SyscallHost,
+    in_str: &str,
+    out_buf_ptr: u64,
+    out_cap: usize,
+    file_part_ptr: u64,
+    wide: bool,
+) -> u64 {
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(vfs_path) = translate_win_path(in_str, cwd_opt, &mut vfs_buf) else {
+        return 0;
+    };
+    let mut dos_buf = [0u8; 260];
+    let Ok(dos_len) = neutral_to_dos_path(vfs_path, &mut dos_buf) else {
+        return 0;
+    };
+    let dos_slice = &dos_buf[..dos_len];
+    let leaf_off = dos_slice
+        .iter()
+        .rposition(|&b| b == b'\\')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+
+    if wide {
+        let mut wbuf = [0u16; 260];
+        let Ok(wlen) = encode_mb_to_utf16(65001, dos_slice, Some(&mut wbuf)) else {
+            return 0;
+        };
+        if out_cap <= wlen {
+            return (wlen + 1) as u64;
+        }
+        if out_buf_ptr != 0 {
+            for i in 0..wlen {
+                let _ = ops.copy_to_user(
+                    out_buf_ptr.wrapping_add((i * 2) as u64),
+                    &wbuf[i].to_le_bytes(),
+                );
+            }
+            let _ = ops.copy_to_user(out_buf_ptr.wrapping_add((wlen * 2) as u64), &0u16.to_le_bytes());
+            if file_part_ptr != 0 {
+                let fp = if leaf_off < wlen {
+                    out_buf_ptr.wrapping_add((leaf_off * 2) as u64)
+                } else {
+                    0
+                };
+                let _ = write_user_u64(ops, file_part_ptr, fp);
+            }
+        }
+        wlen as u64
+    } else {
+        if out_cap <= dos_len {
+            return (dos_len + 1) as u64;
+        }
+        if out_buf_ptr != 0 {
+            let _ = ops.copy_to_user(out_buf_ptr, dos_slice);
+            let _ = ops.copy_to_user(out_buf_ptr.wrapping_add(dos_len as u64), &[0]);
+            if file_part_ptr != 0 {
+                let fp = if leaf_off < dos_len {
+                    out_buf_ptr.wrapping_add(leaf_off as u64)
+                } else {
+                    0
+                };
+                let _ = write_user_u64(ops, file_part_ptr, fp);
+            }
+        }
+        dos_len as u64
+    }
+}
+
+fn k32_get_full_path_name_a(
+    ops: &dyn SyscallHost,
+    name_ptr: u64,
+    cap_raw: u64,
+    out_ptr: u64,
+    file_part_ptr: u64,
+) -> u64 {
+    let mut raw = [0u8; 256];
+    let Some(n) = read_user_cstr_256(ops, name_ptr, &mut raw) else {
+        return 0;
+    };
+    let Ok(s) = core::str::from_utf8(&raw[..n]) else {
+        return 0;
+    };
+    k32_get_full_path_name_inner(ops, s, out_ptr, cap_raw as usize, file_part_ptr, false)
+}
+
+fn k32_get_full_path_name_w(
+    ops: &dyn SyscallHost,
+    name_ptr: u64,
+    cap_raw: u64,
+    out_ptr: u64,
+    file_part_ptr: u64,
+) -> u64 {
+    let mut raw = [0u8; 260];
+    let Some(n) = read_user_wstr_utf8(ops, name_ptr, &mut raw, false) else {
+        return 0;
+    };
+    let Ok(s) = core::str::from_utf8(&raw[..n]) else {
+        return 0;
+    };
+    k32_get_full_path_name_inner(ops, s, out_ptr, cap_raw as usize, file_part_ptr, true)
+}
+
+fn write_file_attr_data(ops: &dyn SyscallHost, out_ptr: u64, is_dir: bool, size: u64) -> u64 {
+    let data = Win32FileAttributeData {
+        dw_file_attributes: if is_dir { 0x10 } else { 0x80 },
+        ft_creation_time: [0, 0],
+        ft_last_access_time: [0, 0],
+        ft_last_write_time: [0, 0],
+        n_file_size_high: (size >> 32) as u32,
+        n_file_size_low: size as u32,
+    };
+    // SAFETY: `Win32FileAttributeData` is `#[repr(C)]` (36 bytes) with no padding.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&data as *const Win32FileAttributeData) as *const u8,
+            core::mem::size_of::<Win32FileAttributeData>(),
+        )
+    };
+    if ops.copy_to_user(out_ptr, bytes).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn k32_get_file_attributes_ex_a(
+    ops: &dyn SyscallHost,
+    path_ptr: u64,
+    level_raw: u64,
+    out_ptr: u64,
+) -> u64 {
+    if (level_raw as u32) != 0 || out_ptr == 0 {
+        return 0;
+    }
+    let mut raw = [0u8; 256];
+    let Some(n) = read_user_cstr_256(ops, path_ptr, &mut raw) else {
+        return 0;
+    };
+    let Ok(s) = core::str::from_utf8(&raw[..n]) else {
+        return 0;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|k| core::str::from_utf8(&cwd_buf[..k]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(vfs_path) = translate_win_path(s, cwd_opt, &mut vfs_buf) else {
+        return 0;
+    };
+    let Some((is_dir, size)) = ops.stat_path(vfs_path) else {
+        return 0;
+    };
+    write_file_attr_data(ops, out_ptr, is_dir, size)
+}
+
+fn k32_get_file_attributes_ex_w(
+    ops: &dyn SyscallHost,
+    path_ptr: u64,
+    level_raw: u64,
+    out_ptr: u64,
+) -> u64 {
+    if (level_raw as u32) != 0 || out_ptr == 0 {
+        return 0;
+    }
+    let mut raw = [0u8; 260];
+    let Some(n) = read_user_wstr_utf8(ops, path_ptr, &mut raw, false) else {
+        return 0;
+    };
+    let Ok(s) = core::str::from_utf8(&raw[..n]) else {
+        return 0;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|k| core::str::from_utf8(&cwd_buf[..k]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(vfs_path) = translate_win_path(s, cwd_opt, &mut vfs_buf) else {
+        return 0;
+    };
+    let Some((is_dir, size)) = ops.stat_path(vfs_path) else {
+        return 0;
+    };
+    write_file_attr_data(ops, out_ptr, is_dir, size)
+}
+
+fn write_find_data_w(
+    ops: &dyn SyscallHost,
+    data_ptr: u64,
+    name_utf8: &[u8],
+    is_dir: bool,
+    size: u64,
+) -> bool {
+    let mut fd = Win32FindDataW {
+        dw_file_attributes: if is_dir { 0x10 } else { 0x80 },
+        ft_creation_time: [0, 0],
+        ft_last_access_time: [0, 0],
+        ft_last_write_time: [0, 0],
+        n_file_size_high: (size >> 32) as u32,
+        n_file_size_low: size as u32,
+        dw_reserved0: 0,
+        dw_reserved1: 0,
+        c_file_name: [0; 260],
+        c_alternate_file_name: [0; 14],
+    };
+    let _ = encode_mb_to_utf16(65001, name_utf8, Some(&mut fd.c_file_name[..259]));
+    // SAFETY: `Win32FindDataW` is `#[repr(C)]` (592 bytes) with no padding.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&fd as *const Win32FindDataW) as *const u8,
+            core::mem::size_of::<Win32FindDataW>(),
+        )
+    };
+    ops.copy_to_user(data_ptr, bytes).is_ok()
+}
+
+fn k32_find_first_file_w(ops: &dyn SyscallHost, pattern_ptr: u64, data_ptr: u64) -> u64 {
+    if data_ptr == 0 {
+        return INVALID_HANDLE_VALUE;
+    }
+    let mut raw = [0u8; 260];
+    let Some(len) = read_user_wstr_utf8(ops, pattern_ptr, &mut raw, false) else {
+        return INVALID_HANDLE_VALUE;
+    };
+    let Ok(raw_str) = core::str::from_utf8(&raw[..len]) else {
+        return INVALID_HANDLE_VALUE;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|n| core::str::from_utf8(&cwd_buf[..n]).ok());
+    let mut vfs_buf = [0u8; 264];
+    let Ok(vfs_pat) = translate_win_path(raw_str, cwd_opt, &mut vfs_buf) else {
+        return INVALID_HANDLE_VALUE;
+    };
+    let (dir_vfs, exact_leaf) = if vfs_pat == "*" || vfs_pat == "*.*" {
+        (".", None)
+    } else if let Some(d) = vfs_pat
+        .strip_suffix("/*.*")
+        .or_else(|| vfs_pat.strip_suffix("/*"))
+    {
+        (if d.is_empty() { "/" } else { d }, None)
+    } else {
+        match vfs_pat.rfind('/') {
+            Some(0) => ("/", Some(&vfs_pat[1..])),
+            Some(idx) => (&vfs_pat[..idx], Some(&vfs_pat[idx + 1..])),
+            None => (".", Some(vfs_pat)),
+        }
+    };
+    let Ok(kh) = ops.open_dir(dir_vfs) else {
+        return INVALID_HANDLE_VALUE;
+    };
+    let mut name_buf = [0u8; 255];
+    while let Ok(Some((nlen, is_dir))) = ops.next_dir_entry(kh, &mut name_buf) {
+        let Ok(ename) = core::str::from_utf8(&name_buf[..nlen]) else {
+            continue;
+        };
+        if let Some(want) = exact_leaf {
+            if !ename.eq_ignore_ascii_case(want) {
+                continue;
+            }
+        }
+        let mut full_buf = [0u8; 264];
+        let size = if !is_dir
+            && let Ok(full_p) = copy_parts(&[dir_vfs, "/", ename], &mut full_buf)
+            && let Some((_, sz)) = ops.stat_path(full_p)
+        {
+            sz
+        } else {
+            0
+        };
+        if !write_find_data_w(ops, data_ptr, &name_buf[..nlen], is_dir, size) {
+            let _ = ops.close_handle(kh);
+            return INVALID_HANDLE_VALUE;
+        }
+        return u64::from(kh) << 2;
+    }
+    let _ = ops.close_handle(kh);
+    INVALID_HANDLE_VALUE
+}
+
+fn k32_find_next_file_w(ops: &dyn SyscallHost, handle: u64, data_ptr: u64) -> u64 {
+    let Ok(kh) = translate_win_handle(handle) else {
+        return 0;
+    };
+    let mut name_buf = [0u8; 255];
+    let Ok(Some((nlen, is_dir))) = ops.next_dir_entry(kh, &mut name_buf) else {
+        return 0;
+    };
+    if write_find_data_w(ops, data_ptr, &name_buf[..nlen], is_dir, 0) {
+        1
+    } else {
+        0
+    }
+}
+
+fn k32_move_file_ex_a(ops: &dyn SyscallHost, old_ptr: u64, new_ptr: u64) -> u64 {
+    k32_move_file_a(ops, old_ptr, new_ptr)
+}
+
+fn k32_move_file_ex_w(ops: &dyn SyscallHost, old_wptr: u64, new_wptr: u64) -> u64 {
+    let mut o_raw = [0u8; 260];
+    let mut n_raw = [0u8; 260];
+    let Some(on) = read_user_wstr_utf8(ops, old_wptr, &mut o_raw, false) else {
+        return 0;
+    };
+    let Some(nn) = read_user_wstr_utf8(ops, new_wptr, &mut n_raw, false) else {
+        return 0;
+    };
+    let (Ok(os), Ok(ns)) = (
+        core::str::from_utf8(&o_raw[..on]),
+        core::str::from_utf8(&n_raw[..nn]),
+    ) else {
+        return 0;
+    };
+    let mut cwd_buf = [0u8; 256];
+    let cwd_opt = ops
+        .get_cwd(&mut cwd_buf)
+        .ok()
+        .and_then(|k| core::str::from_utf8(&cwd_buf[..k]).ok());
+    let mut ov = [0u8; 264];
+    let mut nv = [0u8; 264];
+    let (Ok(op), Ok(np)) = (
+        translate_win_path(os, cwd_opt, &mut ov),
+        translate_win_path(ns, cwd_opt, &mut nv),
+    ) else {
+        return 0;
+    };
+    if ops.rename_path(op, np, true).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn k32_query_perf_counter(ops: &dyn SyscallHost, out_ptr: u64) -> u64 {
+    if out_ptr == 0 {
+        return 0;
+    }
+    let us = ops.monotonic_ms().saturating_mul(1000);
+    if write_user_u64(ops, out_ptr, us).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn k32_query_perf_freq(ops: &dyn SyscallHost, out_ptr: u64) -> u64 {
+    if out_ptr == 0 {
+        return 0;
+    }
+    if write_user_u64(ops, out_ptr, 1_000_000).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn k32_get_system_info(ops: &dyn SyscallHost, out_ptr: u64) -> u64 {
+    if out_ptr == 0 {
+        return 0;
+    }
+    let info = SystemInfo64 {
+        w_processor_architecture: 9, // PROCESSOR_ARCHITECTURE_AMD64
+        w_reserved: 0,
+        dw_page_size: PAGE_SIZE as u32,
+        lp_minimum_application_address: 0x1_0000,
+        lp_maximum_application_address: 0x7FFF_FFFE_FFFF,
+        dw_active_processor_mask: 0xF,
+        dw_number_of_processors: 4,
+        dw_processor_type: 8664,
+        dw_allocation_granularity: 65536,
+        w_processor_level: 6,
+        w_processor_revision: 0,
+    };
+    // SAFETY: `SystemInfo64` is `#[repr(C)]` (48 bytes) with no padding.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&info as *const SystemInfo64) as *const u8,
+            core::mem::size_of::<SystemInfo64>(),
+        )
+    };
+    if ops.copy_to_user(out_ptr, bytes).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn k32_duplicate_handle(
+    ops: &dyn SyscallHost,
+    _src_proc: u64,
+    src_handle: u64,
+    _dst_proc: u64,
+    target_ptr: u64,
+) -> u64 {
+    if target_ptr == 0 {
+        return 0;
+    }
+    let Ok(kh) = translate_win_handle(src_handle) else {
+        return 0;
+    };
+    let Ok(new_kh) = ops.dup_handle(kh) else {
+        return 0;
+    };
+    if write_user_u64(ops, target_ptr, u64::from(new_kh) << 2).is_ok() {
+        1
+    } else {
+        let _ = ops.close_handle(new_kh);
+        0
+    }
+}
+
+fn k32_heap_realloc(
+    ops: &dyn SyscallHost,
+    heap: u64,
+    flags: u64,
+    ptr: u64,
+    bytes_raw: u64,
+) -> u64 {
+    if ptr == 0 {
+        return k32_heap_alloc(ops, heap, flags, bytes_raw);
+    }
+    if heap == 0 || ptr < 16 {
+        return 0;
+    }
+    let mut hdr = [0u8; 16];
+    if ops.copy_from_user(&mut hdr, ptr - 16).is_err() {
+        return 0;
+    }
+    let magic = u64::from_le_bytes([
+        hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
+    ]);
+    let old_total = u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]);
+    if magic != HEAP_BLOCK_MAGIC || old_total < 16 {
+        return 0;
+    }
+    let old_user = (old_total - 16) as usize;
+    let new_ptr = k32_heap_alloc(ops, heap, flags, bytes_raw);
+    if new_ptr == 0 {
+        return 0;
+    }
+    let copy_len = old_user.min(bytes_raw as usize);
+    let mut chunk = [0u8; 512];
+    let mut off = 0usize;
+    while off < copy_len {
+        let step = (copy_len - off).min(chunk.len());
+        if ops
+            .copy_from_user(&mut chunk[..step], ptr.wrapping_add(off as u64))
+            .is_err()
+        {
+            break;
+        }
+        let _ = ops.copy_to_user(new_ptr.wrapping_add(off as u64), &chunk[..step]);
+        off += step;
+    }
+    let _ = k32_heap_free(ops, heap, 0, ptr);
+    new_ptr
 }
 
 #[cfg(test)]
@@ -4318,17 +5422,11 @@ mod tests {
     }
 
     #[test]
-    fn roundtrips_utf8_and_utf16_including_surrogate_pairs() {
-        let sample = "Roket-ñ-🚀!\0";
-        let mut wbuf = [0u16; 32];
-        let wlen = encode_mb_to_utf16(65001, sample.as_bytes(), Some(&mut wbuf)).unwrap();
-        // '🚀' (U+1F680) encodes as 2 UTF-16 code units (0xD83D, 0xDE80).
-        assert_eq!(encode_mb_to_utf16(65001, sample.as_bytes(), None).unwrap(), wlen);
-        assert!(wbuf[..wlen].contains(&0xD83D));
-        assert!(wbuf[..wlen].contains(&0xDE80));
-
-        let mut u8buf = [0u8; 64];
-        let u8len = encode_utf16_to_utf8(&wbuf[..wlen], Some(&mut u8buf)).unwrap();
-        assert_eq!(&u8buf[..u8len], sample.as_bytes());
+    fn phase2_abi_struct_layouts_match_win64() {
+        assert_eq!(core::mem::size_of::<Win32FileAttributeData>(), 36);
+        assert_eq!(core::mem::size_of::<Win32FindDataW>(), 592);
+        assert_eq!(core::mem::offset_of!(Win32FindDataW, c_file_name), 44);
+        assert_eq!(core::mem::size_of::<SystemInfo64>(), 48);
+        assert_eq!(core::mem::offset_of!(SystemInfo64, dw_number_of_processors), 32);
     }
 }

@@ -218,7 +218,78 @@ static int cmdline_has_crash_av(LPCWSTR w) {
     return 0;
 }
 
-__attribute__((used)) static void win32_main(void) {
+typedef struct { uint64_t ptr; } SRWLOCK;
+typedef struct { uint64_t ptr; } CONDITION_VARIABLE;
+typedef struct {
+    DWORD dwFileAttributes;
+    uint32_t ftCreationTime[2];
+    uint32_t ftLastAccessTime[2];
+    uint32_t ftLastWriteTime[2];
+    DWORD nFileSizeHigh;
+    DWORD nFileSizeLow;
+} WIN32_FILE_ATTRIBUTE_DATA;
+typedef struct {
+    DWORD dwFileAttributes;
+    uint32_t ftCreationTime[2];
+    uint32_t ftLastAccessTime[2];
+    uint32_t ftLastWriteTime[2];
+    DWORD nFileSizeHigh;
+    DWORD nFileSizeLow;
+    DWORD dwReserved0;
+    DWORD dwReserved1;
+    uint16_t cFileName[260];
+    uint16_t cAlternateFileName[14];
+} WIN32_FIND_DATAW;
+typedef struct {
+    uint16_t wProcessorArchitecture;
+    uint16_t wReserved;
+    DWORD dwPageSize;
+    void *lpMinimumApplicationAddress;
+    void *lpMaximumApplicationAddress;
+    uint64_t dwActiveProcessorMask;
+    DWORD dwNumberOfProcessors;
+    DWORD dwProcessorType;
+    DWORD dwAllocationGranularity;
+    uint16_t wProcessorLevel;
+    uint16_t wProcessorRevision;
+} SYSTEM_INFO;
+
+__declspec(dllimport) void InitializeSRWLock(SRWLOCK *lock);
+__declspec(dllimport) void AcquireSRWLockExclusive(SRWLOCK *lock);
+__declspec(dllimport) void ReleaseSRWLockExclusive(SRWLOCK *lock);
+__declspec(dllimport) int TryAcquireSRWLockExclusive(SRWLOCK *lock);
+__declspec(dllimport) void InitializeConditionVariable(CONDITION_VARIABLE *cv);
+__declspec(dllimport) int SleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *lock, DWORD ms, DWORD flags);
+__declspec(dllimport) void WakeConditionVariable(CONDITION_VARIABLE *cv);
+__declspec(dllimport) DWORD WaitForMultipleObjects(DWORD count, const HANDLE *handles, int waitAll, DWORD ms);
+__declspec(dllimport) int QueryPerformanceCounter(int64_t *count);
+__declspec(dllimport) int QueryPerformanceFrequency(int64_t *freq);
+__declspec(dllimport) void GetSystemInfo(SYSTEM_INFO *info);
+__declspec(dllimport) void *HeapReAlloc(HANDLE hHeap, DWORD flags, void *mem, size_t bytes);
+__declspec(dllimport) char *GetCommandLineA(void);
+__declspec(dllimport) int GetFileAttributesExA(const char *path, int level, void *data);
+__declspec(dllimport) DWORD GetFullPathNameA(const char *name, DWORD cap, char *buf, char **filePart);
+__declspec(dllimport) HANDLE FindFirstFileW(const uint16_t *pat, WIN32_FIND_DATAW *data);
+__declspec(dllimport) int FindNextFileW(HANDLE h, WIN32_FIND_DATAW *data);
+__declspec(dllimport) int DuplicateHandle(HANDLE srcProc, HANDLE src, HANDLE dstProc, HANDLE *dst, DWORD access, int inherit, DWORD opts);
+__declspec(dllimport) int SetFilePointerEx(HANDLE h, int64_t dist, int64_t *newPos, DWORD method);
+__declspec(dllimport) int GetFileSizeEx(HANDLE h, int64_t *size);
+
+static SRWLOCK g_srw;
+static CONDITION_VARIABLE g_cv;
+static volatile int g_cv_ready = 0;
+
+static DWORD cv_worker_thread(void *param) {
+    (void)param;
+    Sleep(5);
+    AcquireSRWLockExclusive(&g_srw);
+    g_cv_ready = 1;
+    WakeConditionVariable(&g_cv);
+    ReleaseSRWLockExclusive(&g_srw);
+    return 0;
+}
+
+void win32_main(void) {
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     if (hOut == NULL || hOut == INVALID_HANDLE_VALUE) ExitProcess(1);
 
@@ -538,7 +609,71 @@ __attribute__((used)) static void win32_main(void) {
     CloseHandle(av_pi.hProcess);
     CloseHandle(av_pi.hThread);
 
-    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+roket_ext.dll FaultIsolation+PF-Stack+CreateThread+FileMapping+Pipe+Event)\n";
+    /* Phase 2: SRWLOCK + CONDITION_VARIABLE + WaitForMultipleObjects + QPC + GetSystemInfo + HeapReAlloc + File/Path APIs */
+    InitializeSRWLock(&g_srw);
+    InitializeConditionVariable(&g_cv);
+    g_cv_ready = 0;
+    if (!TryAcquireSRWLockExclusive(&g_srw)) ExitProcess(101);
+    ReleaseSRWLockExclusive(&g_srw);
+
+    DWORD cv_tid = 0;
+    HANDLE hCvThr = CreateThread(NULL, 0, cv_worker_thread, NULL, 0, &cv_tid);
+    if (!hCvThr) ExitProcess(102);
+    AcquireSRWLockExclusive(&g_srw);
+    while (!g_cv_ready) {
+        if (!SleepConditionVariableSRW(&g_cv, &g_srw, 3000, 0)) ExitProcess(103);
+    }
+    ReleaseSRWLockExclusive(&g_srw);
+    WaitForSingleObject(hCvThr, 3000);
+    CloseHandle(hCvThr);
+
+    HANDLE he1 = CreateEventA(NULL, 1, 0, NULL);
+    HANDLE he2 = CreateEventA(NULL, 1, 1, NULL);
+    HANDLE hpair[2] = { he1, he2 };
+    if (WaitForMultipleObjects(2, hpair, 0, 1000) != 1) ExitProcess(104);
+    CloseHandle(he1);
+    CloseHandle(he2);
+
+    int64_t qpc = 0, qpf = 0;
+    if (!QueryPerformanceFrequency(&qpf) || qpf <= 0) ExitProcess(105);
+    if (!QueryPerformanceCounter(&qpc) || qpc < 0) ExitProcess(106);
+
+    SYSTEM_INFO si = {0};
+    GetSystemInfo(&si);
+    if (si.dwPageSize != 4096 || si.dwNumberOfProcessors != 4) ExitProcess(107);
+
+    HANDLE hh = GetProcessHeap();
+    uint8_t *hm = (uint8_t *)HeapAlloc(hh, 0, 32);
+    if (!hm) ExitProcess(108);
+    hm[0] = 0x5Au;
+    hm[31] = 0xA5u;
+    uint8_t *hm2 = (uint8_t *)HeapReAlloc(hh, 0, hm, 128);
+    if (!hm2 || hm2[0] != 0x5Au || hm2[31] != 0xA5u) ExitProcess(109);
+    HeapFree(hh, 0, hm2);
+
+    char *cmd_a = GetCommandLineA();
+    if (!cmd_a || cmd_a[0] == 0) ExitProcess(110);
+
+    WIN32_FILE_ATTRIBUTE_DATA fad = {0};
+    if (!GetFileAttributesExA("C:\\Windows\\System32\\win32_app.exe", 0, &fad) || fad.nFileSizeLow == 0) ExitProcess(111);
+    char full_p[260];
+    for (int zi = 0; zi < (int)sizeof(full_p); zi++) ((volatile uint8_t *)full_p)[zi] = 0;
+    char *leaf_p = NULL;
+    if (GetFullPathNameA("C:\\Windows\\System32\\win32_app.exe", sizeof(full_p), full_p, &leaf_p) == 0 || !leaf_p) ExitProcess(112);
+
+    static const uint16_t wpat[] = { 'C',':','\\','W','i','n','d','o','w','s','\\','S','y','s','t','e','m','3','2','\\','*',0 };
+    WIN32_FIND_DATAW fdw;
+    for (int zi = 0; zi < (int)sizeof(fdw); zi++) ((volatile uint8_t *)&fdw)[zi] = 0;
+    HANDLE hfw = FindFirstFileW(wpat, &fdw);
+    if (hfw == INVALID_HANDLE_VALUE || fdw.cFileName[0] == 0) ExitProcess(113);
+    (void)FindNextFileW(hfw, &fdw);
+    FindClose(hfw);
+
+    HANDLE hDupOut = NULL;
+    if (!DuplicateHandle((HANDLE)(intptr_t)-1, hOut, (HANDLE)(intptr_t)-1, &hDupOut, 0, 0, 2) || !hDupOut) ExitProcess(114);
+    CloseHandle(hDupOut);
+
+    const char *msg = "[TEST:win32-k32] PASS (kernel32.dll+roket_ext.dll+SRWLOCK+CV+WFMO+QPC+SysInfo+HeapReAlloc+FindW+DupHandle)\n";
     DWORD len = c_strlen(msg);
     DWORD written = 0;
     if (!WriteFile(hOut, msg, len, &written, NULL) || written != len) {

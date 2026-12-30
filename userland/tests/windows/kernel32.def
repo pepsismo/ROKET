@@ -77,4 +77,33 @@ EXPORTS
     ReadConsoleA
     ReadConsoleW
     GetConsoleScreenBufferInfo
+    InitializeSRWLock
+    AcquireSRWLockExclusive
+    ReleaseSRWLockExclusive
+    AcquireSRWLockShared
+    ReleaseSRWLockShared
+    TryAcquireSRWLockExclusive
+    InitializeConditionVariable
+    SleepConditionVariableSRW
+    WakeConditionVariable
+    WakeAllConditionVariable
+    WaitForMultipleObjects
+    TerminateProcess
+    CreateProcessW
+    GetCommandLineA
+    SetFilePointerEx
+    GetFileSizeEx
+    GetFullPathNameA
+    GetFullPathNameW
+    GetFileAttributesExA
+    GetFileAttributesExW
+    FindFirstFileW
+    FindNextFileW
+    MoveFileExA
+    MoveFileExW
+    QueryPerformanceCounter
+    QueryPerformanceFrequency
+    GetSystemInfo
+    DuplicateHandle
+    HeapReAlloc
     ExitProcess
