@@ -14,12 +14,17 @@ version = "0.1.0"
 dependencies = [
  "limine",
  "roket-linux",
+ "roket-linuxkpi",
  "roket-macos",
  "roket-windows",
 ]
 
 [[package]]
 name = "roket-linux"
+version = "0.1.0"
+
+[[package]]
+name = "roket-linuxkpi"
 version = "0.1.0"
 
 [[package]]
