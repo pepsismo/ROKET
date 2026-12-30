@@ -115,7 +115,7 @@ GPU_ARGS=()
 NET_ARGS=()
 DEVICE_HELP="$(qemu-system-x86_64 -device help 2>/dev/null || true)"
 if grep -Fq '"virtio-gpu-pci"' <<<"$DEVICE_HELP" && grep -Fq '"virtio-gpu-device"' <<<"$DEVICE_HELP"; then
-    GPU_ARGS=(-vga none -device virtio-gpu-pci)
+    GPU_ARGS=(-vga none -device virtio-gpu-pci,xres=640,yres=360)
 fi
 if grep -Fq '"virtio-net-pci"' <<<"$DEVICE_HELP"; then
     GUEST_HTTP_CMD="sh -c 'head -n 1 >/dev/null; printf \"HTTP/1.0 200 OK\\r\\nContent-Length: 18\\r\\n\\r\\nroket-tcp-http-ok\\n\"'"
@@ -126,7 +126,9 @@ INPUT_ARGS=()
 if grep -Fq '"virtio-keyboard-pci"' <<<"$DEVICE_HELP"; then
     INPUT_ARGS+=(-device virtio-keyboard-pci)
 fi
-if grep -Fq '"virtio-mouse-pci"' <<<"$DEVICE_HELP"; then
+if grep -Fq '"virtio-tablet-pci"' <<<"$DEVICE_HELP"; then
+    INPUT_ARGS+=(-device virtio-tablet-pci)
+elif grep -Fq '"virtio-mouse-pci"' <<<"$DEVICE_HELP"; then
     INPUT_ARGS+=(-device virtio-mouse-pci)
 fi
 
