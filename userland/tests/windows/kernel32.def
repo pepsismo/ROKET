@@ -106,4 +106,22 @@ EXPORTS
     GetSystemInfo
     DuplicateHandle
     HeapReAlloc
+    SetConsoleCursorPosition
+    SetConsoleTextAttribute
+    ReadConsoleInputA
+    ReadConsoleInputW
+    PeekConsoleInputA
+    PeekConsoleInputW
+    GetNumberOfConsoleInputEvents
+    WriteConsoleOutputCharacterA
+    FillConsoleOutputCharacterA
+    FillConsoleOutputAttribute
+    SetConsoleTitleA
+    SetConsoleTitleW
+    GetConsoleCP
+    GetConsoleOutputCP
+    SetConsoleCtrlHandler
+    FlushConsoleInputBuffer
+    GetConsoleCursorInfo
+    SetConsoleCursorInfo
     ExitProcess

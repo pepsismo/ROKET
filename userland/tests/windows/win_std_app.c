@@ -263,7 +263,35 @@ int main(int argc, char **argv) {
     HMODULE hApiCrt = LoadLibraryA("api-ms-win-crt-string-l1-1-0.dll");
     if (!hApiCrt || GetProcAddress(hApiCrt, "qsort") == NULL) return 65;
 
-    const WCHAR *pass_w = L"[TEST:win32-std-crt] PASS (mingw-crt+ucrt+apisets+qsort+bsearch+unicode-W+LoadLibraryW+advapi32-reg)\n";
+    /* 9. Phase 4: Full Win32 Console APIs */
+    if (GetConsoleCP() != 65001 || GetConsoleOutputCP() != 65001) return 66;
+    if (!SetConsoleTitleA("roket-win32-con") || !SetConsoleTitleW(L"roket-win32-conW")) return 67;
+    if (!SetConsoleCtrlHandler(NULL, 1)) return 68;
+
+    CONSOLE_CURSOR_INFO cci = { 0, 0 };
+    if (!GetConsoleCursorInfo(hConOut, &cci) || cci.dwSize == 0) return 69;
+    cci.dwSize = 50;
+    if (!SetConsoleCursorInfo(hConOut, &cci)) return 70;
+
+    COORD pos = { 4, 2 };
+    if (!SetConsoleCursorPosition(hConOut, pos)) return 71;
+    if (!GetConsoleScreenBufferInfo(hConOut, &csbi)
+        || csbi.dwCursorPosition.X != 4 || csbi.dwCursorPosition.Y != 2) {
+        return 72;
+    }
+    if (!SetConsoleTextAttribute(hConOut, 0x000A)) return 73;
+    if (!GetConsoleScreenBufferInfo(hConOut, &csbi) || csbi.wAttributes != 0x000A) return 74;
+    if (!SetConsoleTextAttribute(hConOut, 0x0007)) return 75;
+
+    HANDLE hConIn = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD nev = 99;
+    if (!GetNumberOfConsoleInputEvents(hConIn, &nev)) return 76;
+    INPUT_RECORD irec;
+    DWORD nread = 99;
+    if (!PeekConsoleInputW(hConIn, &irec, 1, &nread)) return 77;
+    if (!FlushConsoleInputBuffer(hConIn)) return 78;
+
+    const WCHAR *pass_w = L"\x1b[0m\r\n[TEST:win32-std-crt] PASS (mingw-crt+ucrt+apisets+qsort+console-phase4+LoadLibraryW+advapi32-reg)\n";
     DWORD wc_written = 0;
     if (!WriteConsoleW(hConOut, pass_w, (DWORD)wcslen(pass_w), &wc_written, NULL)
         || wc_written != (DWORD)wcslen(pass_w)) {

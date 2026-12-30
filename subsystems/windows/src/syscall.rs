@@ -166,6 +166,24 @@ const SSN_K32_QUERY_PERF_FREQ: u64 = 0x10B7;
 const SSN_K32_GET_SYSTEM_INFO: u64 = 0x10B8;
 const SSN_K32_DUPLICATE_HANDLE: u64 = 0x10B9;
 const SSN_K32_HEAP_REALLOC: u64 = 0x10BA;
+const SSN_K32_SET_CONSOLE_CURSOR_POS: u64 = 0x10BB;
+const SSN_K32_SET_CONSOLE_TEXT_ATTR: u64 = 0x10BC;
+const SSN_K32_READ_CONSOLE_INPUT_A: u64 = 0x10BD;
+const SSN_K32_READ_CONSOLE_INPUT_W: u64 = 0x10BE;
+const SSN_K32_PEEK_CONSOLE_INPUT_A: u64 = 0x10BF;
+const SSN_K32_PEEK_CONSOLE_INPUT_W: u64 = 0x10C0;
+const SSN_K32_GET_NUM_CONSOLE_INPUT_EVENTS: u64 = 0x10C1;
+const SSN_K32_WRITE_CONSOLE_OUTPUT_CHAR_A: u64 = 0x10C2;
+const SSN_K32_FILL_CONSOLE_OUTPUT_CHAR_A: u64 = 0x10C3;
+const SSN_K32_FILL_CONSOLE_OUTPUT_ATTR: u64 = 0x10C4;
+const SSN_K32_SET_CONSOLE_TITLE_A: u64 = 0x10C5;
+const SSN_K32_SET_CONSOLE_TITLE_W: u64 = 0x10C6;
+const SSN_K32_GET_CONSOLE_CP: u64 = 0x10C7;
+const SSN_K32_GET_CONSOLE_OUTPUT_CP: u64 = 0x10C8;
+const SSN_K32_SET_CONSOLE_CTRL_HANDLER: u64 = 0x10C9;
+const SSN_K32_FLUSH_CONSOLE_INPUT_BUF: u64 = 0x10CA;
+const SSN_K32_GET_CONSOLE_CURSOR_INFO: u64 = 0x10CB;
+const SSN_K32_SET_CONSOLE_CURSOR_INFO: u64 = 0x10CC;
 
 const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
 const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
@@ -3543,10 +3561,11 @@ fn k32_get_console_screen_buffer_info(ops: &dyn SyscallHost, handle_raw: u64, in
     };
     let cols = (cols_u16 as i16).max(80);
     let rows = (rows_u16 as i16).max(25);
+    let (cx, cy, attrs) = with_console_st(|st| (st.cursor_x, st.cursor_y, st.attributes));
     let csbi = ConsoleScreenBufferInfo {
         dw_size: WinCoord { x: cols, y: rows },
-        dw_cursor_position: WinCoord { x: 0, y: 0 },
-        w_attributes: 0x0007,
+        dw_cursor_position: WinCoord { x: cx, y: cy },
+        w_attributes: attrs,
         sr_window: WinSmallRect {
             left: 0,
             top: 0,
@@ -4281,6 +4300,22 @@ pub fn dispatch64(
         SSN_K32_GET_SYSTEM_INFO => k32_get_system_info(ops, r10),
         SSN_K32_DUPLICATE_HANDLE => k32_duplicate_handle(ops, r10, rdx, r8, r9),
         SSN_K32_HEAP_REALLOC => k32_heap_realloc(ops, r10, rdx, r8, r9),
+        SSN_K32_SET_CONSOLE_CURSOR_POS => k32_set_console_cursor_position(ops, r10, rdx),
+        SSN_K32_SET_CONSOLE_TEXT_ATTR => k32_set_console_text_attribute(ops, r10, rdx),
+        SSN_K32_READ_CONSOLE_INPUT_A => k32_read_or_peek_console_input(ops, r10, rdx, r8, r9, false),
+        SSN_K32_READ_CONSOLE_INPUT_W => k32_read_or_peek_console_input(ops, r10, rdx, r8, r9, false),
+        SSN_K32_PEEK_CONSOLE_INPUT_A => k32_read_or_peek_console_input(ops, r10, rdx, r8, r9, true),
+        SSN_K32_PEEK_CONSOLE_INPUT_W => k32_read_or_peek_console_input(ops, r10, rdx, r8, r9, true),
+        SSN_K32_GET_NUM_CONSOLE_INPUT_EVENTS => k32_get_num_console_input_events(ops, r10, rdx),
+        SSN_K32_WRITE_CONSOLE_OUTPUT_CHAR_A => k32_write_console_output_char_a(ops, r10, rdx, r8, r9, user_rsp),
+        SSN_K32_FILL_CONSOLE_OUTPUT_CHAR_A => k32_fill_console_output_char_a(ops, r10, rdx, r8, r9, user_rsp),
+        SSN_K32_FILL_CONSOLE_OUTPUT_ATTR => k32_fill_console_output_attr(ops, r10, rdx, r8, r9, user_rsp),
+        SSN_K32_SET_CONSOLE_TITLE_A => k32_set_console_title_a(ops, r10),
+        SSN_K32_SET_CONSOLE_TITLE_W => k32_set_console_title_w(ops, r10),
+        SSN_K32_GET_CONSOLE_CP | SSN_K32_GET_CONSOLE_OUTPUT_CP => 65001,
+        SSN_K32_SET_CONSOLE_CTRL_HANDLER | SSN_K32_FLUSH_CONSOLE_INPUT_BUF => 1,
+        SSN_K32_GET_CONSOLE_CURSOR_INFO => k32_get_console_cursor_info(ops, r10, rdx),
+        SSN_K32_SET_CONSOLE_CURSOR_INFO => k32_set_console_cursor_info(ops, r10, rdx),
         _ => u64::from(dispatch(ops, ssn, r10, rdx, r8, r9, user_rsp)),
     }
 }
@@ -5362,6 +5397,379 @@ fn k32_heap_realloc(
     new_ptr
 }
 
+// ---------------------------------------------------------------------------
+// Phase 4 Win32 Console APIs (docs/specs/windows-console-phase4.md)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinInputRecord {
+    event_type: u16,
+    _pad: u16,
+    b_key_down: i32,
+    w_repeat_count: u16,
+    w_virtual_key_code: u16,
+    w_virtual_scan_code: u16,
+    u_char: u16,
+    dw_control_key_state: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinConsoleCursorInfo {
+    dw_size: u32,
+    b_visible: i32,
+}
+
+const _: () = assert!(core::mem::size_of::<WinInputRecord>() == 20);
+const _: () = assert!(core::mem::offset_of!(WinInputRecord, b_key_down) == 4);
+const _: () = assert!(core::mem::offset_of!(WinInputRecord, u_char) == 14);
+const _: () = assert!(core::mem::size_of::<WinConsoleCursorInfo>() == 8);
+
+struct ConsoleState {
+    cursor_x: i16,
+    cursor_y: i16,
+    attributes: u16,
+    cursor_size: u32,
+    cursor_visible: bool,
+    title: [u8; 128],
+    title_len: usize,
+}
+
+impl ConsoleState {
+    const fn new() -> Self {
+        Self {
+            cursor_x: 0,
+            cursor_y: 0,
+            attributes: 0x0007,
+            cursor_size: 25,
+            cursor_visible: true,
+            title: [0; 128],
+            title_len: 0,
+        }
+    }
+}
+
+static CON_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static mut CON_ST: ConsoleState = ConsoleState::new();
+
+fn with_console_st<R>(f: impl FnOnce(&mut ConsoleState) -> R) -> R {
+    while CON_LOCK
+        .compare_exchange_weak(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    // SAFETY: Guarded by `CON_LOCK` spinlock.
+    let res = unsafe { f(&mut *core::ptr::addr_of_mut!(CON_ST)) };
+    CON_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    res
+}
+
+fn push_u32_dec(mut v: u32, out: &mut [u8], pos: &mut usize) {
+    let mut tmp = [0u8; 10];
+    let mut len = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        len = 1;
+    } else {
+        while v > 0 && len < tmp.len() {
+            tmp[len] = b'0' + (v % 10) as u8;
+            v /= 10;
+            len += 1;
+        }
+    }
+    while len > 0 && *pos < out.len() {
+        len -= 1;
+        out[*pos] = tmp[len];
+        *pos += 1;
+    }
+}
+
+fn k32_set_console_cursor_position(ops: &dyn SyscallHost, handle_raw: u64, coord_raw: u64) -> u64 {
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        return 0;
+    };
+    let x = (coord_raw & 0xFFFF) as i16;
+    let y = ((coord_raw >> 16) & 0xFFFF) as i16;
+    if x < 0 || y < 0 {
+        return 0;
+    }
+    with_console_st(|st| {
+        st.cursor_x = x;
+        st.cursor_y = y;
+    });
+    let mut esc = [0u8; 24];
+    esc[0] = 0x1B;
+    esc[1] = b'[';
+    let mut pos = 2usize;
+    push_u32_dec((y as u32) + 1, &mut esc, &mut pos);
+    if pos < esc.len() {
+        esc[pos] = b';';
+        pos += 1;
+    }
+    push_u32_dec((x as u32) + 1, &mut esc, &mut pos);
+    if pos < esc.len() {
+        esc[pos] = b'H';
+        pos += 1;
+    }
+    let _ = ops.write_handle(kh, &esc[..pos]);
+    1
+}
+
+fn k32_set_console_text_attribute(ops: &dyn SyscallHost, handle_raw: u64, attr_raw: u64) -> u64 {
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        return 0;
+    };
+    let attr = attr_raw as u16;
+    with_console_st(|st| {
+        st.attributes = attr;
+    });
+    // Map Win32 4-bit fg/bg to ANSI SGR codes.
+    const FG_MAP: [u32; 8] = [30, 34, 32, 36, 31, 35, 33, 37];
+    const BG_MAP: [u32; 8] = [40, 44, 42, 46, 41, 45, 43, 47];
+    let fg = FG_MAP[(attr & 0x7) as usize] + if (attr & 0x8) != 0 { 60 } else { 0 };
+    let bg = BG_MAP[((attr >> 4) & 0x7) as usize] + if (attr & 0x80) != 0 { 60 } else { 0 };
+    let mut esc = [0u8; 24];
+    esc[0] = 0x1B;
+    esc[1] = b'[';
+    esc[2] = b'0';
+    esc[3] = b';';
+    let mut pos = 4usize;
+    push_u32_dec(fg, &mut esc, &mut pos);
+    if pos < esc.len() {
+        esc[pos] = b';';
+        pos += 1;
+    }
+    push_u32_dec(bg, &mut esc, &mut pos);
+    if pos < esc.len() {
+        esc[pos] = b'm';
+        pos += 1;
+    }
+    let _ = ops.write_handle(kh, &esc[..pos]);
+    1
+}
+
+fn byte_to_vk(b: u8) -> u16 {
+    match b {
+        b'\r' | b'\n' => 0x0D, // VK_RETURN
+        0x08 | 0x7F => 0x08,   // VK_BACK
+        b'\t' => 0x09,         // VK_TAB
+        0x1B => 0x1B,          // VK_ESCAPE
+        b' ' => 0x20,          // VK_SPACE
+        b'a'..=b'z' => u16::from(b - 32),
+        b'A'..=b'Z' | b'0'..=b'9' => u16::from(b),
+        _ => 0,
+    }
+}
+
+fn k32_read_or_peek_console_input(
+    ops: &dyn SyscallHost,
+    handle_raw: u64,
+    buf_ptr: u64,
+    max_events_raw: u64,
+    read_ptr: u64,
+    peek: bool,
+) -> u64 {
+    if buf_ptr == 0 || read_ptr == 0 {
+        return 0;
+    }
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        return 0;
+    };
+    let max_ev = (max_events_raw as u32 as usize).min(16);
+    if max_ev == 0 {
+        let _ = ops.copy_to_user(read_ptr, &0u32.to_le_bytes());
+        return 1;
+    }
+    let readable = ops.poll_handle(kh).map(|(r, _)| r).unwrap_or(false);
+    if peek && !readable {
+        let _ = ops.copy_to_user(read_ptr, &0u32.to_le_bytes());
+        return 1;
+    }
+    let mut raw = [0u8; 16];
+    let got = ops.read_handle(kh, &mut raw[..max_ev]).unwrap_or(0);
+    for i in 0..got {
+        let b = raw[i];
+        let rec = WinInputRecord {
+            event_type: 1, // KEY_EVENT
+            _pad: 0,
+            b_key_down: 1,
+            w_repeat_count: 1,
+            w_virtual_key_code: byte_to_vk(b),
+            w_virtual_scan_code: 0,
+            u_char: u16::from(b),
+            dw_control_key_state: 0,
+        };
+        // SAFETY: `WinInputRecord` is `#[repr(C)]` (20 bytes) with no padding.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&rec as *const WinInputRecord) as *const u8,
+                core::mem::size_of::<WinInputRecord>(),
+            )
+        };
+        let _ = ops.copy_to_user(buf_ptr.wrapping_add((i * 20) as u64), bytes);
+    }
+    let _ = ops.copy_to_user(read_ptr, &(got as u32).to_le_bytes());
+    1
+}
+
+fn k32_get_num_console_input_events(ops: &dyn SyscallHost, handle_raw: u64, out_ptr: u64) -> u64 {
+    if out_ptr == 0 {
+        return 0;
+    }
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        return 0;
+    };
+    let count: u32 = if ops.poll_handle(kh).map(|(r, _)| r).unwrap_or(false) {
+        1
+    } else {
+        0
+    };
+    if ops.copy_to_user(out_ptr, &count.to_le_bytes()).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn k32_write_console_output_char_a(
+    ops: &dyn SyscallHost,
+    handle_raw: u64,
+    chars_ptr: u64,
+    len_raw: u64,
+    coord_raw: u64,
+    user_rsp: u64,
+) -> u64 {
+    let written_ptr = read_user_u64(ops, user_rsp.wrapping_add(0x28)).unwrap_or(0);
+    if chars_ptr == 0 {
+        return 0;
+    }
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        return 0;
+    };
+    let _ = k32_set_console_cursor_position(ops, handle_raw, coord_raw);
+    let len = (len_raw as u32 as usize).min(256);
+    let mut buf = [0u8; 256];
+    if len > 0 && ops.copy_from_user(&mut buf[..len], chars_ptr).is_err() {
+        return 0;
+    }
+    let written = ops.write_handle(kh, &buf[..len]).unwrap_or(0);
+    if written_ptr != 0 {
+        let _ = ops.copy_to_user(written_ptr, &(written as u32).to_le_bytes());
+    }
+    1
+}
+
+fn k32_fill_console_output_char_a(
+    ops: &dyn SyscallHost,
+    handle_raw: u64,
+    ch_raw: u64,
+    len_raw: u64,
+    coord_raw: u64,
+    user_rsp: u64,
+) -> u64 {
+    let written_ptr = read_user_u64(ops, user_rsp.wrapping_add(0x28)).unwrap_or(0);
+    let Ok(kh) = translate_win_handle(handle_raw) else {
+        return 0;
+    };
+    let _ = k32_set_console_cursor_position(ops, handle_raw, coord_raw);
+    let len = (len_raw as u32 as usize).min(256);
+    let buf = [ch_raw as u8; 256];
+    let written = ops.write_handle(kh, &buf[..len]).unwrap_or(0);
+    if written_ptr != 0 {
+        let _ = ops.copy_to_user(written_ptr, &(written as u32).to_le_bytes());
+    }
+    1
+}
+
+fn k32_fill_console_output_attr(
+    ops: &dyn SyscallHost,
+    handle_raw: u64,
+    attr_raw: u64,
+    len_raw: u64,
+    _coord_raw: u64,
+    user_rsp: u64,
+) -> u64 {
+    let written_ptr = read_user_u64(ops, user_rsp.wrapping_add(0x28)).unwrap_or(0);
+    let _ = k32_set_console_text_attribute(ops, handle_raw, attr_raw);
+    if written_ptr != 0 {
+        let _ = ops.copy_to_user(written_ptr, &(len_raw as u32).to_le_bytes());
+    }
+    1
+}
+
+fn k32_set_console_title_a(ops: &dyn SyscallHost, title_ptr: u64) -> u64 {
+    let mut raw = [0u8; 256];
+    let Some(n) = read_user_cstr_256(ops, title_ptr, &mut raw) else {
+        return 0;
+    };
+    let copy_n = n.min(128);
+    with_console_st(|st| {
+        st.title[..copy_n].copy_from_slice(&raw[..copy_n]);
+        st.title_len = copy_n;
+    });
+    1
+}
+
+fn k32_set_console_title_w(ops: &dyn SyscallHost, title_ptr: u64) -> u64 {
+    let mut raw = [0u8; 128];
+    let Some(n) = read_user_wstr_utf8(ops, title_ptr, &mut raw, true) else {
+        return 0;
+    };
+    let copy_n = n.min(128);
+    with_console_st(|st| {
+        st.title[..copy_n].copy_from_slice(&raw[..copy_n]);
+        st.title_len = copy_n;
+    });
+    1
+}
+
+fn k32_get_console_cursor_info(ops: &dyn SyscallHost, _handle: u64, out_ptr: u64) -> u64 {
+    if out_ptr == 0 {
+        return 0;
+    }
+    let (sz, vis) = with_console_st(|st| (st.cursor_size, st.cursor_visible));
+    let info = WinConsoleCursorInfo {
+        dw_size: sz,
+        b_visible: if vis { 1 } else { 0 },
+    };
+    // SAFETY: `WinConsoleCursorInfo` is `#[repr(C)]` (8 bytes) with no padding.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&info as *const WinConsoleCursorInfo) as *const u8,
+            core::mem::size_of::<WinConsoleCursorInfo>(),
+        )
+    };
+    if ops.copy_to_user(out_ptr, bytes).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn k32_set_console_cursor_info(ops: &dyn SyscallHost, _handle: u64, in_ptr: u64) -> u64 {
+    if in_ptr == 0 {
+        return 0;
+    }
+    let mut raw = [0u8; 8];
+    if ops.copy_from_user(&mut raw, in_ptr).is_err() {
+        return 0;
+    }
+    let sz = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]).clamp(1, 100);
+    let vis = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) != 0;
+    with_console_st(|st| {
+        st.cursor_size = sz;
+        st.cursor_visible = vis;
+    });
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5431,5 +5839,13 @@ mod tests {
         assert_eq!(core::mem::offset_of!(Win32FindDataW, c_file_name), 44);
         assert_eq!(core::mem::size_of::<SystemInfo64>(), 48);
         assert_eq!(core::mem::offset_of!(SystemInfo64, dw_number_of_processors), 32);
+    }
+
+    #[test]
+    fn phase4_console_abi_struct_layouts() {
+        assert_eq!(core::mem::size_of::<WinInputRecord>(), 20);
+        assert_eq!(core::mem::offset_of!(WinInputRecord, b_key_down), 4);
+        assert_eq!(core::mem::offset_of!(WinInputRecord, u_char), 14);
+        assert_eq!(core::mem::size_of::<WinConsoleCursorInfo>(), 8);
     }
 }

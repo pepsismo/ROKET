@@ -396,7 +396,7 @@ const ADVAPI32_EXPORTS: [(&str, u32, u64); 11] = [
 ];
 
 /// `kernel32.dll` syscall-backed exports: `(name, SSN, stub offset)`.
-const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 87] = [
+const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 105] = [
     ("HeapAlloc", 0x1030, 0x550),
     ("HeapFree", 0x1031, 0x560),
     ("Sleep", 0x1032, 0x570),
@@ -484,9 +484,27 @@ const KERNEL32_SYSCALL_EXPORTS: [(&str, u32, u64); 87] = [
     ("GetSystemInfo", 0x10B8, 0xE60),
     ("DuplicateHandle", 0x10B9, 0xE70),
     ("HeapReAlloc", 0x10BA, 0xE80),
+    ("SetConsoleCursorPosition", 0x10BB, 0xE90),
+    ("SetConsoleTextAttribute", 0x10BC, 0xEA0),
+    ("ReadConsoleInputA", 0x10BD, 0xEB0),
+    ("ReadConsoleInputW", 0x10BE, 0xEC0),
+    ("PeekConsoleInputA", 0x10BF, 0xED0),
+    ("PeekConsoleInputW", 0x10C0, 0xEE0),
+    ("GetNumberOfConsoleInputEvents", 0x10C1, 0xEF0),
+    ("WriteConsoleOutputCharacterA", 0x10C2, 0xF00),
+    ("FillConsoleOutputCharacterA", 0x10C3, 0xF10),
+    ("FillConsoleOutputAttribute", 0x10C4, 0xF20),
+    ("SetConsoleTitleA", 0x10C5, 0xF30),
+    ("SetConsoleTitleW", 0x10C6, 0xF40),
+    ("GetConsoleCP", 0x10C7, 0xF50),
+    ("GetConsoleOutputCP", 0x10C8, 0xF60),
+    ("SetConsoleCtrlHandler", 0x10C9, 0xF70),
+    ("FlushConsoleInputBuffer", 0x10CA, 0xF80),
+    ("GetConsoleCursorInfo", 0x10CB, 0xF90),
+    ("SetConsoleCursorInfo", 0x10CC, 0xFA0),
 ];
 
-const KERNEL32_EXPORTS: [(&str, u64); 107] = [
+const KERNEL32_EXPORTS: [(&str, u64); 125] = [
     ("GetStdHandle", 0x100),
     ("GetCommandLineW", 0x140),
     ("ExitProcess", 0x180),
@@ -594,6 +612,24 @@ const KERNEL32_EXPORTS: [(&str, u64); 107] = [
     ("GetSystemInfo", 0xE60),
     ("DuplicateHandle", 0xE70),
     ("HeapReAlloc", 0xE80),
+    ("SetConsoleCursorPosition", 0xE90),
+    ("SetConsoleTextAttribute", 0xEA0),
+    ("ReadConsoleInputA", 0xEB0),
+    ("ReadConsoleInputW", 0xEC0),
+    ("PeekConsoleInputA", 0xED0),
+    ("PeekConsoleInputW", 0xEE0),
+    ("GetNumberOfConsoleInputEvents", 0xEF0),
+    ("WriteConsoleOutputCharacterA", 0xF00),
+    ("FillConsoleOutputCharacterA", 0xF10),
+    ("FillConsoleOutputAttribute", 0xF20),
+    ("SetConsoleTitleA", 0xF30),
+    ("SetConsoleTitleW", 0xF40),
+    ("GetConsoleCP", 0xF50),
+    ("GetConsoleOutputCP", 0xF60),
+    ("SetConsoleCtrlHandler", 0xF70),
+    ("FlushConsoleInputBuffer", 0xF80),
+    ("GetConsoleCursorInfo", 0xF90),
+    ("SetConsoleCursorInfo", 0xFA0),
 ];
 
 const USER32_SYSCALL_EXPORTS: [(&str, u32, u64); 18] = [
