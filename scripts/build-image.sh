@@ -354,6 +354,7 @@ mmd -i "$UEFI_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine \
     ::/bin ::/lib ::/usr ::/usr/lib ::/usr/lib/xfce4 ::/usr/lib/xfce4/xfconf \
     ::/usr/share ::/usr/share/fonts \
     ::/usr/share/icons ::/usr/share/icons/default ::/usr/share/icons/default/cursors \
+    ::/usr/share/icons/Adwaita ::/usr/share/icons/Adwaita/cursors \
     ::/usr/share/X11 ::/usr/share/X11/xkb \
     ::/usr/share/X11/xkb/rules ::/usr/share/X11/xkb/keycodes \
     ::/usr/share/X11/xkb/types ::/usr/share/X11/xkb/compat ::/usr/share/X11/xkb/symbols \
@@ -501,8 +502,29 @@ if [[ -f /usr/share/fonts/liberation/LiberationSans-Regular.ttf ]]; then
     mcopy -i "$UEFI_IMG" /usr/share/fonts/liberation/LiberationSans-Regular.ttf ::/usr/share/fonts/LiberationSans-Regular.ttf
 fi
 if [[ -f /usr/share/icons/Adwaita/cursors/default ]]; then
+    cat > "$BUILD_DIR/icons-default.theme" << 'EOF'
+[Icon Theme]
+Name=Default
+Inherits=Adwaita
+EOF
+    cat > "$BUILD_DIR/icons-adwaita.theme" << 'EOF'
+[Icon Theme]
+Name=Adwaita
+Directories=cursors
+
+[cursors]
+Size=24
+Context=Cursors
+EOF
+    mcopy -i "$UEFI_IMG" "$BUILD_DIR/icons-default.theme" ::/usr/share/icons/default/index.theme
+    mcopy -i "$UEFI_IMG" "$BUILD_DIR/icons-adwaita.theme" ::/usr/share/icons/Adwaita/index.theme
     mcopy -i "$UEFI_IMG" /usr/share/icons/Adwaita/cursors/default ::/usr/share/icons/default/cursors/default
     mcopy -i "$UEFI_IMG" /usr/share/icons/Adwaita/cursors/default ::/usr/share/icons/default/cursors/left_ptr
+    for cname in default left_ptr text pointer hand2 nw-resize n-resize ne-resize w-resize e-resize sw-resize s-resize se-resize; do
+        if [[ -e "/usr/share/icons/Adwaita/cursors/$cname" ]]; then
+            mcopy -i "$UEFI_IMG" "/usr/share/icons/Adwaita/cursors/$cname" "::/usr/share/icons/Adwaita/cursors/$cname"
+        fi
+    done
 fi
 XKB_ROOT="/usr/share/X11/xkb"
 if [[ -d "$XKB_ROOT/rules" ]]; then
@@ -795,9 +817,16 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             cp /usr/share/fonts/liberation/LiberationSans-Regular.ttf "$ISO_ROOT/usr/share/fonts/LiberationSans-Regular.ttf"
         fi
         if [[ -f /usr/share/icons/Adwaita/cursors/default ]]; then
-            mkdir -p "$ISO_ROOT/usr/share/icons/default/cursors"
+            mkdir -p "$ISO_ROOT/usr/share/icons/default/cursors" "$ISO_ROOT/usr/share/icons/Adwaita/cursors"
+            cp "$BUILD_DIR/icons-default.theme" "$ISO_ROOT/usr/share/icons/default/index.theme"
+            cp "$BUILD_DIR/icons-adwaita.theme" "$ISO_ROOT/usr/share/icons/Adwaita/index.theme"
             cp -L /usr/share/icons/Adwaita/cursors/default "$ISO_ROOT/usr/share/icons/default/cursors/default"
             cp -L /usr/share/icons/Adwaita/cursors/default "$ISO_ROOT/usr/share/icons/default/cursors/left_ptr"
+            for cname in default left_ptr text pointer hand2 nw-resize n-resize ne-resize w-resize e-resize sw-resize s-resize se-resize; do
+                if [[ -e "/usr/share/icons/Adwaita/cursors/$cname" ]]; then
+                    cp -L "/usr/share/icons/Adwaita/cursors/$cname" "$ISO_ROOT/usr/share/icons/Adwaita/cursors/$cname"
+                fi
+            done
         fi
         if [[ -d "$XKB_ROOT/rules" ]]; then
             for sub in rules keycodes types compat symbols; do

@@ -441,7 +441,7 @@ impl Fat32Volume {
             lfn_start_slot = None;
             lfn_cksum = None;
 
-            let short_name = decode_short_name(&short_arr);
+            let short_name = decode_short_name(&short_arr, chunk[12]);
             let matched = lfn_name
                 .as_deref()
                 .is_some_and(|n| n.eq_ignore_ascii_case(target))
@@ -578,7 +578,7 @@ impl Fat32Volume {
                 }
                 full
             } else {
-                decode_short_name(&short_arr)
+                decode_short_name(&short_arr, chunk[12])
             };
             lfn_parts.clear();
             lfn_cksum = None;
@@ -1140,14 +1140,22 @@ fn build_dir_entry_slots(
     Ok(slots)
 }
 
-fn decode_short_name(raw: &[u8]) -> String {
+fn decode_short_name(raw: &[u8], nt_res: u8) -> String {
     let base = core::str::from_utf8(&raw[0..8]).unwrap_or("").trim_end();
     let ext = core::str::from_utf8(&raw[8..11]).unwrap_or("").trim_end();
+    let lower_base = (nt_res & 0x08) != 0;
+    let lower_ext = (nt_res & 0x10) != 0;
     let mut out = String::new();
-    out.push_str(base);
+    for b in base.bytes() {
+        let ch = if lower_base { b.to_ascii_lowercase() } else { b };
+        out.push(ch as char);
+    }
     if !ext.is_empty() {
         out.push('.');
-        out.push_str(ext);
+        for b in ext.bytes() {
+            let ch = if lower_ext { b.to_ascii_lowercase() } else { b };
+            out.push(ch as char);
+        }
     }
     out
 }
