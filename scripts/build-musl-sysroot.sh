@@ -769,6 +769,39 @@ if command -v meson >/dev/null 2>&1; then
         fi
     fi
 
+    # Thunar (XFCE file manager, Wayland/GTK3) from ../refs/thunar
+    THUNAR_SRC="/home/pep/Projects/refs/thunar"
+    THUNAR_BUILD="$BUILD_DIR/thunar-build"
+    if [[ -d "$THUNAR_SRC" && -f "$SYSROOT/usr/lib/libxfce4ui-2.so.0" ]]; then
+        if [[ ! -f "$SYSROOT/usr/bin/thunar" ]]; then
+            echo "[SYSROOT] Configurando y compilando Thunar upstream desde $THUNAR_SRC..."
+            rm -rf "$THUNAR_BUILD"
+            meson setup "$THUNAR_BUILD" "$THUNAR_SRC" \
+                --cross-file "$SYSROOT/meson-cross.ini" \
+                --prefix=/usr --libdir=lib --buildtype=release \
+                -Dx11=disabled -Dsession-management=disabled -Dgio-unix=enabled \
+                -Dgudev=disabled -Dlibcanberra=disabled -Dlibnotify=disabled \
+                -Dpolkit=disabled -Dterminal=disabled \
+                -Dthunar-apr=disabled -Dthunar-sbr=disabled -Dthunar-tpa=disabled \
+                -Dthunar-wallpaper=disabled -Dgexiv2=disabled -Dpcre2=disabled \
+                -Dintrospection=false -Dgtk-doc=false -Dvisibility=false -Dtests=false
+            ninja -C "$THUNAR_BUILD" thunarx/libthunarx-3.so.0 thunar/thunar
+            mkdir -p "$SYSROOT/usr/bin" "$SYSROOT/usr/lib"
+            cp -f "$THUNAR_BUILD/thunar/thunar" "$SYSROOT/usr/bin/thunar"
+            cp -f "$THUNAR_BUILD/thunarx/libthunarx-3.so.0.0.0" "$SYSROOT/usr/lib/libthunarx-3.so.0.0.0"
+            ln -sf libthunarx-3.so.0.0.0 "$SYSROOT/usr/lib/libthunarx-3.so.0"
+            ln -sf libthunarx-3.so.0 "$SYSROOT/usr/lib/libthunarx-3.so"
+        fi
+        if [[ -f "$SYSROOT/usr/lib/libthunarx-3.so.0" ]]; then
+            cp -L "$SYSROOT/usr/lib/libthunarx-3.so.0" "$USER_DIR/libs/libthunarx-3.so.0"
+            strip --strip-unneeded "$USER_DIR/libs/libthunarx-3.so.0" 2>/dev/null || true
+        fi
+        if [[ -f "$SYSROOT/usr/bin/thunar" ]]; then
+            cp -f "$SYSROOT/usr/bin/thunar" "$USER_DIR/thunar.elf"
+            strip --strip-unneeded "$USER_DIR/thunar.elf" 2>/dev/null || true
+        fi
+    fi
+
     if [[ -f "$SYSROOT/usr/lib/libgdk_pixbuf-2.0.so.0" && -f "$SYSROOT/usr/lib/libatk-1.0.so.0" && -f "$SYSROOT/usr/lib/libxkbcommon.so.0" && -f "$SYSROOT/usr/lib/libepoxy.so.0" ]]; then
         echo "[SYSROOT] Compilando gtk_prereqs_test.elf..."
         GTKP_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --cflags gdk-pixbuf-2.0 atk xkbcommon epoxy)

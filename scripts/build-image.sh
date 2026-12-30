@@ -87,6 +87,7 @@ USER_XFCONFD_ELF="$USER_LINUX_DIR/xfconfd.elf"
 USER_GTK_WINDOW_DEMO_ELF="$USER_LINUX_DIR/gtk_window_demo.elf"
 USER_XFCE4UI_TEST_ELF="$USER_LINUX_DIR/xfce4ui_test.elf"
 USER_XFCE4_ABOUT_ELF="$USER_LINUX_DIR/xfce4-about.elf"
+USER_THUNAR_ELF="$USER_LINUX_DIR/thunar.elf"
 SYSROOT_MUSL="$BUILD_DIR/sysroot-musl"
 MUSL_SRC_DIR="/home/pep/Projects/refs/musl"
 MUSL_BUILD_DIR="$BUILD_DIR/musl-build"
@@ -497,6 +498,12 @@ if [[ -f "$USER_GLIB_TEST_ELF" ]]; then
     if [[ -f "$USER_XFCE4_ABOUT_ELF" ]]; then
         mcopy -i "$UEFI_IMG" "$USER_XFCE4_ABOUT_ELF" ::/bin/xfce4-about.elf
     fi
+    if [[ -f "$USER_LINUX_DIR/libs/libthunarx-3.so.0" ]]; then
+        mcopy -i "$UEFI_IMG" "$USER_LINUX_DIR/libs/libthunarx-3.so.0" ::/usr/lib/libthunarx-3.so.0
+    fi
+    if [[ -f "$USER_THUNAR_ELF" ]]; then
+        mcopy -i "$UEFI_IMG" "$USER_THUNAR_ELF" ::/bin/thunar.elf
+    fi
 fi
 if [[ -f /usr/share/fonts/liberation/LiberationSans-Regular.ttf ]]; then
     mcopy -i "$UEFI_IMG" /usr/share/fonts/liberation/LiberationSans-Regular.ttf ::/usr/share/fonts/LiberationSans-Regular.ttf
@@ -811,6 +818,12 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             fi
             if [[ -f "$USER_XFCE4_ABOUT_ELF" ]]; then
                 cp "$USER_XFCE4_ABOUT_ELF" "$ISO_ROOT/bin/xfce4-about.elf"
+            fi
+            if [[ -f "$USER_LINUX_DIR/libs/libthunarx-3.so.0" ]]; then
+                cp "$USER_LINUX_DIR/libs/libthunarx-3.so.0" "$ISO_ROOT/usr/lib/libthunarx-3.so.0"
+            fi
+            if [[ -f "$USER_THUNAR_ELF" ]]; then
+                cp "$USER_THUNAR_ELF" "$ISO_ROOT/bin/thunar.elf"
             fi
         fi
         if [[ -f /usr/share/fonts/liberation/LiberationSans-Regular.ttf ]]; then
