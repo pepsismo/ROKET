@@ -2,7 +2,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::drivers::virtio_net::{self, MAX_ETH_FRAME};
+use crate::drivers::net_dev::{self, MAX_ETH_FRAME};
 use crate::error::KernelError;
 use crate::object::{KernelObject, ObjectKind};
 use crate::sync::spinlock::SpinLock;
@@ -248,7 +248,7 @@ fn send_arp_packet(
     arp[18..24].copy_from_slice(&target_mac);
     arp[24..28].copy_from_slice(&target_ip);
 
-    virtio_net::send_frame(&frame)
+    net_dev::send_frame(&frame)
 }
 
 fn handle_arp_frame(local_mac: [u8; 6], payload: &[u8]) {
@@ -552,12 +552,12 @@ pub fn poll() {
         handle_ipv4([0x02, 0, 0, 0, 0, 1], &pkt);
     }
 
-    let Some(local_mac) = virtio_net::mac_address() else {
+    let Some(local_mac) = net_dev::mac_address() else {
         return;
     };
     let mut buf = [0u8; MAX_ETH_FRAME];
     for _ in 0..16 {
-        let len = match virtio_net::poll_frame(&mut buf) {
+        let len = match net_dev::poll_frame(&mut buf) {
             Ok(Some(len)) => len,
             _ => break,
         };
@@ -592,7 +592,7 @@ pub fn arp_resolve(target_ip: [u8; 4]) -> Result<[u8; 6], KernelError> {
     if let Some(mac) = arp_lookup(target_ip) {
         return Ok(mac);
     }
-    let local_mac = virtio_net::mac_address().ok_or(KernelError::NotFound)?;
+    let local_mac = net_dev::mac_address().ok_or(KernelError::NotFound)?;
 
     for _attempt in 0..3 {
         send_arp_packet(local_mac, [0xFF; 6], ARP_OPER_REQUEST, [0x00; 6], target_ip)?;
@@ -658,7 +658,7 @@ fn send_ipv4_from(
         return Ok(());
     }
 
-    let local_mac = virtio_net::mac_address().ok_or(KernelError::NotFound)?;
+    let local_mac = net_dev::mac_address().ok_or(KernelError::NotFound)?;
 
     let mut frame = [0u8; MAX_ETH_FRAME];
     frame[0..6].copy_from_slice(&dst_mac);
@@ -678,7 +678,7 @@ fn send_ipv4_from(
     put_be_u16(ip, 10, csum);
 
     frame[ETH_HEADER_LEN + IPV4_HEADER_LEN..total_frame_len].copy_from_slice(payload);
-    virtio_net::send_frame(&frame[..total_frame_len])
+    net_dev::send_frame(&frame[..total_frame_len])
 }
 
 // ---------------------------------------------------------------------------
@@ -686,7 +686,7 @@ fn send_ipv4_from(
 // ---------------------------------------------------------------------------
 
 pub fn socket_open(kind: SocketKind) -> Result<u32, KernelError> {
-    if virtio_net::mac_address().is_none() {
+    if net_dev::mac_address().is_none() {
         return Err(KernelError::NotFound);
     }
     let mut socks = SOCKETS.lock_irqsave();

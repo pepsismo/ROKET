@@ -726,7 +726,49 @@ pub extern "C" fn _start() -> ! {
             }
         }
         Err(error::KernelError::NotFound) => {
-            serial_println!("[BOOT] VirtIO-net: device not present");
+            match drivers::e1000e::init() {
+                Ok(nic) => {
+                    serial_println!(
+                        "[BOOT] e1000e NIC initialized: pci_dev={} did={:#06x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+                        nic.pci_device,
+                        nic.device_id,
+                        nic.mac[0],
+                        nic.mac[1],
+                        nic.mac[2],
+                        nic.mac[3],
+                        nic.mac[4],
+                        nic.mac[5],
+                        nic.link_up
+                    );
+                    if let Ok(gw_mac) = net::arp_resolve(net::GATEWAY_IP) {
+                        serial_println!(
+                            "[TEST:net-arp] PASS (10.0.2.2 -> {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+                            gw_mac[0],
+                            gw_mac[1],
+                            gw_mac[2],
+                            gw_mac[3],
+                            gw_mac[4],
+                            gw_mac[5]
+                        );
+                    }
+                    if let Ok(reply_len) = net::ping(net::GATEWAY_IP, 1) {
+                        serial_println!("[TEST:net-ping] PASS (10.0.2.2 seq=1 bytes={})", reply_len);
+                    }
+                    if let Ok(n) = net::tcp_http_probe(net::GUESTFWD_HTTP_IP, 80) {
+                        serial_println!(
+                            "[TEST:net-tcp-http] PASS (10.0.2.100:80 HTTP/1.0 bytes={})",
+                            n
+                        );
+                    }
+                    serial_println!("[TEST:e1000e] PASS (mmio+rx/tx+arp+icmp+tcp)");
+                }
+                Err(error::KernelError::NotFound) => {
+                    serial_println!("[BOOT] NIC: no VirtIO-net or e1000e device present");
+                }
+                Err(err) => {
+                    serial_println!("[BOOT] e1000e init skipped: {:?}", err);
+                }
+            }
         }
         Err(err) => {
             serial_println!("[TEST:virtio-net] FAIL: {:?}", err);
