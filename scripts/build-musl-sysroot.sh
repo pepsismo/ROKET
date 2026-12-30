@@ -119,7 +119,94 @@ if [[ ! -f "$USER_DIR/seatd-upstream.elf" ]]; then
         -o "$USER_DIR/seatd-upstream.elf"
 fi
 
-# 4. Compilar test dinámico libseat_test.elf
+# 4. Generar specs de GCC y cross-file de Meson para build/sysroot-musl
+GCC_INC_DIR="$(gcc -print-file-name=include)"
+cat > "$SYSROOT/roket-musl.specs" <<EOF
+%rename cpp_options old_cpp_options
+
+*cpp_options:
+-nostdinc -isystem $SYSROOT/usr/include -isystem $GCC_INC_DIR %(old_cpp_options)
+
+*cc1:
+%(cc1_cpu) -nostdinc -isystem $SYSROOT/usr/include -isystem $GCC_INC_DIR
+
+*link_libgcc:
+-L$SYSROOT/usr/lib -L$SYSROOT/lib -L .%s
+
+*libgcc:
+libgcc.a%s %:if-exists(libgcc_eh.a%s)
+
+*startfile:
+%{!shared: $SYSROOT/usr/lib/Scrt1.o} $SYSROOT/usr/lib/crti.o crtbeginS.o%s
+
+*endfile:
+crtendS.o%s $SYSROOT/usr/lib/crtn.o
+
+*link:
+-dynamic-linker /lib/ld-musl-x86_64.so.1 -nostdlib %{shared:-shared} %{static:-static} %{rdynamic:-export-dynamic}
+EOF
+
+cat > "$SYSROOT/meson-cross.ini" <<EOF
+[binaries]
+c = '$ROOT_DIR/scripts/roket-musl-cc'
+ar = 'ar'
+strip = 'strip'
+pkg-config = 'pkg-config'
+exe_wrapper = '$ROOT_DIR/scripts/roket-musl-run'
+
+[built-in options]
+c_args = ['-fno-stack-protector']
+pkg_config_path = '$SYSROOT/usr/lib/pkgconfig'
+
+[properties]
+sys_root = '$SYSROOT'
+pkg_config_libdir = '$SYSROOT/usr/lib/pkgconfig'
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'linux'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+EOF
+
+# 5. Compilar GLib 2.0 upstream desde ../refs/glib con Meson (si está disponible)
+GLIB_SRC="/home/pep/Projects/refs/glib"
+GLIB_BUILD="$BUILD_DIR/glib-build"
+if command -v meson >/dev/null 2>&1 && [[ -d "$GLIB_SRC" ]]; then
+    if [[ ! -f "$SYSROOT/usr/lib/libglib-2.0.so.0" ]]; then
+        echo "[SYSROOT] Configurando y compilando GLib 2.0 upstream desde $GLIB_SRC..."
+        meson setup "$GLIB_BUILD" "$GLIB_SRC" \
+            --cross-file "$SYSROOT/meson-cross.ini" \
+            --prefix=/usr --libdir=lib --buildtype=release \
+            -Dtests=false -Dintrospection=disabled -Dnls=disabled \
+            -Dlibmount=disabled -Dselinux=disabled -Dxattr=false \
+            -Dlibelf=disabled -Dman-pages=disabled -Ddocumentation=false \
+            -Dsysprof=disabled \
+            -Dforce_fallback_for=zlib,libffi,pcre2,gvdb
+        ninja -C "$GLIB_BUILD"
+        DESTDIR="$SYSROOT" ninja -C "$GLIB_BUILD" install
+    fi
+    if [[ -f "$SYSROOT/usr/lib/libglib-2.0.so.0" ]]; then
+        mkdir -p "$USER_DIR/libs"
+        for so in "$SYSROOT"/usr/lib/libglib-2.0.so.0 "$SYSROOT"/usr/lib/libgobject-2.0.so.0 "$SYSROOT"/usr/lib/libgmodule-2.0.so.0 "$SYSROOT"/usr/lib/libpcre2-8.so.0 "$SYSROOT"/usr/lib/libffi.so.* "$SYSROOT"/usr/lib/libz.so.*; do
+            [[ -f "$so" ]] || continue
+            base="$(basename "$so")"
+            cp -L "$so" "$USER_DIR/libs/$base"
+            strip --strip-unneeded "$USER_DIR/libs/$base" 2>/dev/null || true
+        done
+        echo "[SYSROOT] Compilando glib_test.elf..."
+        GLIB_CFLAGS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig" pkg-config --cflags glib-2.0 gobject-2.0)
+        GLIB_LIBS=$(PKG_CONFIG_SYSROOT_DIR="$SYSROOT" PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig" pkg-config --libs glib-2.0 gobject-2.0)
+        "$ROOT_DIR/scripts/roket-musl-cc" -O2 -fPIE -pie $GLIB_CFLAGS \
+            "$ROOT_DIR/userland/tests/linux/glib_test.c" \
+            -Wl,-rpath-link,"$SYSROOT/usr/lib" \
+            $GLIB_LIBS -lc \
+            -o "$USER_DIR/glib_test.elf"
+    fi
+fi
+
+# 6. Compilar test dinámico libseat_test.elf
 echo "[SYSROOT] Compilando libseat_test.elf..."
 gcc "${MUSL_CFLAGS[@]}" -fPIE -pie \
     "${MUSL_LDFLAGS[@]}" \

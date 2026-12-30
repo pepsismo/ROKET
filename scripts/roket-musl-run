@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SYSROOT="$ROOT_DIR/build/sysroot-musl"
+exec "$SYSROOT/lib/ld-musl-x86_64.so.1" --library-path "$SYSROOT/usr/lib:$SYSROOT/lib" "$@"

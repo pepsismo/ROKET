@@ -925,9 +925,14 @@ fn sys_fstat(ops: &dyn SyscallHost, fd_raw: u64, stat_ptr: u64) -> i64 {
         HandleKind::Socket => S_IFSOCK,
         HandleKind::Other => S_IFREG,
     };
+    let ino = if meta.kind == HandleKind::File && meta.size > 0 {
+        meta.size.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (meta.size << 3) ^ 1
+    } else {
+        u64::from(fd) + 1
+    };
     let st = Stat64 {
         st_dev: 1,
-        st_ino: u64::from(fd) + 1,
+        st_ino: ino,
         st_nlink: 1,
         st_mode: mode,
         st_uid: 0,

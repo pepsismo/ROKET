@@ -73,6 +73,7 @@ USER_LIBMUSL_DEMO_SO="$USER_LINUX_DIR/libmusl_demo.so"
 USER_MUSL_DYN_TEST_ELF="$USER_LINUX_DIR/musl_dyn_test.elf"
 USER_SEATD_UPSTREAM_ELF="$USER_LINUX_DIR/seatd-upstream.elf"
 USER_LIBSEAT_TEST_ELF="$USER_LINUX_DIR/libseat_test.elf"
+USER_GLIB_TEST_ELF="$USER_LINUX_DIR/glib_test.elf"
 SYSROOT_MUSL="$BUILD_DIR/sysroot-musl"
 MUSL_SRC_DIR="/home/pep/Projects/refs/musl"
 MUSL_BUILD_DIR="$BUILD_DIR/musl-build"
@@ -393,6 +394,14 @@ if [[ -f "$SYSROOT_MUSL/usr/lib/libseat.so.1" ]]; then
     mcopy -i "$UEFI_IMG" "$USER_SEATD_UPSTREAM_ELF" ::/bin/seatd-upstream.elf
     mcopy -i "$UEFI_IMG" "$USER_LIBSEAT_TEST_ELF" ::/bin/libseat_test.elf
 fi
+if [[ -f "$USER_GLIB_TEST_ELF" ]]; then
+    for libname in libglib-2.0.so.0 libgobject-2.0.so.0 libgmodule-2.0.so.0 libffi.so.8 libz.so.1; do
+        if [[ -f "$USER_LINUX_DIR/libs/$libname" ]]; then
+            mcopy -i "$UEFI_IMG" "$USER_LINUX_DIR/libs/$libname" "::/usr/lib/$libname"
+        fi
+    done
+    mcopy -i "$UEFI_IMG" "$USER_GLIB_TEST_ELF" ::/bin/glib_test.elf
+fi
 cat > "$BUILD_DIR/seatd.service" << 'EOF'
 [Unit]
 Description=Roket Seat Management Daemon
@@ -552,6 +561,14 @@ if [[ "$BUILD_ISO" != "no" ]]; then
             cp "$SYSROOT_MUSL/usr/lib/libseat.so.1" "$ISO_ROOT/usr/lib/libseat.so.1"
             cp "$USER_SEATD_UPSTREAM_ELF" "$ISO_ROOT/bin/seatd-upstream.elf"
             cp "$USER_LIBSEAT_TEST_ELF" "$ISO_ROOT/bin/libseat_test.elf"
+        fi
+        if [[ -f "$USER_GLIB_TEST_ELF" ]]; then
+            for libname in libglib-2.0.so.0 libgobject-2.0.so.0 libgmodule-2.0.so.0 libffi.so.8 libz.so.1; do
+                if [[ -f "$USER_LINUX_DIR/libs/$libname" ]]; then
+                    cp "$USER_LINUX_DIR/libs/$libname" "$ISO_ROOT/usr/lib/$libname"
+                fi
+            done
+            cp "$USER_GLIB_TEST_ELF" "$ISO_ROOT/bin/glib_test.elf"
         fi
         cp "$BUILD_DIR/roket-motd.service" "$ISO_ROOT/etc/systemd/system/roket-motd.service"
         cp "$BUILD_DIR/roket-wayland.service" "$ISO_ROOT/etc/systemd/system/roket-wayland.service"
