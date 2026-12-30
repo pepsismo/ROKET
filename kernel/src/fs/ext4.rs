@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::{offset_of, size_of};
 
-use crate::drivers::virtio_blk;
+use crate::drivers::block;
 use crate::error::KernelError;
 use crate::sync::spinlock::SpinLock;
 
@@ -117,7 +117,7 @@ fn read_block(info: &Ext4Info, block_num: u64, out: &mut [u8]) -> Result<(), Ker
         return Err(KernelError::InvalidArgument);
     }
     let sectors_per_block = (bsz / 512) as u64;
-    virtio_blk::read_sectors_dev(info.dev_idx, block_num * sectors_per_block, &mut out[..bsz])
+    block::read_sectors_dev(info.dev_idx, block_num * sectors_per_block, &mut out[..bsz])
 }
 
 fn write_block(info: &Ext4Info, block_num: u64, data: &[u8]) -> Result<(), KernelError> {
@@ -126,17 +126,17 @@ fn write_block(info: &Ext4Info, block_num: u64, data: &[u8]) -> Result<(), Kerne
         return Err(KernelError::InvalidArgument);
     }
     let sectors_per_block = (bsz / 512) as u64;
-    virtio_blk::write_sectors_dev(info.dev_idx, block_num * sectors_per_block, &data[..bsz])
+    block::write_sectors_dev(info.dev_idx, block_num * sectors_per_block, &data[..bsz])
 }
 
 fn read_superblock_raw(dev_idx: usize) -> Result<[u8; 1024], KernelError> {
     let mut sb = [0u8; 1024];
-    virtio_blk::read_sectors_dev(dev_idx, EXT4_SUPER_OFFSET / 512, &mut sb)?;
+    block::read_sectors_dev(dev_idx, EXT4_SUPER_OFFSET / 512, &mut sb)?;
     Ok(sb)
 }
 
 fn write_superblock_raw(dev_idx: usize, sb: &[u8; 1024]) -> Result<(), KernelError> {
-    virtio_blk::write_sectors_dev(dev_idx, EXT4_SUPER_OFFSET / 512, sb)
+    block::write_sectors_dev(dev_idx, EXT4_SUPER_OFFSET / 512, sb)
 }
 
 fn gdt_block_num(info: &Ext4Info) -> u64 {

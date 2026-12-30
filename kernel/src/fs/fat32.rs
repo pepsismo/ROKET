@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::drivers::virtio_blk::{self, SECTOR_SIZE};
+use crate::drivers::block::{self, SECTOR_SIZE};
 use crate::error::KernelError;
 use crate::sync::spinlock::SpinLock;
 
@@ -160,7 +160,7 @@ fn parse_bpb(sector: &[u8; SECTOR_SIZE], part_lba: u64) -> Option<Fat32Volume> {
 /// superfloppy FAT32 at LBA 0 and MBR-partitioned FAT32).
 pub fn mount_root() -> Result<Fat32Volume, KernelError> {
     let mut sector0 = [0u8; SECTOR_SIZE];
-    virtio_blk::read_sectors(0, &mut sector0)?;
+    block::read_sectors(0, &mut sector0)?;
 
     if let Some(vol) = parse_bpb(&sector0, 0) {
         *ROOT_VOLUME.lock_irqsave() = Some(vol);
@@ -175,7 +175,7 @@ pub fn mount_root() -> Result<Fat32Volume, KernelError> {
                 let lba = u64::from(read_le_u32(&sector0, off + 8));
                 if lba > 0 {
                     let mut bpb_sec = [0u8; SECTOR_SIZE];
-                    virtio_blk::read_sectors(lba, &mut bpb_sec)?;
+                    block::read_sectors(lba, &mut bpb_sec)?;
                     if let Some(vol) = parse_bpb(&bpb_sec, lba) {
                         *ROOT_VOLUME.lock_irqsave() = Some(vol);
                         return Ok(vol);
@@ -201,14 +201,14 @@ impl Fat32Volume {
         if cluster < 2 || buf.len() != self.cluster_size_bytes() {
             return Err(KernelError::InvalidArgument);
         }
-        virtio_blk::read_sectors(self.cluster_to_lba(cluster), buf)
+        block::read_sectors(self.cluster_to_lba(cluster), buf)
     }
 
     fn write_cluster(&self, cluster: u32, buf: &[u8]) -> Result<(), KernelError> {
         if cluster < 2 || buf.len() != self.cluster_size_bytes() {
             return Err(KernelError::InvalidArgument);
         }
-        virtio_blk::write_sectors(self.cluster_to_lba(cluster), buf)
+        block::write_sectors(self.cluster_to_lba(cluster), buf)
     }
 
     fn set_fat_entry(&self, cluster: u32, value: u32) -> Result<(), KernelError> {
@@ -224,7 +224,7 @@ impl Fat32Volume {
 
         let mut sec = [0u8; SECTOR_SIZE];
         let first_fat_lba = self.fat_start_lba + sector_rel;
-        virtio_blk::read_sectors(first_fat_lba, &mut sec)?;
+        block::read_sectors(first_fat_lba, &mut sec)?;
         let old = read_le_u32(&sec, entry_off);
         let old_low = old & 0x0FFF_FFFF;
         let new_low = value & 0x0FFF_FFFF;
@@ -233,7 +233,7 @@ impl Fat32Volume {
 
         for fat_idx in 0..u64::from(self.num_fats) {
             let lba = self.fat_start_lba + fat_idx * u64::from(self.fat_size_sectors) + sector_rel;
-            virtio_blk::write_sectors(lba, &sec)?;
+            block::write_sectors(lba, &sec)?;
         }
 
         if (old_low == 0) != (new_low == 0)
@@ -242,7 +242,7 @@ impl Fat32Volume {
         {
             let fsi_lba = self.part_lba + u64::from(self.fsinfo_sector);
             let mut fsi = [0u8; SECTOR_SIZE];
-            if virtio_blk::read_sectors(fsi_lba, &mut fsi).is_ok()
+            if block::read_sectors(fsi_lba, &mut fsi).is_ok()
                 && read_le_u32(&fsi, 0) == 0x4161_5252
                 && read_le_u32(&fsi, 484) == 0x6141_7272
                 && read_le_u16(&fsi, 510) == 0xAA55
@@ -258,7 +258,7 @@ impl Fat32Volume {
                     if old_low == 0 {
                         write_le_u32(&mut fsi, 492, cluster);
                     }
-                    let _ = virtio_blk::write_sectors(fsi_lba, &fsi);
+                    let _ = block::write_sectors(fsi_lba, &fsi);
                 }
             }
         }
@@ -272,7 +272,7 @@ impl Fat32Volume {
 
         for sector_rel in 0..u64::from(self.fat_size_sectors) {
             let lba = self.fat_start_lba + sector_rel;
-            virtio_blk::read_sectors(lba, &mut sec)?;
+            block::read_sectors(lba, &mut sec)?;
             for i in 0..entries_per_sector {
                 let cluster = (sector_rel as u32) * (entries_per_sector as u32) + (i as u32);
                 if cluster < 2 {
@@ -315,7 +315,7 @@ impl Fat32Volume {
         let entry_off = (fat_offset % SECTOR_SIZE as u64) as usize;
 
         let mut sec = [0u8; SECTOR_SIZE];
-        virtio_blk::read_sectors(fat_sector, &mut sec)?;
+        block::read_sectors(fat_sector, &mut sec)?;
         let val = read_le_u32(&sec, entry_off) & 0x0FFF_FFFF;
 
         if val >= FAT32_EOC || val < 2 {

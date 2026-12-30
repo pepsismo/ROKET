@@ -400,37 +400,86 @@ pub extern "C" fn _start() -> ! {
         RING3_EXIT_CODE.load(Ordering::Acquire)
     );
 
+    let mut virtio_boot_ok = false;
     match drivers::virtio_blk::init_all() {
         Ok(infos) => {
+            drivers::block::register_virtio(infos.len());
             let info = infos[0];
             serial_println!(
                 "[BOOT] VirtIO-blk initialized: devices={} pci_dev={} capacity={} sectors ({} MiB)",
                 infos.len(),
                 info.pci_device,
                 info.sector_count,
-                (info.sector_count * drivers::virtio_blk::SECTOR_SIZE as u64) / (1024 * 1024)
+                (info.sector_count * drivers::block::SECTOR_SIZE as u64) / (1024 * 1024)
             );
             let test_lba = info.sector_count.saturating_sub(1);
-            let mut wsec = [0u8; drivers::virtio_blk::SECTOR_SIZE];
+            let mut wsec = [0u8; drivers::block::SECTOR_SIZE];
             wsec[0..8].copy_from_slice(b"ROKET-RW");
             wsec[504..512].copy_from_slice(b"DISK-OK!");
-            let mut rsec = [0u8; drivers::virtio_blk::SECTOR_SIZE];
-            if drivers::virtio_blk::write_sectors(test_lba, &wsec).is_ok()
-                && drivers::virtio_blk::read_sectors(test_lba, &mut rsec).is_ok()
+            let mut rsec = [0u8; drivers::block::SECTOR_SIZE];
+            if drivers::block::write_sectors(test_lba, &wsec).is_ok()
+                && drivers::block::read_sectors(test_lba, &mut rsec).is_ok()
                 && rsec == wsec
             {
                 serial_println!("[TEST:virtio-blk-rw] PASS (lba={})", test_lba);
+                virtio_boot_ok = true;
             } else {
                 serial_println!("[TEST:virtio-blk-rw] FAIL");
                 qemu::exit(qemu::QemuExitCode::Failure);
                 arch::halt_loop();
             }
         }
-        Err(err) => {
-            serial_println!("[BOOT] FAIL: VirtIO-blk init failed: {:?}", err);
-            qemu::exit(qemu::QemuExitCode::Failure);
-            arch::halt_loop();
+        Err(error::KernelError::NotFound) => {
+            serial_println!("[BOOT] VirtIO-blk: device not present");
         }
+        Err(err) => {
+            serial_println!("[BOOT] VirtIO-blk init skipped: {:?}", err);
+        }
+    }
+
+    match drivers::ahci::init_all() {
+        Ok(drives) => {
+            let was_empty = drivers::block::device_count() == 0;
+            drivers::block::register_ahci(drives.len());
+            let info = drives[0];
+            serial_println!(
+                "[BOOT] AHCI SATA initialized: drives={} pci_dev={} port={} capacity={} sectors ({} MiB)",
+                drives.len(),
+                info.pci_device,
+                info.port,
+                info.sector_count,
+                (info.sector_count * drivers::block::SECTOR_SIZE as u64) / (1024 * 1024)
+            );
+            if was_empty && !virtio_boot_ok {
+                let test_lba = info.sector_count.saturating_sub(1);
+                let mut wsec = [0u8; drivers::block::SECTOR_SIZE];
+                wsec[0..8].copy_from_slice(b"ROKET-RW");
+                wsec[504..512].copy_from_slice(b"DISK-OK!");
+                let mut rsec = [0u8; drivers::block::SECTOR_SIZE];
+                if drivers::block::write_sectors(test_lba, &wsec).is_ok()
+                    && drivers::block::read_sectors(test_lba, &mut rsec).is_ok()
+                    && rsec == wsec
+                {
+                    serial_println!("[TEST:ahci-rw] PASS (lba={})", test_lba);
+                } else {
+                    serial_println!("[TEST:ahci-rw] FAIL");
+                    qemu::exit(qemu::QemuExitCode::Failure);
+                    arch::halt_loop();
+                }
+            }
+        }
+        Err(error::KernelError::NotFound) => {
+            serial_println!("[BOOT] AHCI SATA: no ATA drives attached");
+        }
+        Err(err) => {
+            serial_println!("[BOOT] AHCI SATA init skipped: {:?}", err);
+        }
+    }
+
+    if drivers::block::device_count() == 0 {
+        serial_println!("[BOOT] FAIL: no block devices found (VirtIO-blk or AHCI)");
+        qemu::exit(qemu::QemuExitCode::Failure);
+        arch::halt_loop();
     }
 
     match fs::fat32::mount_root() {
@@ -455,7 +504,7 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    if drivers::virtio_blk::device_count() > 1 {
+    if drivers::block::device_count() > 1 {
         match fs::ext4::mount(1) {
             Ok(info) => {
                 serial_println!(

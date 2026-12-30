@@ -3,7 +3,7 @@
 use alloc::string::String;
 use core::mem::{offset_of, size_of};
 
-use crate::drivers::virtio_blk;
+use crate::drivers::block;
 use crate::error::KernelError;
 
 pub const BTRFS_SUPER_OFFSET: u64 = 0x10000;
@@ -95,7 +95,7 @@ pub fn parse_superblock(buf: &[u8]) -> Result<BtrfsInfo, KernelError> {
 #[allow(dead_code)]
 pub fn probe_device(dev_idx: usize) -> Result<BtrfsInfo, KernelError> {
     let mut buf = [0u8; BTRFS_SUPER_SIZE];
-    virtio_blk::read_sectors_dev(dev_idx, BTRFS_SUPER_OFFSET / 512, &mut buf)?;
+    block::read_sectors_dev(dev_idx, BTRFS_SUPER_OFFSET / 512, &mut buf)?;
     parse_superblock(&buf)
 }
 

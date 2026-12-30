@@ -1,4 +1,6 @@
 pub mod acpi;
+pub mod ahci;
+pub mod block;
 pub mod compositor;
 pub mod drm;
 pub mod fb_console;

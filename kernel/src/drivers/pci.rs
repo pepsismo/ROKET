@@ -173,3 +173,50 @@ pub fn find_device(vendor_id: u16, device_ids: &[u16]) -> Option<PciDevice> {
     }
     None
 }
+
+/// Finds all PCI devices matching `class_code`, `subclass`, and optional `prog_if` on bus 0.
+pub fn find_all_by_class(
+    class_code: u8,
+    subclass: u8,
+    prog_if: Option<u8>,
+) -> alloc::vec::Vec<PciDevice> {
+    let mut out = alloc::vec::Vec::new();
+    for device in 0u8..32 {
+        let base_addr = PciAddress {
+            bus: 0,
+            device,
+            function: 0,
+        };
+        let v0 = read_u16(base_addr, 0x00);
+        if v0 == 0xFFFF {
+            continue;
+        }
+        let header_type = read_u8(base_addr, 0x0E);
+        let max_func = if (header_type & 0x80) != 0 { 8 } else { 1 };
+        for function in 0u8..max_func {
+            let addr = PciAddress {
+                bus: 0,
+                device,
+                function,
+            };
+            let vid = read_u16(addr, 0x00);
+            if vid == 0xFFFF {
+                continue;
+            }
+            let cc = read_u8(addr, 0x0B);
+            let sc = read_u8(addr, 0x0A);
+            let pi = read_u8(addr, 0x09);
+            if cc == class_code && sc == subclass && prog_if.is_none_or(|want| pi == want) {
+                let did = read_u16(addr, 0x02);
+                out.push(PciDevice {
+                    addr,
+                    vendor_id: vid,
+                    device_id: did,
+                    class_code: cc,
+                    subclass: sc,
+                });
+            }
+        }
+    }
+    out
+}
